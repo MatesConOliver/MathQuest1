@@ -1,7 +1,7 @@
-
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { auth } from "@/lib/firebase";
 import { onAuthStateChanged, User } from "firebase/auth";
 
@@ -15,6 +15,7 @@ import { ReportsPanel } from "./panels/ReportsPanel";
 import { LoadingTipsPanel } from "./panels/LoadingTipsPanel";
 import { SpecialFightsPanel } from "./panels/SpecialFightsPanel";
 import { AssetManagerPanel } from "./panels/AssetManagerPanel";
+import { ExportCenterPanel } from "./panels/ExportCenterPanel";
 import { TabButton } from "./components/TabButton";
 
 const GM_EMAILS = [
@@ -23,14 +24,48 @@ const GM_EMAILS = [
 
 const isGMUser = (email?: string | null) => !!email && GM_EMAILS.includes(email.toLowerCase().trim());
 
-// Add "subareas", "reports", "loadingTips", "specialFights", and "assets" to the type definition for the active tab
-type ActiveTab = "questions" | "locations" | "subareas" | "encounters" | "items" | "stories" | "reports" | "loadingTips" | "specialFights" | "assets";
+type ActiveTab =
+  | "questions"
+  | "locations"
+  | "subareas"
+  | "encounters"
+  | "items"
+  | "stories"
+  | "reports"
+  | "loadingTips"
+  | "specialFights"
+  | "assets"
+  | "exports";
 
-export default function GMPage() {
+const VALID_TABS = new Set<ActiveTab>([
+  "questions",
+  "locations",
+  "subareas",
+  "encounters",
+  "items",
+  "stories",
+  "reports",
+  "loadingTips",
+  "specialFights",
+  "assets",
+  "exports",
+]);
+
+function resolveInitialTab(rawTab: string | null): ActiveTab {
+  if (rawTab && VALID_TABS.has(rawTab as ActiveTab)) {
+    return rawTab as ActiveTab;
+  }
+  return "locations";
+}
+
+function GMDashboardContent() {
+  const searchParams = useSearchParams();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  
-  const [activeTab, setActiveTab] = useState<ActiveTab>("locations");
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
+    resolveInitialTab(searchParams.get("tab"))
+  );
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
 
   const handleSwitchToQuestions = (questionId?: string) => {
@@ -71,6 +106,7 @@ export default function GMPage() {
           <TabButton label="⚔️ Special Fights" active={activeTab === "specialFights"} onClick={() => setActiveTab("specialFights")} />
           <TabButton label="📁 Assets" active={activeTab === "assets"} onClick={() => setActiveTab("assets")} />
           <TabButton label="Loading Tips 💭" active={activeTab === "loadingTips"} onClick={() => setActiveTab("loadingTips")} />
+          <TabButton label="Export Center" active={activeTab === "exports"} onClick={() => setActiveTab("exports")} />
         </div>
       </header>
 
@@ -91,7 +127,16 @@ export default function GMPage() {
         {activeTab === "items" && <ItemsPanel />}
         {activeTab === "stories" && <StoriesPanel />}
         {activeTab === "loadingTips" && <LoadingTipsPanel />}
+        {activeTab === "exports" && <ExportCenterPanel />}
       </div>
     </main>
+  );
+}
+
+export default function GMPage() {
+  return (
+    <Suspense fallback={<div className="p-8">Loading...</div>}>
+      <GMDashboardContent />
+    </Suspense>
   );
 }
