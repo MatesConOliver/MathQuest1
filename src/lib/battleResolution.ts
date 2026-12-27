@@ -14,9 +14,17 @@ import {
   getMissingLevelMilestoneAchievements,
 } from './pkm';
 import { resolveEncounterDisplay } from './encounterDisplay';
+import {
+  ActiveQuestionTimerState,
+  getTimerDisplaySeconds,
+  syncQuestionTimer,
+} from './combatTimer';
+
+export const ESCAPE_SAVE_ERROR_MSG =
+  "We couldn't save your escape. Please check your connection and try again.";
 
 export type BattleTerminalOutcome = 'win' | 'loss' | 'escape';
-export type BattleResolutionStatus = 'active' | 'pending' | 'resolved';
+export type BattleResolutionStatus = 'active' | 'pending' | 'save_failed' | 'resolved';
 
 export interface BattleResolutionState {
   battleSessionId: number;
@@ -35,6 +43,8 @@ export interface BattleResolutionGuard {
   startNewBattle: () => number;
   tryAcquire: (outcome: BattleTerminalOutcome) => BattleResolutionAttempt;
   markResolved: (sessionId: number) => boolean;
+  markSaveFailed: (sessionId: number) => boolean;
+  beginRetry: (sessionId: number) => boolean;
   releaseOnFailure: (sessionId: number) => boolean;
   isActiveSession: (sessionId: number) => boolean;
   isLocked: () => boolean;
@@ -74,7 +84,7 @@ export function createBattleResolutionGuard(): BattleResolutionGuard {
           acquired: false,
           sessionId: state.battleSessionId,
           outcome: state.outcome,
-          reason: state.status === 'pending' ? 'already_pending' : 'already_resolved',
+          reason: state.status === 'resolved' ? 'already_resolved' : 'already_pending',
         };
       }
       state = {
@@ -96,6 +106,28 @@ export function createBattleResolutionGuard(): BattleResolutionGuard {
       state = {
         ...state,
         status: 'resolved',
+      };
+      return true;
+    },
+
+    markSaveFailed(sessionId: number): boolean {
+      if (state.battleSessionId !== sessionId || state.status !== 'pending') {
+        return false;
+      }
+      state = {
+        ...state,
+        status: 'save_failed',
+      };
+      return true;
+    },
+
+    beginRetry(sessionId: number): boolean {
+      if (state.battleSessionId !== sessionId || state.status !== 'save_failed') {
+        return false;
+      }
+      state = {
+        ...state,
+        status: 'pending',
       };
       return true;
     },
@@ -153,7 +185,9 @@ export interface WinResolutionResult {
   missingLevelMilestones: Record<string, PkmAchievementEntry>;
   newlyEarnedPkmReward: WinPkmReward | null;
   newlyEarnedLevelPkmRewards: WinPkmReward[];
+  pendingResolution?: PendingTerminalResolution;
   error?: unknown;
+  localError?: unknown;
 }
 
 export interface WinPersistencePayload {
@@ -175,6 +209,24 @@ export interface WinPersistencePayload {
   newlyEarnedLevelPkmRewards: WinPkmReward[];
 }
 
+export type PendingTerminalResolution =
+  | {
+      outcome: 'win';
+      sessionId: number;
+      encounterId: string;
+      storyFlag?: string;
+      payload: WinPersistencePayload;
+      persisted: boolean;
+      localApplied: boolean;
+    }
+  | {
+      outcome: 'loss';
+      sessionId: number;
+      payload: LossPersistencePayload;
+      persisted: boolean;
+      localApplied: boolean;
+    };
+
 export interface RunWinResolutionParams {
   guard: BattleResolutionGuard;
   character: Character;
@@ -187,9 +239,12 @@ export interface RunWinResolutionParams {
   buildIncrement: (value: number) => unknown;
   buildArrayUnion: (value: string) => unknown;
   persist: (updates: Record<string, unknown>) => Promise<void>;
+  preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: WinPersistencePayload) => void;
   onCommitted?: (payload: WinPersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
+  onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onLocalError?: (error: unknown, payload: WinPersistencePayload, sessionId: number) => void;
 }
 
 /**
@@ -211,9 +266,12 @@ export async function runTerminalWinResolution(
     buildIncrement,
     buildArrayUnion,
     persist,
+    preservePendingOnFailure = false,
     onBeforePersist,
     onCommitted,
     onError,
+    onSaveFailed,
+    onLocalError,
   } = params;
 
   const encounterId = encounter.id;
@@ -374,11 +432,26 @@ export async function runTerminalWinResolution(
 
   try {
     await persist(updates);
-    if (!guard.markResolved(sessionId)) {
+  } catch (error) {
+    if (preservePendingOnFailure) {
+      const marked = guard.markSaveFailed(sessionId);
+      const pendingResolution: PendingTerminalResolution = {
+        outcome: 'win',
+        sessionId,
+        encounterId,
+        storyFlag: encounter.winRewardStoryFlag,
+        payload,
+        persisted: false,
+        localApplied: false,
+      };
+      if (marked) {
+        onSaveFailed?.(error, pendingResolution);
+        onError?.(error, sessionId);
+      }
       return {
         executed: true,
         committed: false,
-        reason: 'stale_session',
+        reason: marked ? 'error' : 'stale_session',
         sessionId,
         encounterId,
         xpGain,
@@ -396,32 +469,11 @@ export async function runTerminalWinResolution(
         missingLevelMilestones,
         newlyEarnedPkmReward,
         newlyEarnedLevelPkmRewards,
+        pendingResolution: marked ? pendingResolution : undefined,
+        error,
       };
     }
 
-    onCommitted?.(payload, sessionId);
-    return {
-      executed: true,
-      committed: true,
-      sessionId,
-      encounterId,
-      xpGain,
-      goldGain,
-      skillsGained,
-      lootDrops,
-      oldLevel,
-      newLevel,
-      newXp,
-      hpGain,
-      pointsGain,
-      resolvedNewHp,
-      updatedInventory,
-      encounterAchievementEntry,
-      missingLevelMilestones,
-      newlyEarnedPkmReward,
-      newlyEarnedLevelPkmRewards,
-    };
-  } catch (error) {
     const released = guard.releaseOnFailure(sessionId);
     if (released) {
       onError?.(error, sessionId);
@@ -450,6 +502,62 @@ export async function runTerminalWinResolution(
       error,
     };
   }
+
+  if (!guard.markResolved(sessionId)) {
+    return {
+      executed: true,
+      committed: false,
+      reason: 'stale_session',
+      sessionId,
+      encounterId,
+      xpGain,
+      goldGain,
+      skillsGained,
+      lootDrops,
+      oldLevel,
+      newLevel,
+      newXp,
+      hpGain,
+      pointsGain,
+      resolvedNewHp,
+      updatedInventory,
+      encounterAchievementEntry,
+      missingLevelMilestones,
+      newlyEarnedPkmReward,
+      newlyEarnedLevelPkmRewards,
+    };
+  }
+
+  let localError: unknown;
+  try {
+    onCommitted?.(payload, sessionId);
+  } catch (err) {
+    localError = err;
+    onLocalError?.(err, payload, sessionId);
+  }
+
+  return {
+    executed: true,
+    committed: true,
+    sessionId,
+    encounterId,
+    xpGain,
+    goldGain,
+    skillsGained,
+    lootDrops,
+    oldLevel,
+    newLevel,
+    newXp,
+    hpGain,
+    pointsGain,
+    resolvedNewHp,
+    updatedInventory,
+    encounterAchievementEntry,
+    missingLevelMilestones,
+    newlyEarnedPkmReward,
+    newlyEarnedLevelPkmRewards,
+    ...(localError !== undefined ? { localError } : {}),
+  };
 }
 
 export function applyWinToCharacterState(
@@ -507,7 +615,9 @@ export interface LossResolutionResult {
   reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'error';
   sessionId: number;
   goldLoss: number;
+  pendingResolution?: PendingTerminalResolution;
   error?: unknown;
+  localError?: unknown;
 }
 
 export interface RunLossResolutionParams {
@@ -519,9 +629,12 @@ export interface RunLossResolutionParams {
   reason: string;
   buildIncrement: (value: number) => unknown;
   persist: (updates: Record<string, unknown>) => Promise<void>;
+  preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: LossPersistencePayload) => void;
   onCommitted?: (payload: LossPersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
+  onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onLocalError?: (error: unknown, payload: LossPersistencePayload, sessionId: number) => void;
 }
 
 /**
@@ -539,9 +652,12 @@ export async function runTerminalLossResolution(
     reason,
     buildIncrement,
     persist,
+    preservePendingOnFailure = false,
     onBeforePersist,
     onCommitted,
     onError,
+    onSaveFailed,
+    onLocalError,
   } = params;
 
   const attempt = guard.tryAcquire('loss');
@@ -580,24 +696,31 @@ export async function runTerminalLossResolution(
 
   try {
     await persist(updates);
-    if (!guard.markResolved(sessionId)) {
+  } catch (error) {
+    if (preservePendingOnFailure) {
+      const marked = guard.markSaveFailed(sessionId);
+      const pendingResolution: PendingTerminalResolution = {
+        outcome: 'loss',
+        sessionId,
+        payload,
+        persisted: false,
+        localApplied: false,
+      };
+      if (marked) {
+        onSaveFailed?.(error, pendingResolution);
+        onError?.(error, sessionId);
+      }
       return {
         executed: true,
         committed: false,
-        reason: 'stale_session',
+        reason: marked ? 'error' : 'stale_session',
         sessionId,
         goldLoss,
+        pendingResolution: marked ? pendingResolution : undefined,
+        error,
       };
     }
 
-    onCommitted?.(payload, sessionId);
-    return {
-      executed: true,
-      committed: true,
-      sessionId,
-      goldLoss,
-    };
-  } catch (error) {
     const released = guard.releaseOnFailure(sessionId);
     if (released) {
       onError?.(error, sessionId);
@@ -611,6 +734,289 @@ export async function runTerminalLossResolution(
       error,
     };
   }
+
+  if (!guard.markResolved(sessionId)) {
+    return {
+      executed: true,
+      committed: false,
+      reason: 'stale_session',
+      sessionId,
+      goldLoss,
+    };
+  }
+
+  let localError: unknown;
+  try {
+    onCommitted?.(payload, sessionId);
+  } catch (err) {
+    localError = err;
+    onLocalError?.(err, payload, sessionId);
+  }
+
+  return {
+    executed: true,
+    committed: true,
+    sessionId,
+    goldLoss,
+    ...(localError !== undefined ? { localError } : {}),
+  };
+}
+
+export interface RetryPendingResolutionParams {
+  pending: PendingTerminalResolution;
+  guard: BattleResolutionGuard;
+  persist: (updates: Record<string, unknown>) => Promise<void>;
+  onBeforePersist?: (pending: PendingTerminalResolution) => void;
+  onCommitted?: (pending: PendingTerminalResolution) => void;
+  onError?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onLocalError?: (error: unknown, pending: PendingTerminalResolution) => void;
+}
+
+export interface RetryPendingResolutionResult {
+  executed: boolean;
+  committed: boolean;
+  reason?:
+    | 'already_persisted'
+    | 'already_pending'
+    | 'already_resolved'
+    | 'stale_session'
+    | 'error';
+  pending: PendingTerminalResolution;
+  error?: unknown;
+  localError?: unknown;
+}
+
+/**
+ * Retries persistence of an already-frozen terminal resolution (win or loss) without
+ * recalculating rewards, loot instanceIds, durability wear, penalties, or PKM codes.
+ *
+ * - Strictly refuses concurrent retries while a write is pending.
+ * - Never releases the lock or retries persistence if onCommitted throws after a
+ *   confirmed write completion.
+ */
+export async function retryPendingResolution(
+  params: RetryPendingResolutionParams
+): Promise<RetryPendingResolutionResult> {
+  const { pending, guard, persist, onBeforePersist, onCommitted, onError, onLocalError } = params;
+
+  if (pending.persisted) {
+    return {
+      executed: false,
+      committed: true,
+      reason: 'already_persisted',
+      pending,
+    };
+  }
+
+  if (!guard.isActiveSession(pending.sessionId)) {
+    return {
+      executed: false,
+      committed: false,
+      reason: 'stale_session',
+      pending,
+    };
+  }
+
+  if (!guard.beginRetry(pending.sessionId)) {
+    const status = guard.getState().status;
+    return {
+      executed: false,
+      committed: false,
+      reason: status === 'resolved' ? 'already_resolved' : 'already_pending',
+      pending,
+    };
+  }
+
+  onBeforePersist?.(pending);
+
+  try {
+    await persist(pending.payload.updates);
+  } catch (error) {
+    const marked = guard.markSaveFailed(pending.sessionId);
+    if (marked) {
+      onError?.(error, pending);
+    }
+    return {
+      executed: true,
+      committed: false,
+      reason: marked ? 'error' : 'stale_session',
+      pending,
+      error,
+    };
+  }
+
+  if (!guard.markResolved(pending.sessionId)) {
+    return {
+      executed: true,
+      committed: false,
+      reason: 'stale_session',
+      pending,
+    };
+  }
+
+  // Mark persisted immediately after confirmed write completion, before any local UI callback.
+  pending.persisted = true;
+  const committedPending: PendingTerminalResolution = {
+    ...pending,
+    persisted: true,
+  };
+
+  let localError: unknown;
+  try {
+    onCommitted?.(committedPending);
+    committedPending.localApplied = true;
+    pending.localApplied = true;
+  } catch (err) {
+    localError = err;
+    onLocalError?.(err, committedPending);
+  }
+
+  return {
+    executed: true,
+    committed: true,
+    pending: committedPending,
+    ...(localError !== undefined ? { localError } : {}),
+  };
+}
+
+export interface EscapeConfirmContext {
+  sessionId: number;
+  questionInstanceId: number;
+}
+
+export type EscapeValidationRejectionReason =
+  | 'already_pending'
+  | 'already_resolved'
+  | 'battle_not_active'
+  | 'stale_session'
+  | 'stale_question'
+  | 'player_dead'
+  | 'question_resolved'
+  | 'timeout';
+
+export interface EscapeValidationParams {
+  guard: BattleResolutionGuard;
+  confirmContext: EscapeConfirmContext | null;
+  timerState: ActiveQuestionTimerState;
+  nowMs: number;
+  playerHp: number;
+  mode: string;
+  isBattleOver: boolean;
+}
+
+export interface EscapeValidationResult {
+  allowed: boolean;
+  reason?: EscapeValidationRejectionReason;
+  timerState: ActiveQuestionTimerState;
+  displaySeconds: number;
+  shouldTriggerTimeout: boolean;
+}
+
+/**
+ * Synchronously validates an escape confirmation against battle state, question instance,
+ * and real wall-clock deadline before accepting a retreat.
+ *
+ * Boundary rule: remainingGameMs <= 0 (or timedOut) means timeout wins immediately.
+ */
+export function validateEscapeConfirmation(
+  params: EscapeValidationParams
+): EscapeValidationResult {
+  const { guard, confirmContext, timerState, nowMs, playerHp, mode, isBattleOver } = params;
+  const guardState = guard.getState();
+
+  if (guardState.status === 'pending' || guardState.status === 'save_failed') {
+    return {
+      allowed: false,
+      reason: 'already_pending',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (guardState.status === 'resolved') {
+    return {
+      allowed: false,
+      reason: 'already_resolved',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (mode !== 'battle' || isBattleOver) {
+    return {
+      allowed: false,
+      reason: 'battle_not_active',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (playerHp <= 0) {
+    return {
+      allowed: false,
+      reason: 'player_dead',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (!confirmContext || confirmContext.sessionId !== guardState.battleSessionId) {
+    return {
+      allowed: false,
+      reason: 'stale_session',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (confirmContext.questionInstanceId !== timerState.instanceId) {
+    return {
+      allowed: false,
+      reason: 'stale_question',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (timerState.answered) {
+    return {
+      allowed: false,
+      reason: 'question_resolved',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  const synced = syncQuestionTimer(timerState, nowMs);
+  if (synced.state.timedOut || synced.state.remainingGameMs <= 0) {
+    const expiredState: ActiveQuestionTimerState = {
+      ...synced.state,
+      remainingGameMs: 0,
+      lastWallMs: null,
+      timedOut: true,
+    };
+    return {
+      allowed: false,
+      reason: 'timeout',
+      timerState: expiredState,
+      displaySeconds: 0,
+      shouldTriggerTimeout: true,
+    };
+  }
+
+  return {
+    allowed: true,
+    timerState: synced.state,
+    displaySeconds: synced.displaySeconds,
+    shouldTriggerTimeout: false,
+  };
 }
 
 export interface EscapePersistencePayload {
@@ -622,9 +1028,11 @@ export interface EscapePersistencePayload {
 export interface EscapeResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'error';
+  reason?: EscapeValidationRejectionReason | 'error';
   sessionId: number;
+  validation?: EscapeValidationResult;
   error?: unknown;
+  localError?: unknown;
 }
 
 export interface RunEscapeResolutionParams {
@@ -633,14 +1041,21 @@ export interface RunEscapeResolutionParams {
   battleInventory: InventoryItem[];
   consumedPotionInstanceIds: string[];
   playerHp: number;
+  validation?: EscapeValidationParams;
   persist: (updates: Record<string, unknown>) => Promise<void>;
-  onBeforePersist?: (payload: EscapePersistencePayload) => void;
+  onBeforePersist?: (
+    payload: EscapePersistencePayload,
+    validation?: EscapeValidationResult
+  ) => void;
   onCommitted?: (payload: EscapePersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
+  onLocalError?: (error: unknown, payload: EscapePersistencePayload, sessionId: number) => void;
 }
 
 /**
  * Resolves and persists a battle escape at most once for the current battle session.
+ * When `validation` is provided, wall-clock timeout priority and context checks run
+ * synchronously before acquiring the resolution lock.
  */
 export async function runTerminalEscapeResolution(
   params: RunEscapeResolutionParams
@@ -651,11 +1066,27 @@ export async function runTerminalEscapeResolution(
     battleInventory,
     consumedPotionInstanceIds,
     playerHp,
+    validation,
     persist,
     onBeforePersist,
     onCommitted,
     onError,
+    onLocalError,
   } = params;
+
+  let validationResult: EscapeValidationResult | undefined;
+  if (validation) {
+    validationResult = validateEscapeConfirmation(validation);
+    if (!validationResult.allowed) {
+      return {
+        executed: false,
+        committed: false,
+        reason: validationResult.reason,
+        sessionId: guard.getState().battleSessionId,
+        validation: validationResult,
+      };
+    }
+  }
 
   const attempt = guard.tryAcquire('escape');
   if (!attempt.acquired) {
@@ -664,6 +1095,7 @@ export async function runTerminalEscapeResolution(
       committed: false,
       reason: attempt.reason,
       sessionId: attempt.sessionId,
+      validation: validationResult,
     };
   }
 
@@ -683,25 +1115,10 @@ export async function runTerminalEscapeResolution(
     finalInventory,
   };
 
-  onBeforePersist?.(payload);
+  onBeforePersist?.(payload, validationResult);
 
   try {
     await persist(updates);
-    if (!guard.markResolved(sessionId)) {
-      return {
-        executed: true,
-        committed: false,
-        reason: 'stale_session',
-        sessionId,
-      };
-    }
-
-    onCommitted?.(payload, sessionId);
-    return {
-      executed: true,
-      committed: true,
-      sessionId,
-    };
   } catch (error) {
     const released = guard.releaseOnFailure(sessionId);
     if (released) {
@@ -712,7 +1129,50 @@ export async function runTerminalEscapeResolution(
       committed: false,
       reason: released ? 'error' : 'stale_session',
       sessionId,
+      validation: validationResult,
       error,
     };
   }
+
+  if (!guard.markResolved(sessionId)) {
+    return {
+      executed: true,
+      committed: false,
+      reason: 'stale_session',
+      sessionId,
+      validation: validationResult,
+    };
+  }
+
+  let localError: unknown;
+  try {
+    onCommitted?.(payload, sessionId);
+  } catch (err) {
+    localError = err;
+    onLocalError?.(err, payload, sessionId);
+  }
+
+  return {
+    executed: true,
+    committed: true,
+    sessionId,
+    validation: validationResult,
+    ...(localError !== undefined ? { localError } : {}),
+  };
+}
+
+/**
+ * Determines whether the post-answer review panel (highlighted options + explanation)
+ * may be shown. Paused/escaping states alone must NEVER reveal answers.
+ */
+export function shouldShowAnswerReview(params: {
+  isQuestionResolved: boolean;
+  isEscaping: boolean;
+  resolvingOutcome: BattleTerminalOutcome | null;
+}): boolean {
+  return (
+    params.isQuestionResolved &&
+    !params.isEscaping &&
+    params.resolvingOutcome !== 'escape'
+  );
 }

@@ -15,6 +15,7 @@ import {
   itemHasCombatBuffs,
   resolveItemDurability,
 } from "@/lib/gameStats";
+import { ESCAPE_SAVE_ERROR_MSG, shouldShowAnswerReview } from "@/lib/battleResolution";
 
 // RENDER HELPERS
 const renderLegacyMixedText = (text: string | undefined): React.ReactNode => {
@@ -160,6 +161,7 @@ interface BattleScreenProps {
   totalTime: number;
   isPaused: boolean;
   isEscaping: boolean;
+  isQuestionResolved?: boolean;
   isResolvingBattle?: boolean;
   resolvingOutcome?: 'win' | 'loss' | 'escape' | null;
   selectedChoice: number | null;
@@ -366,12 +368,22 @@ function StatusPlate({
 export function BattleScreen(props: BattleScreenProps) {
   const {
     character, foe, waveIndex = 0, totalWaves = 1, nextFoeName, currentQuestion, currentQIndex, totalQuestions, playerHp, playerMaxHp, foeHp, msg, timeLeft, totalTime,
-    isPaused, isResolvingBattle = false, resolvingOutcome = null, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
+    isPaused, isEscaping, isQuestionResolved, isResolvingBattle = false, resolvingOutcome = null, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
     setShowEscapeConfirm, showSubquestionMenu, abandonGroupTurnCost, handleAnswer, nextQuestion, continueSubquestion, abandonGroup,
     skipQuestion, executeEscape, usePotion, subArea, locationOrder, locationName, combatEffect, user,
     specialFightActive, activeSpecialFightId, isPhase2, phase2SpeedPercent, onCompleteSpecialFight,
     combatBuffs
   } = props;
+
+  const effectiveQuestionResolved = isQuestionResolved ?? selectedChoice !== null;
+  const isEscapeInProgress = isEscaping || resolvingOutcome === 'escape';
+  const isActionBlocked = isResolvingBattle || isEscapeInProgress;
+  const showReview = shouldShowAnswerReview({
+    isQuestionResolved: effectiveQuestionResolved,
+    isEscaping,
+    resolvingOutcome,
+  });
+  const showEscapeErrorBanner = !isEscapeInProgress && !showReview && msg === ESCAPE_SAVE_ERROR_MSG;
 
   const [showAnswers, setShowAnswers] = useState(false);
   const [showSolutionModal, setShowSolutionModal] = useState(false);
@@ -601,15 +613,42 @@ export function BattleScreen(props: BattleScreenProps) {
           {/* RIGHT: COMMAND & CHOICE CONSOLE (Fixed 7 columns on desktop, stable container) */}
           <div className="md:col-span-7 flex flex-col justify-center min-h-[140px] sm:min-h-[160px] max-h-[38vh] sm:max-h-[44vh]">
             <div className="bg-gray-900/90 rounded-2xl p-2.5 sm:p-3 border border-white/20 shadow-xl flex flex-col h-full min-h-[140px] sm:min-h-[160px] max-h-[38vh] sm:max-h-[44vh] overflow-hidden">
+              {showEscapeErrorBanner && (
+                <div
+                  role="alert"
+                  className="shrink-0 mb-2 px-3 py-1.5 rounded-xl bg-red-950/90 border border-red-500/60 text-red-200 text-xs font-bold text-center"
+                >
+                  {msg}
+                </div>
+              )}
+
+              {/* ESCAPE SAVING / TRANSITION PANEL (NEVER REVEALS ANSWERS OR EXPLANATIONS) */}
+              {isEscapeInProgress && !showReview && (
+                <div
+                  role="status"
+                  className="flex flex-col items-center justify-center h-full gap-3 text-center px-4"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="inline-block w-8 h-8 border-4 border-yellow-400 border-t-transparent rounded-full animate-spin"
+                  />
+                  <p className="text-sm sm:text-base font-black text-white tracking-wide">
+                    {isEscaping && msg ? msg : 'Saving your progress...'}
+                  </p>
+                </div>
+              )}
               
               {/* MODE 1: POKEMON COMMAND MENU (FIGHT / BAG / SKIP / RUN) */}
-              {!showAnswers && !isPaused && (
+              {!showAnswers && !isPaused && !isEscapeInProgress && !showReview && (
                 <div className="flex flex-col h-full justify-between gap-2">
                   <div className="grid grid-cols-2 gap-2 sm:gap-2.5 flex-1 items-stretch">
                     {/* 1. FIGHT / ANSWER (Primary yellow button) */}
                     <button
-                      onClick={() => setShowAnswers(true)}
-                      className="bg-yellow-400 hover:bg-yellow-300 text-gray-950 font-black py-2.5 sm:py-3 px-3 rounded-xl shadow-lg border-2 border-yellow-200 transition-transform hover:scale-[1.01] active:scale-95 flex flex-col items-center justify-center gap-0.5"
+                      onClick={() => {
+                        if (!isActionBlocked) setShowAnswers(true);
+                      }}
+                      disabled={isActionBlocked}
+                      className="bg-yellow-400 hover:bg-yellow-300 disabled:opacity-50 disabled:cursor-not-allowed text-gray-950 font-black py-2.5 sm:py-3 px-3 rounded-xl shadow-lg border-2 border-yellow-200 transition-transform hover:scale-[1.01] active:scale-95 flex flex-col items-center justify-center gap-0.5"
                     >
                       <GameIcon name="fight" fallback="⚔️" size="xl" />
                       <span className="text-xs sm:text-sm tracking-wider uppercase font-black">Answer</span>
@@ -617,8 +656,11 @@ export function BattleScreen(props: BattleScreenProps) {
 
                     {/* 2. BACKPACK */}
                     <button
-                      onClick={() => setShowInventory(true)}
-                      className="bg-slate-800 hover:bg-slate-700 text-white font-bold py-2.5 sm:py-3 px-3 rounded-xl shadow-md border border-slate-600 transition-transform hover:scale-[1.01] active:scale-95 flex flex-col items-center justify-center gap-0.5"
+                      onClick={() => {
+                        if (!isActionBlocked) setShowInventory(true);
+                      }}
+                      disabled={isActionBlocked}
+                      className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-2.5 sm:py-3 px-3 rounded-xl shadow-md border border-slate-600 transition-transform hover:scale-[1.01] active:scale-95 flex flex-col items-center justify-center gap-0.5"
                     >
                       <GameIcon name="inventory" fallback="🎒" size="xl" />
                       <span className="text-xs sm:text-sm tracking-wider uppercase font-bold">Backpack</span>
@@ -627,7 +669,7 @@ export function BattleScreen(props: BattleScreenProps) {
                     {/* 3. SKIP TURN */}
                     <button
                       onClick={skipQuestion}
-                      disabled={isResolvingBattle}
+                      disabled={isActionBlocked}
                       className="bg-gray-800 hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed text-gray-300 hover:text-white font-bold py-2 px-3 rounded-xl shadow border border-gray-700 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
                     >
                       <span>⏭</span> Skip Turn
@@ -636,19 +678,19 @@ export function BattleScreen(props: BattleScreenProps) {
                     {/* 4. FLEE / RUN */}
                     <button
                       onClick={() => {
-                        if (!isResolvingBattle) setShowEscapeConfirm(true);
+                        if (!isActionBlocked) setShowEscapeConfirm(true);
                       }}
-                      disabled={isResolvingBattle}
+                      disabled={isActionBlocked}
                       className="bg-red-950/80 hover:bg-red-900 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 font-bold py-2 px-3 rounded-xl shadow border border-red-800/60 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
                     >
-                      <GameIcon name="escape" fallback="🏃" size="sm" className="mr-1" /> {resolvingOutcome === 'escape' ? 'Saving...' : 'Retreat'}
+                      <GameIcon name="escape" fallback="🏃" size="sm" className="mr-1" /> Retreat
                     </button>
                   </div>
                 </div>
               )}
 
               {/* MODE 2: MULTIPLE CHOICE OPTIONS (A, B, C, D) - CRISP, FRAMED IMAGES & READABLE MATH */}
-              {showAnswers && !isPaused && (
+              {showAnswers && !isPaused && !isEscapeInProgress && !showReview && (
                 <div className="flex flex-col h-full overflow-hidden">
                   <div className="shrink-0 flex justify-start items-center mb-1.5 pb-1 border-b border-gray-800">
                     <button
@@ -671,7 +713,8 @@ export function BattleScreen(props: BattleScreenProps) {
                             <button
                               key={idx}
                               onClick={() => handleAnswer(idx)}
-                              className="relative flex flex-col items-center justify-center p-2 rounded-xl bg-gray-800/90 border border-white/20 hover:border-yellow-400 hover:ring-2 hover:ring-yellow-400/40 shadow-md transition-all active:scale-95 group overflow-hidden min-h-[110px] max-h-[135px]"
+                              disabled={isActionBlocked}
+                              className="relative flex flex-col items-center justify-center p-2 rounded-xl bg-gray-800/90 border border-white/20 hover:border-yellow-400 hover:ring-2 hover:ring-yellow-400/40 disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-all active:scale-95 group overflow-hidden min-h-[110px] max-h-[135px]"
                             >
                               <span className="absolute top-2 left-2 w-6 h-6 rounded-md bg-black/90 text-yellow-300 font-black text-xs flex items-center justify-center border border-white/20 z-10 shadow">
                                 {optionLetter}
@@ -696,7 +739,8 @@ export function BattleScreen(props: BattleScreenProps) {
                           <button
                             key={idx}
                             onClick={() => handleAnswer(idx)}
-                            className="bg-gray-800/95 hover:bg-yellow-400 text-white hover:text-gray-950 font-bold p-3 rounded-xl border border-white/20 hover:border-yellow-200 shadow-md transition-all hover:scale-[1.01] active:scale-95 text-xs sm:text-sm flex items-center gap-3 text-left justify-start group min-h-[56px]"
+                            disabled={isActionBlocked}
+                            className="bg-gray-800/95 hover:bg-yellow-400 disabled:opacity-50 disabled:cursor-not-allowed text-white hover:text-gray-950 font-bold p-3 rounded-xl border border-white/20 hover:border-yellow-200 shadow-md transition-all hover:scale-[1.01] active:scale-95 text-xs sm:text-sm flex items-center gap-3 text-left justify-start group min-h-[56px]"
                           >
                             <span className="w-7 h-7 rounded-lg bg-black/80 text-yellow-400 group-hover:bg-black group-hover:text-yellow-300 font-black text-xs flex items-center justify-center shrink-0 border border-white/20">
                               {optionLetter}
@@ -712,8 +756,8 @@ export function BattleScreen(props: BattleScreenProps) {
                 </div>
               )}
 
-              {/* MODE 3: POST-ANSWER REVIEW CONSOLE (EXACTLY ONE LIGHTBULB, HIGHLIGHTED CHOICES, PINNED NON-OVERLAPPING FOOTER) */}
-              {isPaused && (
+              {/* MODE 3: POST-ANSWER REVIEW CONSOLE (ONLY WHEN QUESTION IS GENUINELY RESOLVED) */}
+              {showReview && (
                 <div className="flex flex-col h-full overflow-hidden">
                   {/* Outcome Header with Ask for Explanation Button */}
                   <div className="shrink-0 flex justify-end items-center pb-2 border-b border-gray-800">
@@ -843,31 +887,31 @@ export function BattleScreen(props: BattleScreenProps) {
                       ) : (
                         <button
                           onClick={nextQuestion}
-                          disabled={isResolvingBattle}
+                          disabled={isActionBlocked}
                           className="w-full bg-gradient-to-r from-yellow-400 via-amber-400 to-yellow-500 hover:from-yellow-300 hover:to-amber-300 disabled:opacity-60 disabled:cursor-not-allowed text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                         >
                           <GameIcon name="victory" fallback="🏆" size="sm" />
-                          <span>{isResolvingBattle ? 'Saving...' : 'Claim Victory!'}</span>
+                          <span>{isResolvingBattle ? 'Saving your progress...' : 'Claim Victory!'}</span>
                           <span className="text-xl">{isResolvingBattle ? '⏳' : '🎉'}</span>
                         </button>
                       )
                     ) : playerHp <= 0 ? (
                       <button
                         onClick={nextQuestion}
-                        disabled={isResolvingBattle}
+                        disabled={isActionBlocked}
                         className="w-full bg-red-700 hover:bg-red-600 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                       >
                         <GameIcon name="defeat" fallback="💀" size="sm" />
-                        <span>{isResolvingBattle ? 'Saving...' : 'You Have Fallen... Continue'}</span>
+                        <span>{isResolvingBattle ? 'Saving your progress...' : 'You Have Fallen... Continue'}</span>
                         <span className="text-xl">{isResolvingBattle ? '⏳' : '➡️'}</span>
                       </button>
                     ) : (
                       <button
                         onClick={nextQuestion}
-                        disabled={isResolvingBattle}
+                        disabled={isActionBlocked}
                         className="w-full bg-yellow-400 hover:bg-yellow-300 disabled:opacity-60 disabled:cursor-not-allowed text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                       >
-                        <span>{isResolvingBattle ? 'Saving...' : 'Next Question'}</span>
+                        <span>{isResolvingBattle ? 'Saving your progress...' : 'Next Question'}</span>
                         <span className="text-xl">{isResolvingBattle ? '⏳' : '➡️'}</span>
                       </button>
                     )}
@@ -881,7 +925,7 @@ export function BattleScreen(props: BattleScreenProps) {
       </footer>
 
       {/* 4. MODALS (OBJECTS, ESCAPE, SOLUTION) */}
-      {showInventory && (
+      {showInventory && !isActionBlocked && (
         <ObjectsModal
           character={character}
           inventory={inventory}
@@ -893,12 +937,12 @@ export function BattleScreen(props: BattleScreenProps) {
         />
       )}
 
-      {showEscapeConfirm && (
+      {showEscapeConfirm && !isActionBlocked && (
         <EscapeConfirm
           isSaving={isResolvingBattle}
           onConfirm={executeEscape}
           onCancel={() => {
-            if (!isResolvingBattle) setShowEscapeConfirm(false);
+            if (!isActionBlocked) setShowEscapeConfirm(false);
           }}
         />
       )}
@@ -1371,7 +1415,7 @@ function EscapeConfirm({
             disabled={isSaving}
             className="w-full bg-red-600 hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold py-2.5 px-4 rounded-xl transition-all active:scale-95"
           >
-            {isSaving ? 'Saving...' : 'Yes, Escape'}
+            {isSaving ? 'Saving your progress...' : 'Yes, Escape'}
           </button>
           <button
             onClick={onCancel}

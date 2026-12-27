@@ -10,6 +10,7 @@ import { BattleIntro } from './components/BattleIntro';
 import { BattleScreen } from './components/BattleScreen';
 import { VictoryScreen } from './components/VictoryScreen';
 import { DefeatScreen } from './components/DefeatScreen';
+import { SaveRecoveryScreen } from './components/SaveRecoveryScreen';
 import { StoryPlayer } from '@/components/StoryPlayer';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { resolvePhase2SpeedPercent } from '@/lib/combatTimer';
@@ -86,6 +87,7 @@ export default function PlayClient() {
           totalTime={battle.totalTime}
           isPaused={battle.isPaused}
           isEscaping={battle.isEscaping}
+          isQuestionResolved={battle.isQuestionResolved}
           isResolvingBattle={battle.isResolvingBattle}
           resolvingOutcome={battle.resolvingOutcome}
           selectedChoice={battle.selectedChoice}
@@ -134,6 +136,15 @@ export default function PlayClient() {
       );
     case 'lose':
       return <DefeatScreen msg={battle.msg} onTryAgain={battle.handleFightAgain} onReturnToMap={battle.handleReturnToMap} />;
+    case 'save_error':
+      return (
+        <SaveRecoveryScreen
+          outcome={battle.pendingSaveOutcome || 'win'}
+          isRetrying={battle.isRetryingSave}
+          retryFailed={battle.saveRetryFailed}
+          onRetry={battle.handleRetryPendingSave}
+        />
+      );
     default:
       return (
         <Lobby
