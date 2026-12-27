@@ -61,6 +61,32 @@ export function resolvePhase2SpeedPercent(phase2SpeedPercent?: number | null): n
 }
 
 /**
+ * Validates GM Phase 2 speed input (0..100 inclusive).
+ * - Empty / null / undefined => valid default 25 (never silently coerced to 0).
+ * - Explicit 0 => valid 0.
+ * - Out-of-range or non-finite => invalid with user-facing error message.
+ */
+export function parsePhase2SpeedInput(
+  raw: string | number | null | undefined
+): { valid: boolean; value: number; error?: string } {
+  if (raw === null || raw === undefined) {
+    return { valid: true, value: 25 };
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
+    return { valid: true, value: 25 };
+  }
+  const num = typeof raw === 'number' ? raw : Number(raw.trim());
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    return {
+      valid: false,
+      value: 25,
+      error: 'Phase 2 speed must be a number between 0% and 100%.',
+    };
+  }
+  return { valid: true, value: resolvePhase2SpeedPercent(num) };
+}
+
+/**
  * Computes Phase 2 timer consumption rate (e.g. 25 => 1.25x faster clock).
  * Applies to real-time consumption rate only, never mutates initialEffectiveSeconds.
  */

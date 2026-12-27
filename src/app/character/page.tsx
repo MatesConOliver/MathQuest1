@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { auth, db } from "@/lib/firebase";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { doc, onSnapshot, updateDoc, collection, getDocs, increment } from "firebase/firestore";
+import { doc, onSnapshot, updateDoc, collection, getDocs, increment, runTransaction } from "firebase/firestore";
 import { GameItem, InventoryItem, Character } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { BlockMath } from 'react-katex';
@@ -25,8 +25,15 @@ import {
   isBrokenWeaponInstance,
   itemHasCombatBuffs,
   itemHasHeal,
+  resolveItemDurability,
 } from "@/lib/gameStats";
 import { canSellItem, isAchievementLogItem as isLogItem, isAdminProtectedItem, isGmGiftConsumable } from "@/lib/itemPolicy";
+import {
+  calculateXpToNextLevel,
+  isRareCandyItem,
+  mergePkmAchievements,
+  resolveRareCandyProgression,
+} from "@/lib/levelProgression";
 
 // --- COMPONENTS ---
 
@@ -272,11 +279,18 @@ const InventoryItemCard = ({
                 </div>
               )}
                 
-              {isWeapon && item.maxDurability ? (
-                <div className="mt-2 w-full max-w-[130px]">
-                  <DurabilityBar current={item.durability || 0} max={item.maxDurability} />
-                </div>
-              ) : null}
+              {(() => {
+                if (!isWeapon) return null;
+                const dur = resolveItemDurability(item, def);
+                if (!dur.hasDurability || dur.maxDurability === null || dur.currentDurability === null) {
+                  return null;
+                }
+                return (
+                  <div className="mt-2 w-full max-w-[130px]">
+                    <DurabilityBar current={dur.currentDurability} max={dur.maxDurability} />
+                  </div>
+                );
+              })()}
           </div>
           {def.imageUrl ? (
             <img 
@@ -454,16 +468,24 @@ function EquipRow({ slotName, slotKey, equippedId, gameItems, inventory, onUnequ
             </span>
           </div>
 
-          {/* NO other stats displayed directly, ONLY durability bar for weapons */}
-          {isWeaponSlot && instance && instance.maxDurability ? (
-            <div className="mt-1.5 max-w-[180px]">
-              <DurabilityBar current={instance.durability || 0} max={instance.maxDurability} />
-            </div>
-          ) : def ? (
-            <div className="text-[10px] text-gray-400 dark:text-gray-500 italic mt-0.5">
-              Hover to view stats
-            </div>
-          ) : null}
+          {/* NO other stats displayed directly, ONLY durability bar for weapons with valid durability */}
+          {(() => {
+            if (isWeaponSlot && instance) {
+              const dur = resolveItemDurability(instance, def);
+              if (dur.hasDurability && dur.maxDurability !== null && dur.currentDurability !== null) {
+                return (
+                  <div className="mt-1.5 max-w-[180px]">
+                    <DurabilityBar current={dur.currentDurability} max={dur.maxDurability} />
+                  </div>
+                );
+              }
+            }
+            return def ? (
+              <div className="text-[10px] text-gray-400 dark:text-gray-500 italic mt-0.5">
+                Hover to view stats
+              </div>
+            ) : null;
+          })()}
         </div>
       </div>
 
@@ -574,6 +596,7 @@ export default function CharacterPage() {
   const [previewX, setPreviewX] = useState(1);
   const [showAchievementLogModal, setShowAchievementLogModal] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
+  const rareCandyInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
@@ -896,47 +919,115 @@ export default function CharacterPage() {
 
     if (!def) return;
 
-    // Rare Candy
-    if (item.itemId === 'rare-candy' || def.name.toLowerCase() === 'rare candy') {
-        const newLevel = char.level + 1;
-        const newHp = char.maxHp + 5;
-        let newInventory = char.inventory.filter(i => i.instanceId !== item.instanceId);
-        const missingMilestones = char.pkmStudentId
-          ? getMissingLevelMilestoneAchievements(newLevel, char.pkmStudentId, char.pkmAchievements || {})
-          : {};
-        const hasNewMilestone = Object.keys(missingMilestones).length > 0;
-        if (hasNewMilestone) {
-          newInventory = ensureAchievementLogItem(newInventory);
+    // Rare Candy (atomic transaction granting identical permanent benefits as XP level-up)
+    if (isRareCandyItem(item, def)) {
+        if (!item.instanceId || rareCandyInFlightRef.current.has(item.instanceId)) {
+          return;
+        }
+        if (!char.inventory.some(i => i.instanceId === item.instanceId)) {
+          return;
         }
 
-        const updatedAchievements = hasNewMilestone
-          ? { ...(char.pkmAchievements || {}), ...missingMilestones }
-          : char.pkmAchievements;
+        rareCandyInFlightRef.current.add(item.instanceId);
+        try {
+          const charRef = doc(db, "characters", user.uid);
+          const committed = await runTransaction(db, async (tx) => {
+            const snap = await tx.get(charRef);
+            if (!snap.exists()) {
+              return null;
+            }
+            const currentData = snap.data() as Character;
+            const currentInv = Array.isArray(currentData.inventory) ? currentData.inventory : [];
+            if (!currentInv.some(i => i.instanceId === item.instanceId)) {
+              return null;
+            }
 
-        setChar({
-          ...char,
-          level: newLevel,
-          maxHp: newHp,
-          inventory: newInventory,
-          ...(updatedAchievements ? { pkmAchievements: updatedAchievements } : {}),
-        });
+            const progression = resolveRareCandyProgression({
+              level: currentData.level || 1,
+              xp: currentData.xp || 0,
+              baseMaxHp: currentData.maxHp || 0,
+              currentHp: currentData.hp ?? currentData.maxHp ?? 0,
+              unspentPoints: currentData.unspentPoints,
+              equipment: currentData.equipment,
+              inventory: currentInv,
+              gameItems,
+            });
 
-        const candyUpdates: Record<string, any> = {
-          level: increment(1),
-          maxHp: increment(5),
-          inventory: newInventory,
-        };
-        for (const [actId, entry] of Object.entries(missingMilestones)) {
-          candyUpdates[`pkmAchievements.${actId}`] = entry;
+            let nextInventory = currentInv.filter(i => i.instanceId !== item.instanceId);
+            const missingMilestones = currentData.pkmStudentId
+              ? getMissingLevelMilestoneAchievements(
+                  progression.newLevel,
+                  currentData.pkmStudentId,
+                  currentData.pkmAchievements || {}
+                )
+              : {};
+            const hasNewMilestone = Object.keys(missingMilestones).length > 0;
+            if (hasNewMilestone) {
+              nextInventory = ensureAchievementLogItem(nextInventory);
+            }
+
+            const updatedAchievements = mergePkmAchievements(
+              currentData.pkmAchievements,
+              null,
+              missingMilestones
+            );
+
+            const candyUpdates: Record<string, unknown> = {
+              level: progression.newLevel,
+              maxHp: progression.newBaseMaxHp,
+              hp: progression.newHp,
+              unspentPoints: progression.newUnspentPoints,
+              inventory: nextInventory,
+            };
+            for (const [actId, entry] of Object.entries(missingMilestones)) {
+              candyUpdates[`pkmAchievements.${actId}`] = entry;
+            }
+
+            tx.update(charRef, candyUpdates);
+
+            return {
+              progression,
+              nextInventory,
+              hasNewMilestone,
+              updatedAchievements,
+            };
+          });
+
+          if (!committed) {
+            return;
+          }
+
+          setChar(prev => {
+            if (!prev) return null;
+            return {
+              ...prev,
+              level: committed.progression.newLevel,
+              maxHp: committed.progression.newBaseMaxHp,
+              hp: committed.progression.newHp,
+              unspentPoints: committed.progression.newUnspentPoints,
+              inventory: committed.nextInventory,
+              ...(committed.updatedAchievements
+                ? { pkmAchievements: committed.updatedAchievements }
+                : {}),
+            };
+          });
+
+          playSfx("/upgrade-sfx.mp3");
+          const hpText = `+${committed.progression.effectiveHpGain} HP`;
+          const baseMsg = `✨ LEVEL UP! +${committed.progression.hpGain} Max HP, ${hpText} and +${committed.progression.pointsGain} Attribute Point!`;
+          setMsg(
+            committed.hasNewMilestone
+              ? `${baseMsg} Earned Pokemáticos Level ${committed.progression.newLevel} code in your Achievement Log!`
+              : baseMsg
+          );
+          setTimeout(() => setMsg(""), committed.hasNewMilestone ? 4500 : 3000);
+        } catch (error) {
+          console.error("Error using Rare Candy:", error);
+          setMsg("Could not use Rare Candy. Please try again.");
+          setTimeout(() => setMsg(""), 3000);
+        } finally {
+          rareCandyInFlightRef.current.delete(item.instanceId);
         }
-        await updateDoc(doc(db, "characters", user.uid), candyUpdates);
-        playSfx("/upgrade-sfx.mp3");
-        setMsg(
-          hasNewMilestone
-            ? `✨ LEVEL UP! Earned Pokemáticos Level ${newLevel} code in your Achievement Log!`
-            : "✨ LEVEL UP!"
-        );
-        setTimeout(() => setMsg(""), hasNewMilestone ? 4500 : 2500);
         return;
     }
 
@@ -1033,13 +1124,7 @@ export default function CharacterPage() {
 
           {/* XP BAR SECTION START */}
           {(() => {
-            // 1. Calculate XP needed based on your formula
-            const base = 3 * char.level * char.level - 3 * char.level + 1;
-            // Math.max(0, ...) ensures we don't sqrt a negative number if level gets too high
-            const modifier = Math.sqrt(Math.max(0, 1 - 0.005 * char.level)); 
-            const nextLevelXp = Math.max(1, Math.floor(base * modifier));
-            
-            // 2. Calculate percentage for the bar width
+            const nextLevelXp = calculateXpToNextLevel(char.level);
             const xpPercent = Math.min(100, Math.max(0, (char.xp / nextLevelXp) * 100));
 
             return (

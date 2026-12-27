@@ -15,7 +15,14 @@ import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
 import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
 import { canBuyItem, canRepairItem, canSellItem, getEquippedSlotForInstance, UNEQUIP_BEFORE_SELL_MSG } from "@/lib/itemPolicy";
-import { formatItemStatEntries, isBrokenWeaponInstance, isWeaponItem } from "@/lib/gameStats";
+import {
+  applyItemRepairToInstance,
+  createInventoryItemInstance,
+  formatItemStatEntries,
+  isBrokenWeaponInstance,
+  isWeaponItem,
+  resolveItemDurability,
+} from "@/lib/gameStats";
 
 type ShopTab = 'buy' | 'sell' | 'repair';
 
@@ -257,16 +264,7 @@ function ShopContent() {
     setMsg("Purchasing...");
     try {
       const charRef = doc(db, "characters", user.uid);
-      const isWep = item.slot === "mainHand" || item.slot === "offHand" || item.type === "weapon";
-      const newItem: InventoryItem = {
-        itemId: item.id,
-        obtainedAt: Date.now(),
-        instanceId: crypto.randomUUID(),
-        ...(isWep && item.maxDurability ? { 
-          durability: item.maxDurability, 
-          maxDurability: item.maxDurability 
-        } : {})
-      };
+      const newItem = createInventoryItemInstance(item.id, item);
 
       await updateDoc(charRef, {
         gold: increment(-item.price),
@@ -343,17 +341,20 @@ function ShopContent() {
       setTimeout(() => setMsg(""), 2500);
       return;
     }
-    const broken = isBroken(invItem, def);
+    const durability = resolveItemDurability(invItem, def);
+    if (!durability.hasDurability || durability.maxDurability === null) {
+      setMsg("This item does not need repairs.");
+      setTimeout(() => setMsg(""), 2000);
+      return;
+    }
 
-    if (broken) {
+    if (durability.isBroken) {
       setMsg("Broken weapons cannot be repaired! You can only sell them for scrap.");
       setTimeout(() => setMsg(""), 2500);
       return;
     }
 
-    const maxDur = invItem.maxDurability || def?.maxDurability || 10;
-    const curDur = invItem.durability ?? maxDur;
-    if (curDur >= maxDur) {
+    if (durability.isPristine) {
       setMsg("This weapon is already at maximum durability.");
       setTimeout(() => setMsg(""), 2000);
       return;
@@ -366,19 +367,19 @@ function ShopContent() {
       return;
     }
 
+    const repairedInstance = applyItemRepairToInstance(invItem, def);
+    if (!repairedInstance) {
+      setMsg("This item cannot be repaired.");
+      setTimeout(() => setMsg(""), 2000);
+      return;
+    }
+
     setMsg("Smithing & repairing weapon...");
     try {
       const charRef = doc(db, "characters", user.uid);
-      const updatedInventory = (character.inventory || []).map(i => {
-        if (i.instanceId === invItem.instanceId) {
-          return {
-            ...i,
-            durability: maxDur,
-            maxDurability: maxDur
-          };
-        }
-        return i;
-      });
+      const updatedInventory = (character.inventory || []).map(i =>
+        i.instanceId === invItem.instanceId ? repairedInstance : i
+      );
 
       await updateDoc(charRef, {
         gold: increment(-repairCost),
@@ -814,14 +815,20 @@ function ShopContent() {
                         </div>
 
                         {/* Durability bar if applicable */}
-                        {(selectedSellItem.maxDurability || def?.maxDurability) ? (
-                          <div className="pt-1">
-                            <ShopDurabilityBar
-                              current={selectedSellItem.durability ?? selectedSellItem.maxDurability ?? 10}
-                              max={selectedSellItem.maxDurability || def?.maxDurability || 10}
-                            />
-                          </div>
-                        ) : null}
+                        {(() => {
+                          const dur = resolveItemDurability(selectedSellItem, def);
+                          if (!dur.hasDurability || dur.maxDurability === null || dur.currentDurability === null) {
+                            return null;
+                          }
+                          return (
+                            <div className="pt-1">
+                              <ShopDurabilityBar
+                                current={dur.currentDurability}
+                                max={dur.maxDurability}
+                              />
+                            </div>
+                          );
+                        })()}
 
                         <p className="text-xs text-gray-300 italic leading-relaxed py-1">
                           &ldquo;{def?.description || "A possession carried in your journey."}&rdquo;
@@ -876,10 +883,11 @@ function ShopContent() {
                   {repairableList.map((inv) => {
                     const def = allItemsMap[inv.itemId];
                     const isSelected = selectedRepairInstanceId === inv.instanceId;
-                    const maxDur = inv.maxDurability || def?.maxDurability || 10;
-                    const curDur = inv.durability ?? maxDur;
-                    const broken = isBroken(inv, def);
-                    const isPristine = curDur >= maxDur;
+                    const dur = resolveItemDurability(inv, def);
+                    const maxDur = dur.maxDurability;
+                    const curDur = dur.currentDurability;
+                    const broken = dur.isBroken;
+                    const isPristine = dur.isPristine;
                     const repairCost = getRepairCost(def);
                     const displayName = def?.name || "Weapon";
                     const equippedSlot = getEquippedSlot(inv.instanceId);
@@ -917,9 +925,15 @@ function ShopContent() {
                             )}
                           </div>
 
-                          <div className="mt-1.5">
-                            <ShopDurabilityBar current={curDur} max={maxDur} />
-                          </div>
+                          {dur.hasDurability && curDur !== null && maxDur !== null ? (
+                            <div className="mt-1.5">
+                              <ShopDurabilityBar current={curDur} max={maxDur} />
+                            </div>
+                          ) : (
+                            <div className="mt-1.5 text-[10px] font-mono text-gray-500">
+                              No durability limit
+                            </div>
+                          )}
                         </div>
 
                         {/* Status / Cost Tag */}
@@ -948,10 +962,11 @@ function ShopContent() {
               {selectedRepairItem && (
                 (() => {
                   const def = allItemsMap[selectedRepairItem.itemId];
-                  const maxDur = selectedRepairItem.maxDurability || def?.maxDurability || 10;
-                  const curDur = selectedRepairItem.durability ?? maxDur;
-                  const broken = isBroken(selectedRepairItem, def);
-                  const isPristine = curDur >= maxDur;
+                  const dur = resolveItemDurability(selectedRepairItem, def);
+                  const maxDur = dur.maxDurability;
+                  const curDur = dur.currentDurability;
+                  const broken = dur.isBroken;
+                  const isPristine = dur.isPristine;
                   const repairCost = getRepairCost(def);
                   const canAfford = (character?.gold || 0) >= repairCost;
                   const originalPrice = def?.price || def?.goldValue || 10;
@@ -983,9 +998,15 @@ function ShopContent() {
                         </div>
 
                         {/* Durability Meter */}
-                        <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2">
-                          <ShopDurabilityBar current={curDur} max={maxDur} />
-                        </div>
+                        {dur.hasDurability && curDur !== null && maxDur !== null ? (
+                          <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2">
+                            <ShopDurabilityBar current={curDur} max={maxDur} />
+                          </div>
+                        ) : (
+                          <div className="p-3 rounded-xl bg-black/40 border border-white/10 text-xs text-gray-400">
+                            This weapon does not have durability wear.
+                          </div>
+                        )}
 
                         {/* Broken Weapon Case */}
                         {broken ? (

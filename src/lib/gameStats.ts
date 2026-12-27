@@ -71,41 +71,222 @@ export function getHealPercentFraction(mult?: number | null): number {
   return mult > 1 ? mult - 1 : mult;
 }
 
+export interface ResolvedItemDurability {
+  isWeapon: boolean;
+  hasDurability: boolean;
+  maxDurability: number | null;
+  currentDurability: number | null;
+  isBroken: boolean;
+  isPristine: boolean;
+  canRepair: boolean;
+}
+
+export interface CreateInventoryInstanceOptions {
+  instanceId?: string;
+  obtainedAt?: number;
+  idGenerator?: () => string;
+  customData?: InventoryItem['customData'];
+}
+
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isArmorOrHeadDefinition(def?: GameItem | null): boolean {
+  return def?.slot === 'armor' || def?.slot === 'head' || def?.type === 'armor';
+}
+
+function isWeaponDefinition(def?: GameItem | null): boolean {
+  return def?.slot === 'mainHand' || def?.slot === 'offHand' || def?.type === 'weapon';
+}
+
+function generateDefaultInstanceId(): string {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /**
  * Checks whether an item represents a weapon (mainHand / offHand / type === 'weapon').
+ * Armor and head gear are never classified as weapons even if legacy instances contain stray durability fields.
  */
 export function isWeaponItem(def?: GameItem | null, inv?: InventoryItem | null): boolean {
   if (!def && !inv) return false;
-  return (
-    def?.slot === 'mainHand' ||
-    def?.slot === 'offHand' ||
-    def?.type === 'weapon' ||
-    (inv?.maxDurability !== undefined && inv.maxDurability > 0) ||
-    (def?.maxDurability !== undefined && def.maxDurability > 0)
-  );
+  if (isArmorOrHeadDefinition(def)) return false;
+  if (isWeaponDefinition(def)) return true;
+  if (isPositiveFiniteNumber(def?.maxDurability)) return true;
+  if (!def && isPositiveFiniteNumber(inv?.maxDurability)) return true;
+  return false;
+}
+
+/**
+ * Resolves effective durability for any inventory instance using instance-first priority
+ * and catalog definition fallback. Never mutates inputs, never invents durability, and
+ * never assigns durability to armor, head gear, potions, or misc items.
+ */
+export function resolveItemDurability(
+  inv?: InventoryItem | null,
+  def?: GameItem | null
+): ResolvedItemDurability {
+  const isWeapon = isWeaponItem(def, inv);
+  if (!isWeapon || isArmorOrHeadDefinition(def)) {
+    return {
+      isWeapon: false,
+      hasDurability: false,
+      maxDurability: null,
+      currentDurability: null,
+      isBroken: false,
+      isPristine: false,
+      canRepair: false,
+    };
+  }
+
+  const maxDurability = isPositiveFiniteNumber(inv?.maxDurability)
+    ? inv.maxDurability
+    : isPositiveFiniteNumber(def?.maxDurability)
+    ? def.maxDurability
+    : null;
+
+  if (maxDurability === null) {
+    return {
+      isWeapon: true,
+      hasDurability: false,
+      maxDurability: null,
+      currentDurability: null,
+      isBroken: false,
+      isPristine: false,
+      canRepair: false,
+    };
+  }
+
+  const rawCurrent =
+    typeof inv?.durability === 'number' && Number.isFinite(inv.durability)
+      ? inv.durability
+      : maxDurability;
+  const currentDurability = Math.max(0, Math.min(maxDurability, rawCurrent));
+  const isBroken = currentDurability <= 0;
+  const isPristine = currentDurability >= maxDurability;
+
+  return {
+    isWeapon: true,
+    hasDurability: true,
+    maxDurability,
+    currentDurability,
+    isBroken,
+    isPristine,
+    canRepair: !isBroken && !isPristine,
+  };
+}
+
+/**
+ * Creates a standardized, independent InventoryItem instance for conventional catalog items.
+ * - Weapons with valid positive catalog maxDurability start pristine (durability = maxDurability).
+ * - Non-weapon items (armor, head, potions, misc) never receive artificial durability fields.
+ * - Missing catalog definitions still yield a safe minimal instance without crashing rewards.
+ * - Never writes undefined properties (safe for Firestore).
+ */
+export function createInventoryItemInstance(
+  itemId: string,
+  def?: GameItem | null,
+  options?: CreateInventoryInstanceOptions
+): InventoryItem {
+  const instanceId = options?.instanceId ?? (options?.idGenerator ? options.idGenerator() : generateDefaultInstanceId());
+  const obtainedAt = options?.obtainedAt ?? Date.now();
+  const instance: InventoryItem = {
+    itemId,
+    instanceId,
+    obtainedAt,
+  };
+
+  if (def && !isArmorOrHeadDefinition(def) && isWeaponDefinition(def) && isPositiveFiniteNumber(def.maxDurability)) {
+    instance.durability = def.maxDurability;
+    instance.maxDurability = def.maxDurability;
+  }
+
+  if (options?.customData !== undefined) {
+    instance.customData = { ...options.customData };
+  }
+
+  return instance;
+}
+
+/**
+ * Applies combat durability wear for a single resolved question.
+ * - mainHand: loses 1 durability ONLY on correct answers.
+ * - offHand: loses 1 durability on EVERY resolved action (correct, wrong, timeout, skip).
+ * - armor, head, and unequipped instances NEVER lose durability.
+ * - Matches strictly by instanceId and never mutates the input array or instances.
+ * - Supports legacy weapons missing maxDurability/durability by resolving from the catalog.
+ */
+export function applyCombatDurabilityWear(
+  inventory: InventoryItem[],
+  equipment: Character['equipment'] | undefined,
+  gameItems: Record<string, GameItem>,
+  options: { correct: boolean }
+): InventoryItem[] {
+  if (!equipment || inventory.length === 0) return inventory;
+  const mainHandId = equipment.mainHand;
+  const offHandId = equipment.offHand;
+  if (!mainHandId && !offHandId) return inventory;
+
+  let changed = false;
+  const next = inventory.map((item) => {
+    const isMainHand = options.correct && Boolean(mainHandId) && item.instanceId === mainHandId;
+    const isOffHand = Boolean(offHandId) && item.instanceId === offHandId;
+    if (!isMainHand && !isOffHand) return item;
+
+    const resolved = resolveItemDurability(item, gameItems[item.itemId]);
+    if (
+      !resolved.hasDurability ||
+      resolved.maxDurability === null ||
+      resolved.currentDurability === null ||
+      resolved.isBroken
+    ) {
+      return item;
+    }
+
+    changed = true;
+    return {
+      ...item,
+      durability: Math.max(0, resolved.currentDurability - 1),
+      maxDurability: resolved.maxDurability,
+    };
+  });
+
+  return changed ? next : inventory;
+}
+
+/**
+ * Returns a repaired copy of an inventory weapon restored to its effective max durability
+ * (including legacy instances whose maxDurability comes from the catalog), or null if unrepairable.
+ */
+export function applyItemRepairToInstance(
+  inv: InventoryItem,
+  def?: GameItem | null
+): InventoryItem | null {
+  const resolved = resolveItemDurability(inv, def);
+  if (!resolved.hasDurability || resolved.maxDurability === null || !resolved.canRepair) {
+    return null;
+  }
+  return {
+    ...inv,
+    durability: resolved.maxDurability,
+    maxDurability: resolved.maxDurability,
+  };
 }
 
 /**
  * Checks whether a weapon instance is broken (0 durability).
  * Armor and head gear never break.
- * When `durability` is omitted on an item with `maxDurability > 0`, it is treated as pristine.
+ * When `durability` is omitted on an item with valid `maxDurability > 0`, it is treated as pristine.
  */
 export function isBrokenWeaponInstance(
   inv?: InventoryItem | null,
   def?: GameItem | null
 ): boolean {
   if (!inv) return false;
-  const isWeapon =
-    def?.slot === 'mainHand' ||
-    def?.slot === 'offHand' ||
-    def?.type === 'weapon';
-  if (!isWeapon) return false;
-
-  const maxDur = inv.maxDurability ?? def?.maxDurability ?? 0;
-  if (maxDur <= 0) return false;
-
-  const currentDur = typeof inv.durability === 'number' ? inv.durability : maxDur;
-  return currentDur <= 0;
+  return resolveItemDurability(inv, def).isBroken;
 }
 
 /**

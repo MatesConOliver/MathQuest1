@@ -22,6 +22,7 @@ import {
   GameItem,
 } from "@/types/game";
 import { compareStoreItems } from "@/lib/itemSorting";
+import { parsePhase2SpeedInput, resolvePhase2SpeedPercent } from "@/lib/combatTimer";
 import {
   getEncounterWaveConfigs,
   resolveEncounterDisplay,
@@ -160,7 +161,7 @@ export function EncountersPanel() {
   const [shuffle, setShuffle] = useState(false);
   const [winRewardStoryFlag, setWinRewardStoryFlag] = useState("");
   const [specialFightId, setSpecialFightId] = useState("");
-  const [phase2Speed, setPhase2Speed] = useState(25);
+  const [phase2Speed, setPhase2Speed] = useState("25");
   const [pkmActivityId, setPkmActivityId] = useState("");
   const [showOverrides, setShowOverrides] = useState(false);
 
@@ -318,7 +319,7 @@ export function EncountersPanel() {
     setShuffle(false);
     setWinRewardStoryFlag("");
     setSpecialFightId("");
-    setPhase2Speed(25);
+    setPhase2Speed("25");
     setPkmActivityId("");
     setShowOverrides(false);
     setMsg("");
@@ -369,7 +370,11 @@ export function EncountersPanel() {
     setShuffle(enc.shuffleQuestions || false);
     setWinRewardStoryFlag(enc.winRewardStoryFlag || "");
     setSpecialFightId(enc.specialFightId || "");
-    setPhase2Speed(enc.phase2TimeSpeedPercent !== undefined ? enc.phase2TimeSpeedPercent : 25);
+    setPhase2Speed(
+      enc.phase2TimeSpeedPercent !== undefined && enc.phase2TimeSpeedPercent !== null
+        ? String(resolvePhase2SpeedPercent(enc.phase2TimeSpeedPercent))
+        : "25"
+    );
     setPkmActivityId(enc.pkmActivityId || "");
 
     setRewardAlgebra(enc.winRewardSkills?.algebra || 0);
@@ -597,7 +602,13 @@ export function EncountersPanel() {
         shuffleQuestions: shuffle,
         questionTag: questionTag,
         ...(specialFightId && { specialFightId }),
-        phase2TimeSpeedPercent: Number(phase2Speed) || 25,
+        phase2TimeSpeedPercent: (() => {
+          const parsed = parsePhase2SpeedInput(phase2Speed);
+          if (!parsed.valid) {
+            throw new Error(parsed.error || "Phase 2 speed must be a number between 0% and 100%.");
+          }
+          return parsed.value;
+        })(),
         ...(pkmActivityId.trim() && { pkmActivityId: pkmActivityId.trim() }),
       };
 
@@ -1643,19 +1654,19 @@ export function EncountersPanel() {
                 <div className="pt-2 border-t border-indigo-200 dark:border-indigo-800/40 grid grid-cols-2 gap-3 items-center">
                   <Input
                     type="number"
-                    min="10"
+                    min="0"
                     max="100"
                     label="Phase 2 Speed +%"
                     value={phase2Speed}
                     onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      setPhase2Speed(Number(e.target.value))
+                      setPhase2Speed(e.target.value)
                     }
                     placeholder="25"
                   />
                   <div className="text-xs text-gray-500 dark:text-gray-400">
                     Foe restores 100% HP and timer runs{" "}
                     <strong className="text-indigo-600 dark:text-indigo-300">
-                      +{phase2Speed}% faster
+                      +{parsePhase2SpeedInput(phase2Speed).value}% faster
                     </strong>
                     .
                   </div>

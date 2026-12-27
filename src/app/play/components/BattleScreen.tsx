@@ -13,6 +13,7 @@ import {
   getHealPercentFraction,
   isBrokenWeaponInstance,
   itemHasCombatBuffs,
+  resolveItemDurability,
 } from "@/lib/gameStats";
 
 // RENDER HELPERS
@@ -1123,12 +1124,19 @@ function ObjectsModal({
                           </span>
                         </div>
 
-                        {/* Durability bar with health bar palette (only for weapons) */}
-                        {isWeapon && instance.maxDurability ? (
-                          <div className="mt-1.5 max-w-[200px]">
-                            <BattleDurabilityBar current={instance.durability || 0} max={instance.maxDurability} />
-                          </div>
-                        ) : null}
+                        {/* Durability bar with health bar palette (only for weapons with valid durability) */}
+                        {(() => {
+                          if (!isWeapon) return null;
+                          const dur = resolveItemDurability(instance, def);
+                          if (!dur.hasDurability || dur.maxDurability === null || dur.currentDurability === null) {
+                            return null;
+                          }
+                          return (
+                            <div className="mt-1.5 max-w-[200px]">
+                              <BattleDurabilityBar current={dur.currentDurability} max={dur.maxDurability} />
+                            </div>
+                          );
+                        })()}
 
                         {/* Stats Badges */}
                         <div className="flex flex-wrap gap-1 mt-2 text-[10px]">

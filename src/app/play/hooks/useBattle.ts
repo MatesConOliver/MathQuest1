@@ -17,6 +17,7 @@ import { useAudio } from '@/context/AudioContext';
 import { generatePkmRewardCode, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from '@/lib/pkm';
 import { getEncounterWaveConfigs, resolveEncounterDisplay } from '@/lib/encounterDisplay';
 import {
+  applyCombatDurabilityWear,
   calculateDamageFromStats,
   calculateEffectiveBattleStats,
   calculateEffectiveQuestionTime,
@@ -24,9 +25,14 @@ import {
   calculatePotionHealAmount,
   calculateQuestionX,
   clampHpToEffectiveMax,
+  createInventoryItemInstance,
   getFactorPercentBonus,
   itemHasCombatBuffs,
 } from '@/lib/gameStats';
+import {
+  mergePkmAchievements,
+  resolveExperienceProgression,
+} from '@/lib/levelProgression';
 import {
   ActiveQuestionTimerState,
   applyTimeConsumableToActiveQuestion,
@@ -130,7 +136,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const specialFightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const consumedPotionIdsRef = useRef<Set<string>>(new Set());
   const battleInventoryRef = useRef<InventoryItem[]>([]);
-  const handleAnswerRef = useRef<(choiceIndex: number, expectedInstanceId?: number) => void>(() => {});
+  const handleAnswerRef = useRef<
+    (
+      choiceIndex: number,
+      expectedInstanceId?: number,
+      options?: { playerHpOverride?: number; prefixMessage?: string }
+    ) => void
+  >(() => {});
 
   const questionMatchesTags = useCallback((q: QuestionDoc, tags: string[]) => {
     if (!tags || tags.length === 0) return true;
@@ -303,39 +315,31 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setGoldReward(goldGain);
     setSkillGains(skillsGained);
 
-    const oldLvl = character.level;
-    let newXp = (character.xp || 0) + xpGain;
-    let newLvl = oldLvl;
-    let hpGain = 0;
-    let pointsGain = 0;
-
-    const calculateXpToNextLevel = (level: number) => {
-      const base = 3 * level * level - 3 * level + 1;
-      const modifier = Math.sqrt(Math.max(0, 1 - 0.005 * level));
-      return Math.max(1, Math.floor(base * modifier));
-    };
-
-    let xpToNextLevel = calculateXpToNextLevel(newLvl);
-
-    while (newXp >= xpToNextLevel) {
-        newXp -= xpToNextLevel;
-        newLvl++;
-        hpGain += 5;
-        pointsGain += 1;
-        xpToNextLevel = calculateXpToNextLevel(newLvl);
-    }
-
-    if (currentEncounter.winRewardItems) {
-        setLootDrops(currentEncounter.winRewardItems.map(id => gameItems[id]?.name || 'Unknown Item'));
-    }
-
     // Consolidate inventory with updated durabilities from this battle (minus consumed potions)
     const finalInventory = (battleInventory.length > 0 ? battleInventory : character.inventory).filter(
       (i) => !consumedPotionInstanceIds.includes(i.instanceId)
     );
 
+    const progression = resolveExperienceProgression({
+      level: character.level,
+      xp: character.xp || 0,
+      xpGain,
+      baseMaxHp: character.maxHp,
+      currentHp: playerHp,
+      unspentPoints: character.unspentPoints,
+      equipment: character.equipment,
+      inventory: finalInventory,
+      gameItems,
+    });
+    const { oldLevel: oldLvl, newLevel: newLvl, newXp, hpGain, pointsGain, newHp: resolvedNewHp } = progression;
+
+    if (currentEncounter.winRewardItems) {
+        setLootDrops(currentEncounter.winRewardItems.map(id => gameItems[id]?.name || 'Unknown Item'));
+    }
+
     // Check for Pokemáticos (PKM) Reward Code generation (encounter + level milestones)
     let newlyEarnedPkmReward: EarnedPkmReward | null = null;
+    let encounterAchievementEntry: PkmAchievementEntry | null = null;
     const pkmActivityId = currentEncounter.pkmActivityId?.trim();
     if (character.pkmStudentId && pkmActivityId) {
       const pkmCode = generatePkmRewardCode(character.pkmStudentId, pkmActivityId);
@@ -344,6 +348,12 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         code: pkmCode,
         activityId: pkmActivityId,
         activityName: resolvedTitle || pkmActivityId,
+      };
+      encounterAchievementEntry = {
+        activityId: newlyEarnedPkmReward.activityId,
+        activityName: newlyEarnedPkmReward.activityName,
+        code: newlyEarnedPkmReward.code,
+        earnedAt: Date.now(),
       };
       setEarnedPkmReward(newlyEarnedPkmReward);
     } else {
@@ -361,22 +371,18 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setLevelUpPkmRewards(newlyEarnedLevelPkmRewards);
 
     try {
-        const baseInventory = [
-            ...finalInventory,
-            ...(currentEncounter.winRewardItems || []).map(itemId => ({
-                itemId,
-                instanceId: Date.now().toString() + Math.random(),
-                obtainedAt: Date.now()
-            })),
-        ];
+        const rewardInstances = (currentEncounter.winRewardItems || []).map((itemId) =>
+          createInventoryItemInstance(itemId, gameItems[itemId])
+        );
+        const baseInventory = [...finalInventory, ...rewardInstances];
 
         // Ensure the player has the Achievement Log item in their backpack if any PKM code was earned
         const updatedInventory = (newlyEarnedPkmReward || newlyEarnedLevelPkmRewards.length > 0)
           ? ensureAchievementLogItem(baseInventory)
           : baseInventory;
 
-        const updates: { [key:string]: any } = {
-            hp: playerHp + hpGain,
+        const updates: Record<string, unknown> = {
+            hp: resolvedNewHp,
             xp: newXp,
             level: newLvl,
             gold: increment(goldGain),
@@ -386,13 +392,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             [`encounterWins.${encounterId}`]: increment(1)
         };
 
-        if (newlyEarnedPkmReward) {
-          updates[`pkmAchievements.${newlyEarnedPkmReward.activityId}`] = {
-            activityId: newlyEarnedPkmReward.activityId,
-            activityName: newlyEarnedPkmReward.activityName,
-            code: newlyEarnedPkmReward.code,
-            earnedAt: Date.now(),
-          };
+        if (encounterAchievementEntry) {
+          updates[`pkmAchievements.${encounterAchievementEntry.activityId}`] = encounterAchievementEntry;
         }
 
         for (const [actId, entry] of Object.entries(missingLevelMilestones)) {
@@ -415,14 +416,19 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             if (!prev) return null;
             const newWins = { ...(prev.encounterWins || {}) };
             newWins[encounterId] = (newWins[encounterId] || 0) + 1;
+            const mergedAchievements = mergePkmAchievements(
+              prev.pkmAchievements,
+              encounterAchievementEntry,
+              missingLevelMilestones
+            );
             return {
                 ...prev,
-                hp: playerHp + hpGain,
+                hp: resolvedNewHp,
                 xp: newXp,
                 level: newLvl,
                 gold: prev.gold + goldGain,
                 maxHp: prev.maxHp + hpGain,
-                unspentPoints: prev.unspentPoints + pointsGain,
+                unspentPoints: (prev.unspentPoints || 0) + pointsGain,
                 skills: {
                     algebra: (prev.skills?.algebra || 0) + (skillsGained.algebra || 0),
                     functions: (prev.skills?.functions || 0) + (skillsGained.functions || 0),
@@ -430,23 +436,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
                     probabilityAndStatistics: (prev.skills?.probabilityAndStatistics || 0) + (skillsGained.probabilityAndStatistics || 0),
                     calculus: (prev.skills?.calculus || 0) + (skillsGained.calculus || 0),
                 },
-                inventory: updates.inventory,
+                inventory: updatedInventory,
                 encounterWins: newWins,
                 storyFlags: prev.storyFlags,
                 pendingProgressionFlags: currentEncounter.winRewardStoryFlag
                   ? [...new Set([...(prev.pendingProgressionFlags || []), currentEncounter.winRewardStoryFlag])]
                   : prev.pendingProgressionFlags,
-                pkmAchievements: newlyEarnedPkmReward
-                  ? {
-                      ...(prev.pkmAchievements || {}),
-                      [newlyEarnedPkmReward.activityId]: {
-                        activityId: newlyEarnedPkmReward.activityId,
-                        activityName: newlyEarnedPkmReward.activityName,
-                        code: newlyEarnedPkmReward.code,
-                        earnedAt: Date.now(),
-                      }
-                    }
-                  : prev.pkmAchievements
+                ...(mergedAchievements !== undefined ? { pkmAchievements: mergedAchievements } : {}),
             };
         });
 
@@ -664,7 +660,11 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [advanceQuestion]);
 
   const handleAnswer = useCallback(
-    async (choiceIndex: number, expectedInstanceId?: number) => {
+    async (
+      choiceIndex: number,
+      expectedInstanceId?: number,
+      options?: { playerHpOverride?: number; prefixMessage?: string }
+    ) => {
       if (isPaused || !currentQuestion) return;
 
       const resolution = resolveQuestionAction(timerStateRef.current, choiceIndex, Date.now(), {
@@ -690,27 +690,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
       const correct = effectiveChoiceIndex === currentQuestion.correctIndex;
 
-      // Durability degradation rules:
-      // Only weapons have durability (both hands):
-      // - Main hand weapon: loses 1 durability on correct answer
-      // - Off hand weapon/shield: loses 1 durability on EVERY answer regardless
-      // Armor and head gear NEVER lose durability
+      // Apply combat wear using shared legacy-aware durability resolution (matched by instanceId).
       const sourceInventory =
         battleInventoryRef.current.length > 0
           ? battleInventoryRef.current
           : character?.inventory || [];
-      const nextInventory = sourceInventory.map((item) => {
-        if (!item.maxDurability) return item;
-
-        const isMainHand = correct && character?.equipment?.mainHand === item.instanceId;
-        const isOffHand = character?.equipment?.offHand === item.instanceId;
-
-        if (isMainHand || isOffHand) {
-          const currentDur = typeof item.durability === 'number' ? item.durability : item.maxDurability;
-          const nextDurability = Math.max(0, currentDur - 1);
-          return { ...item, durability: nextDurability };
-        }
-        return item;
+      const nextInventory = applyCombatDurabilityWear(sourceInventory, character?.equipment, gameItems, {
+        correct,
       });
       battleInventoryRef.current = nextInventory;
       setBattleInventory(nextInventory);
@@ -783,13 +769,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         }
       } else {
         const playerDamage = foe?.attackDamage || 5;
-        const newPlayerHp = Math.max(0, playerHp - playerDamage);
+        const effectivePlayerHp =
+          options?.playerHpOverride !== undefined ? options.playerHpOverride : playerHp;
+        const newPlayerHp = Math.max(0, effectivePlayerHp - playerDamage);
         const failText = effectiveChoiceIndex === -2
           ? `Turn skipped! The enemy dealt ${playerDamage} damage.`
           : effectiveChoiceIndex === -1
           ? `Time's up! The enemy dealt ${playerDamage} damage.`
           : `Incorrect! The enemy dealt ${playerDamage} damage.`;
-        setMsg(failText);
+        setMsg(options?.prefixMessage ? `${options.prefixMessage} ${failText}` : failText);
         setPlayerHp(newPlayerHp);
         setCombatEffect({
           target: 'player',
@@ -810,6 +798,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       currentQuestion,
       character?.equipment,
       character?.inventory,
+      gameItems,
       foeHp,
       playerHp,
       battleStats,
@@ -825,8 +814,12 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   );
 
   useEffect(() => {
-    handleAnswerRef.current = (choiceIndex: number, expectedInstanceId?: number) => {
-      void handleAnswer(choiceIndex, expectedInstanceId);
+    handleAnswerRef.current = (
+      choiceIndex: number,
+      expectedInstanceId?: number,
+      options?: { playerHpOverride?: number; prefixMessage?: string }
+    ) => {
+      void handleAnswer(choiceIndex, expectedInstanceId, options);
     };
   }, [handleAnswer]);
 
@@ -1305,6 +1298,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
     // Validate & compute time consumable against the same timestamp before marking consumed.
     let addedTimeSeconds = 0;
+    let timeExhaustedClock = false;
     let nextTimerState = timerCheck.state;
     let nextDisplaySeconds = timerCheck.displaySeconds;
     if (s.time?.flat || s.time?.mult) {
@@ -1324,6 +1318,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       nextTimerState = timeResult.state;
       addedTimeSeconds = timeResult.addedSeconds;
       nextDisplaySeconds = timeResult.displaySeconds;
+      timeExhaustedClock = timeResult.expired;
     }
 
     // Mark consumed synchronously before updating React state.
@@ -1397,7 +1392,19 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     }
 
     const summary = buffList.length > 0 ? buffList.join(', ') : 'Restored health';
-    setMsg(`🧪 Drank ${potion.name}! (${summary})`);
+    const drinkMessage = `🧪 Drank ${potion.name}! (${summary})`;
+
+    // If a valid consumable reduced remaining clock time to 0, resolve timeout immediately
+    // using the freshly computed playerHp so neither heal, consumption, wear, nor attack is lost.
+    if (timeExhaustedClock) {
+      void handleAnswer(-1, nextTimerState.instanceId, {
+        playerHpOverride: newHp,
+        prefixMessage: drinkMessage,
+      });
+      return;
+    }
+
+    setMsg(drinkMessage);
     setTimeout(() => setMsg(''), 3000);
   };
 
