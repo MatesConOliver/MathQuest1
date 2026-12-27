@@ -1,5 +1,7 @@
 import { getFactorPercentBonus } from './gameStats';
 
+export type QuestionResolutionKind = 'answered' | 'skipped' | 'timeout';
+
 export interface ActiveQuestionTimerState {
   /** Monotonic per-question presentation ID (distinguishes repeated question IDs and restarts). */
   instanceId: number;
@@ -11,15 +13,51 @@ export interface ActiveQuestionTimerState {
   lastWallMs: number | null;
   /** Current clock consumption rate (1.0 normal, 1.25 for +25% faster Phase 2). */
   speedMultiplier: number;
-  /** True once timeout has already fired for this question instance. */
+  /** True once timeout has been detected for this question instance (may still be awaiting resolution). */
   timedOut: boolean;
-  /** True once any answer / skip / timeout has been accepted for this question instance. */
+  /** True once any answer / skip / timeout has been finalized for this question instance. */
   answered: boolean;
+  /** Exact terminal resolution kind once finalized, or null while unresolved. */
+  resolution?: QuestionResolutionKind | null;
 }
 
 export interface TimeConsumableBonus {
   flatSeconds?: number;
   multFactor?: number;
+}
+
+export interface QuestionActionResolution {
+  accepted: boolean;
+  reason: QuestionResolutionKind | 'already_resolved' | 'stale_instance' | 'not_expired' | 'paused';
+  state: ActiveQuestionTimerState;
+  displaySeconds: number;
+  effectiveChoiceIndex: number | null;
+}
+
+export interface ConsumableTimerValidation {
+  allowed: boolean;
+  expired: boolean;
+  reason?: 'already_resolved' | 'expired' | 'inactive';
+  state: ActiveQuestionTimerState;
+  displaySeconds: number;
+}
+
+export interface TimeConsumableResult {
+  applied: boolean;
+  expired: boolean;
+  reason?: 'already_resolved' | 'expired' | 'inactive';
+  state: ActiveQuestionTimerState;
+  addedSeconds: number;
+  displaySeconds: number;
+}
+
+/**
+ * Resolves Phase 2 timer speed-up percentage (default 25%, preserves explicit 0%).
+ */
+export function resolvePhase2SpeedPercent(phase2SpeedPercent?: number | null): number {
+  return typeof phase2SpeedPercent === 'number' && Number.isFinite(phase2SpeedPercent)
+    ? Math.max(0, phase2SpeedPercent)
+    : 25;
 }
 
 /**
@@ -31,11 +69,7 @@ export function resolveClockSpeedMultiplier(
   phase2SpeedPercent?: number | null
 ): number {
   if (!isPhase2) return 1;
-  const pct =
-    typeof phase2SpeedPercent === 'number' && Number.isFinite(phase2SpeedPercent)
-      ? Math.max(0, phase2SpeedPercent)
-      : 25;
-  return 1 + pct / 100;
+  return 1 + resolvePhase2SpeedPercent(phase2SpeedPercent) / 100;
 }
 
 /**
@@ -56,6 +90,7 @@ export function createQuestionTimerState(
     speedMultiplier: safeSpeed,
     timedOut: false,
     answered: false,
+    resolution: null,
   };
 }
 
@@ -83,7 +118,7 @@ export function resumeQuestionTimer(
     return {
       ...synced.state,
       speedMultiplier: nextSpeed,
-      lastWallMs: synced.state.timedOut ? null : nowMs,
+      lastWallMs: synced.state.timedOut || synced.state.answered ? null : nowMs,
     };
   }
   return {
@@ -95,7 +130,7 @@ export function resumeQuestionTimer(
 
 /**
  * Synchronizes remaining game time with wall-clock time `nowMs`.
- * Handles throttled/backgrounded tabs accurately and triggers timeout at most once.
+ * Handles throttled/backgrounded tabs accurately and triggers timeout detection at most once.
  */
 export function syncQuestionTimer(
   state: ActiveQuestionTimerState,
@@ -148,19 +183,175 @@ export function pauseQuestionTimer(
  */
 export function markQuestionTimerAnswered(
   state: ActiveQuestionTimerState,
-  nowMs: number
+  nowMs: number,
+  resolution: QuestionResolutionKind = 'answered'
 ): ActiveQuestionTimerState {
   const paused = pauseQuestionTimer(state, nowMs);
   return {
     ...paused.state,
     answered: true,
     lastWallMs: null,
+    resolution,
   };
 }
 
 /**
- * Applies a time consumable ONLY to the currently active question.
- * - First flushes elapsed time so elapsed progress is never reset.
+ * Atomically resolves a requested player/timeout action against real wall-clock time.
+ * Guarantees at most one terminal outcome per question instance and ensures any action
+ * attempted at or after the deadline resolves strictly as timeout (-1).
+ */
+export function resolveQuestionAction(
+  state: ActiveQuestionTimerState,
+  requestedChoiceIndex: number,
+  nowMs: number,
+  options?: { expectedInstanceId?: number; isPaused?: boolean }
+): QuestionActionResolution {
+  if (
+    options?.expectedInstanceId !== undefined &&
+    state.instanceId !== options.expectedInstanceId
+  ) {
+    return {
+      accepted: false,
+      reason: 'stale_instance',
+      state,
+      displaySeconds: getTimerDisplaySeconds(state),
+      effectiveChoiceIndex: null,
+    };
+  }
+
+  if (state.answered) {
+    return {
+      accepted: false,
+      reason: 'already_resolved',
+      state,
+      displaySeconds: getTimerDisplaySeconds(state),
+      effectiveChoiceIndex: null,
+    };
+  }
+
+  if (options?.isPaused) {
+    return {
+      accepted: false,
+      reason: 'paused',
+      state,
+      displaySeconds: getTimerDisplaySeconds(state),
+      effectiveChoiceIndex: null,
+    };
+  }
+
+  const synced = syncQuestionTimer(state, nowMs);
+  const isExpired = synced.state.timedOut || synced.state.remainingGameMs <= 0;
+
+  if (isExpired) {
+    const resolvedState: ActiveQuestionTimerState = {
+      ...synced.state,
+      remainingGameMs: 0,
+      lastWallMs: null,
+      timedOut: true,
+      answered: true,
+      resolution: 'timeout',
+    };
+    return {
+      accepted: true,
+      reason: 'timeout',
+      state: resolvedState,
+      displaySeconds: 0,
+      effectiveChoiceIndex: -1,
+    };
+  }
+
+  if (requestedChoiceIndex === -1) {
+    return {
+      accepted: false,
+      reason: 'not_expired',
+      state: synced.state,
+      displaySeconds: synced.displaySeconds,
+      effectiveChoiceIndex: null,
+    };
+  }
+
+  const resolution: QuestionResolutionKind = requestedChoiceIndex === -2 ? 'skipped' : 'answered';
+  const resolvedState: ActiveQuestionTimerState = {
+    ...synced.state,
+    lastWallMs: null,
+    answered: true,
+    resolution,
+  };
+  return {
+    accepted: true,
+    reason: resolution,
+    state: resolvedState,
+    displaySeconds: synced.displaySeconds,
+    effectiveChoiceIndex: requestedChoiceIndex,
+  };
+}
+
+/**
+ * Validates whether a consumable may be used on the currently active question.
+ * Syncs with real wall-clock time so expired questions cannot accept potions/consumables.
+ */
+export function validateActiveQuestionForConsumable(
+  state: ActiveQuestionTimerState,
+  nowMs: number
+): ConsumableTimerValidation {
+  if (state.answered) {
+    return {
+      allowed: false,
+      expired: state.timedOut || state.remainingGameMs <= 0,
+      reason: 'already_resolved',
+      state,
+      displaySeconds: getTimerDisplaySeconds(state),
+    };
+  }
+
+  if (state.timedOut || state.remainingGameMs <= 0) {
+    const expiredState: ActiveQuestionTimerState = {
+      ...state,
+      remainingGameMs: 0,
+      lastWallMs: null,
+      timedOut: true,
+    };
+    return {
+      allowed: false,
+      expired: true,
+      reason: 'expired',
+      state: expiredState,
+      displaySeconds: 0,
+    };
+  }
+
+  if (state.lastWallMs === null) {
+    return {
+      allowed: false,
+      expired: false,
+      reason: 'inactive',
+      state,
+      displaySeconds: getTimerDisplaySeconds(state),
+    };
+  }
+
+  const synced = syncQuestionTimer(state, nowMs);
+  if (synced.state.timedOut || synced.state.remainingGameMs <= 0) {
+    return {
+      allowed: false,
+      expired: true,
+      reason: 'expired',
+      state: synced.state,
+      displaySeconds: 0,
+    };
+  }
+
+  return {
+    allowed: true,
+    expired: false,
+    state: synced.state,
+    displaySeconds: synced.displaySeconds,
+  };
+}
+
+/**
+ * Applies a time consumable ONLY to the currently active, unexpired, running question.
+ * - First validates and flushes elapsed time so expired/resolved/inactive timers cannot reactivate.
  * - Flat bonus adds directly to remaining time (seconds).
  * - Percent bonus (factor convention, e.g. 1.1 => +10%) is calculated off this question's
  *   IMMUTABLE initialEffectiveSeconds (non-compounding across successive consumables).
@@ -170,10 +361,20 @@ export function applyTimeConsumableToActiveQuestion(
   state: ActiveQuestionTimerState,
   bonus: TimeConsumableBonus,
   nowMs: number
-): { state: ActiveQuestionTimerState; addedSeconds: number; displaySeconds: number } {
-  const wasRunning = state.lastWallMs !== null;
-  const synced = wasRunning ? syncQuestionTimer(state, nowMs).state : state;
+): TimeConsumableResult {
+  const validation = validateActiveQuestionForConsumable(state, nowMs);
+  if (!validation.allowed) {
+    return {
+      applied: false,
+      expired: validation.expired,
+      reason: validation.reason,
+      state: validation.state,
+      addedSeconds: 0,
+      displaySeconds: validation.displaySeconds,
+    };
+  }
 
+  const synced = validation.state;
   const flatSeconds =
     typeof bonus.flatSeconds === 'number' && Number.isFinite(bonus.flatSeconds)
       ? bonus.flatSeconds
@@ -183,13 +384,17 @@ export function applyTimeConsumableToActiveQuestion(
   const addedSeconds = Math.round(flatSeconds + pctSeconds);
 
   const nextRemainingMs = Math.max(0, synced.remainingGameMs + addedSeconds * 1000);
+  const hitZero = nextRemainingMs <= 0;
   const nextState: ActiveQuestionTimerState = {
     ...synced,
     remainingGameMs: nextRemainingMs,
-    lastWallMs: wasRunning && !synced.answered && !synced.timedOut ? nowMs : null,
+    lastWallMs: hitZero ? null : nowMs,
+    timedOut: hitZero ? true : synced.timedOut,
   };
 
   return {
+    applied: true,
+    expired: hitZero,
     state: nextState,
     addedSeconds,
     displaySeconds: getTimerDisplaySeconds(nextState),

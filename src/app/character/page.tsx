@@ -21,6 +21,7 @@ import {
   computeHpAfterEquipmentChange,
   getFactorPercentBonus,
   getHealPercentFraction,
+  INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG,
   isBrokenWeaponInstance,
   itemHasCombatBuffs,
   itemHasHeal,
@@ -749,7 +750,7 @@ export default function CharacterPage() {
   // --- HANDLERS ---
 
   // Diffs effective max HP before/after an equipment change and returns the HP the
-  // character should end up with. Returns null if the player cancels a risky unequip.
+  // character should end up with. Returns null and blocks the change if HP would drop <= 0.
   const resolveHpAfterEquipmentChange = (newEquipment: Character["equipment"]): number | null => {
     if (!char) return null;
 
@@ -763,12 +764,9 @@ export default function CharacterPage() {
       gameItems
     );
 
-    if (result.wouldDie) {
-      const confirmed = confirm(
-        "Removing this item would drop your HP to 0 or below. Your HP will be set to 1 instead. Continue?"
-      );
-      if (!confirmed) return null;
-      return 1;
+    if (!result.allowed || result.proposedHp === null) {
+      setMsg(result.reason || INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG);
+      return null;
     }
 
     return result.proposedHp;
@@ -825,7 +823,7 @@ export default function CharacterPage() {
     if (!char || !user) return;
     const def = gameItems[item.itemId];
 
-    const sellPolicy = canSellItem(item, def);
+    const sellPolicy = canSellItem(item, def, char.equipment);
     if (!sellPolicy.allowed) {
       setMsg(`⚠️ ${sellPolicy.reason || "This item cannot be sold."}`);
       setTimeout(() => setMsg(""), 2500);
@@ -833,13 +831,6 @@ export default function CharacterPage() {
     }
 
     if (!def) return;
-
-    const isEquipped = Object.values(char.equipment || {}).includes(item.instanceId);
-    if (isEquipped) {
-        setMsg("⚠️ Unequip this item first before selling.");
-        setTimeout(() => setMsg(""), 2500);
-        return;
-    }
 
     // Broken objects are sellable for 10% of original price (20% of 50% usual sell price)
     const isBroken = isBrokenWeaponInstance(item, def);

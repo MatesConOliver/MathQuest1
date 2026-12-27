@@ -12,6 +12,7 @@ import { VictoryScreen } from './components/VictoryScreen';
 import { DefeatScreen } from './components/DefeatScreen';
 import { StoryPlayer } from '@/components/StoryPlayer';
 import { LoadingScreen } from '@/components/LoadingScreen';
+import { resolvePhase2SpeedPercent } from '@/lib/combatTimer';
 
 export default function PlayClient() {
   const { user, isLoading: isAuthLoading } = useAuth();
@@ -109,7 +110,7 @@ export default function PlayClient() {
           specialFightActive={battle.specialFightActive}
           activeSpecialFightId={battle.activeSpecialFightId}
           isPhase2={battle.isPhase2}
-          phase2SpeedPercent={battle.currentEncounter?.phase2TimeSpeedPercent || 25}
+          phase2SpeedPercent={resolvePhase2SpeedPercent(battle.currentEncounter?.phase2TimeSpeedPercent)}
           onCompleteSpecialFight={battle.handleSpecialFightComplete}
           combatBuffs={battle.combatBuffs}
         />

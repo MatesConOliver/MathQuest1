@@ -1,5 +1,7 @@
-import type { GameItem, InventoryItem } from '@/types/game';
+import type { Character, GameItem, InventoryItem } from '@/types/game';
 import { ACHIEVEMENT_LOG_ITEM_ID } from './pkm';
+
+export const UNEQUIP_BEFORE_SELL_MSG = 'Unequip this item before selling it.';
 
 export const ADMIN_PROTECTED_ITEM_IDS = new Set<string>([
   ACHIEVEMENT_LOG_ITEM_ID,
@@ -87,11 +89,37 @@ export function canBuyItem(def?: GameItem | null): ItemPolicyDecision {
 }
 
 /**
+ * Returns the equipment slot holding the exact inventory instance ID, or null.
+ */
+export function getEquippedSlotForInstance(
+  instanceId?: string | null,
+  equipment?: Character['equipment'] | null
+): string | null {
+  if (!instanceId || !equipment) return null;
+  for (const [slot, eqId] of Object.entries(equipment)) {
+    if (eqId === instanceId) return slot;
+  }
+  return null;
+}
+
+/**
+ * Checks whether the exact inventory instance (by instanceId, never itemId) is equipped.
+ */
+export function isInstanceEquipped(
+  inv?: InventoryItem | null,
+  equipment?: Character['equipment'] | null
+): boolean {
+  return getEquippedSlotForInstance(inv?.instanceId, equipment) !== null;
+}
+
+/**
  * App-layer policy check: determines whether an inventory item can be sold.
+ * When `equipment` is provided, rejects equipped instances by instanceId.
  */
 export function canSellItem(
   inv?: InventoryItem | null,
-  def?: GameItem | null
+  def?: GameItem | null,
+  equipment?: Character['equipment'] | null
 ): ItemPolicyDecision {
   if (!inv) {
     return { allowed: false, reason: 'This item cannot be sold.' };
@@ -102,6 +130,12 @@ export function canSellItem(
       reason: isAchievementLogItem(inv, def)
         ? 'The Achievement Log cannot be sold.'
         : 'Admin gift items and GM notes cannot be sold.',
+    };
+  }
+  if (isInstanceEquipped(inv, equipment)) {
+    return {
+      allowed: false,
+      reason: UNEQUIP_BEFORE_SELL_MSG,
     };
   }
   return { allowed: true };

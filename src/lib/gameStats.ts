@@ -213,9 +213,22 @@ export function clampHpToEffectiveMax(hp: number, effectiveMaxHp: number): numbe
   return Math.max(0, Math.min(safeHp, safeMax));
 }
 
+export const INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG =
+  "You don't have enough HP to change this equipment. Heal before trying again.";
+
+export interface EquipmentHpChangeResult {
+  allowed: boolean;
+  oldMax: number;
+  newMax: number;
+  proposedHp: number | null;
+  rawProposedHp: number;
+  reason?: string;
+}
+
 /**
  * Resolves proposed HP after an equipment change (symmetric delta using clamped current HP).
  * Never lets HP exceed the new effective max HP or generate phantom HP from stale saves.
+ * Any change that would reduce HP to 0 or below is strictly blocked (no 1 HP fallback).
  */
 export function computeHpAfterEquipmentChange(
   baseMaxHp: number,
@@ -224,15 +237,29 @@ export function computeHpAfterEquipmentChange(
   newEquipment: Character['equipment'] | undefined,
   inventory: InventoryItem[],
   gameItems: Record<string, GameItem>
-): { oldMax: number; newMax: number; proposedHp: number; wouldDie: boolean } {
+): EquipmentHpChangeResult {
   const oldMax = calculateEffectiveMaxHp(baseMaxHp, oldEquipment, inventory, gameItems);
   const newMax = calculateEffectiveMaxHp(baseMaxHp, newEquipment, inventory, gameItems);
   const delta = newMax - oldMax;
   const clampedCurrent = clampHpToEffectiveMax(currentHp, oldMax);
   const rawProposed = clampedCurrent + delta;
-  const wouldDie = rawProposed <= 0;
-  const proposedHp = wouldDie ? 1 : Math.min(newMax, rawProposed);
-  return { oldMax, newMax, proposedHp, wouldDie };
+  if (rawProposed <= 0) {
+    return {
+      allowed: false,
+      oldMax,
+      newMax,
+      proposedHp: null,
+      rawProposedHp: rawProposed,
+      reason: INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG,
+    };
+  }
+  return {
+    allowed: true,
+    oldMax,
+    newMax,
+    proposedHp: Math.min(newMax, rawProposed),
+    rawProposedHp: rawProposed,
+  };
 }
 
 /**

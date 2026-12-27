@@ -31,11 +31,13 @@ import {
   ActiveQuestionTimerState,
   applyTimeConsumableToActiveQuestion,
   createQuestionTimerState,
-  markQuestionTimerAnswered,
   pauseQuestionTimer,
   resolveClockSpeedMultiplier,
+  resolvePhase2SpeedPercent,
+  resolveQuestionAction,
   resumeQuestionTimer,
   syncQuestionTimer,
+  validateActiveQuestionForConsumable,
 } from '@/lib/combatTimer';
 
 export interface ResolvedBattleWave {
@@ -128,7 +130,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const specialFightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const consumedPotionIdsRef = useRef<Set<string>>(new Set());
   const battleInventoryRef = useRef<InventoryItem[]>([]);
-  const handleAnswerRef = useRef<(choiceIndex: number) => void>(() => {});
+  const handleAnswerRef = useRef<(choiceIndex: number, expectedInstanceId?: number) => void>(() => {});
 
   const questionMatchesTags = useCallback((q: QuestionDoc, tags: string[]) => {
     if (!tags || tags.length === 0) return true;
@@ -662,14 +664,31 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [advanceQuestion]);
 
   const handleAnswer = useCallback(
-    async (choiceIndex: number) => {
-      if (isPaused || !currentQuestion || timerStateRef.current.answered) return;
+    async (choiceIndex: number, expectedInstanceId?: number) => {
+      if (isPaused || !currentQuestion) return;
 
-      timerStateRef.current = markQuestionTimerAnswered(timerStateRef.current, Date.now());
+      const resolution = resolveQuestionAction(timerStateRef.current, choiceIndex, Date.now(), {
+        expectedInstanceId,
+        isPaused,
+      });
+
+      if (!resolution.accepted || resolution.effectiveChoiceIndex === null) {
+        if (resolution.reason === 'not_expired') {
+          timerStateRef.current = resolution.state;
+          setTimeLeft((prev) => (prev === resolution.displaySeconds ? prev : resolution.displaySeconds));
+        }
+        return;
+      }
+
+      // Mark resolved synchronously before any side effects (damage, durability, SFX, transitions).
+      timerStateRef.current = resolution.state;
+      setTimeLeft((prev) => (prev === resolution.displaySeconds ? prev : resolution.displaySeconds));
       setIsPaused(true);
-      setSelectedChoice(choiceIndex);
 
-      const correct = choiceIndex === currentQuestion.correctIndex;
+      const effectiveChoiceIndex = resolution.effectiveChoiceIndex;
+      setSelectedChoice(effectiveChoiceIndex);
+
+      const correct = effectiveChoiceIndex === currentQuestion.correctIndex;
 
       // Durability degradation rules:
       // Only weapons have durability (both hands):
@@ -765,9 +784,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       } else {
         const playerDamage = foe?.attackDamage || 5;
         const newPlayerHp = Math.max(0, playerHp - playerDamage);
-        const failText = choiceIndex === -2
+        const failText = effectiveChoiceIndex === -2
           ? `Turn skipped! The enemy dealt ${playerDamage} damage.`
-          : choiceIndex === -1
+          : effectiveChoiceIndex === -1
           ? `Time's up! The enemy dealt ${playerDamage} damage.`
           : `Incorrect! The enemy dealt ${playerDamage} damage.`;
         setMsg(failText);
@@ -806,8 +825,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   );
 
   useEffect(() => {
-    handleAnswerRef.current = (choiceIndex: number) => {
-      void handleAnswer(choiceIndex);
+    handleAnswerRef.current = (choiceIndex: number, expectedInstanceId?: number) => {
+      void handleAnswer(choiceIndex, expectedInstanceId);
     };
   }, [handleAnswer]);
 
@@ -1016,7 +1035,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setFoeHp(foe.maxHp);
         }
         setIsPhase2(true);
-        const speedBonus = currentEncounter?.phase2TimeSpeedPercent ?? 25;
+        const speedBonus = resolvePhase2SpeedPercent(currentEncounter?.phase2TimeSpeedPercent);
         setMsg(`⚡ PHASE 2 AWAKENED! ${foe?.name || 'The foe'} fully restored HP! Question timer is now ${speedBonus}% faster!`);
         playSfx('attack');
       } else {
@@ -1134,13 +1153,20 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       speedMultiplier
     );
 
+    if (timerStateRef.current.timedOut && !timerStateRef.current.answered) {
+      setTimeLeft(0);
+      handleAnswerRef.current(-1, timerStateRef.current.instanceId);
+      return;
+    }
+
     const checkTime = () => {
       const result = syncQuestionTimer(timerStateRef.current, Date.now());
       timerStateRef.current = result.state;
       setTimeLeft((prev) => (prev === result.displaySeconds ? prev : result.displaySeconds));
 
       if (result.justTimedOut) {
-        setTimeout(() => handleAnswerRef.current(-1), 0);
+        // Resolve synchronously bound to this exact question instance (no setTimeout race window).
+        handleAnswerRef.current(-1, result.state.instanceId);
         return false;
       }
       return !result.state.timedOut && !result.state.answered;
@@ -1233,10 +1259,37 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   };
 
   const usePotion = (item: InventoryItem) => {
-    if (!user || !character || !gameItems[item.itemId] || isPaused) return;
+    if (
+      !user ||
+      !character ||
+      mode !== 'battle' ||
+      isBattleOver ||
+      specialFightActive ||
+      !currentQuestion ||
+      !gameItems[item.itemId] ||
+      isPaused
+    ) {
+      return;
+    }
 
-    // Synchronous guard against consuming the exact same potion instance twice.
+    // Verify instance exists in active inventory and has not already been consumed.
+    const activeInventory =
+      battleInventoryRef.current.length > 0 ? battleInventoryRef.current : character.inventory || [];
+    if (!activeInventory.some((inv) => inv.instanceId === item.instanceId)) return;
     if (consumedPotionIdsRef.current.has(item.instanceId)) return;
+
+    // Atomically sync the active question timer BEFORE consuming any potion/consumable.
+    const nowMs = Date.now();
+    const timerCheck = validateActiveQuestionForConsumable(timerStateRef.current, nowMs);
+    timerStateRef.current = timerCheck.state;
+    setTimeLeft((prev) => (prev === timerCheck.displaySeconds ? prev : timerCheck.displaySeconds));
+
+    if (!timerCheck.allowed) {
+      if (timerCheck.expired) {
+        handleAnswerRef.current(-1, timerCheck.state.instanceId);
+      }
+      return;
+    }
 
     const potion = gameItems[item.itemId];
     const s = potion.stats || {};
@@ -1248,6 +1301,29 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setMsg('HP is already full.');
       setTimeout(() => setMsg(''), 2000);
       return;
+    }
+
+    // Validate & compute time consumable against the same timestamp before marking consumed.
+    let addedTimeSeconds = 0;
+    let nextTimerState = timerCheck.state;
+    let nextDisplaySeconds = timerCheck.displaySeconds;
+    if (s.time?.flat || s.time?.mult) {
+      const timeResult = applyTimeConsumableToActiveQuestion(
+        timerCheck.state,
+        { flatSeconds: s.time?.flat, multFactor: s.time?.mult },
+        nowMs
+      );
+      if (!timeResult.applied) {
+        timerStateRef.current = timeResult.state;
+        setTimeLeft((prev) => (prev === timeResult.displaySeconds ? prev : timeResult.displaySeconds));
+        if (timeResult.expired) {
+          handleAnswerRef.current(-1, timeResult.state.instanceId);
+        }
+        return;
+      }
+      nextTimerState = timeResult.state;
+      addedTimeSeconds = timeResult.addedSeconds;
+      nextDisplaySeconds = timeResult.displaySeconds;
     }
 
     // Mark consumed synchronously before updating React state.
@@ -1295,17 +1371,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       }));
     }
 
-    // Active-question-only time consumable bonus (preserves elapsed time, non-compounding %)
-    let addedTimeSeconds = 0;
     if (s.time?.flat || s.time?.mult) {
-      const timeResult = applyTimeConsumableToActiveQuestion(
-        timerStateRef.current,
-        { flatSeconds: s.time?.flat, multFactor: s.time?.mult },
-        Date.now()
-      );
-      timerStateRef.current = timeResult.state;
-      addedTimeSeconds = timeResult.addedSeconds;
-      setTimeLeft(timeResult.displaySeconds);
+      timerStateRef.current = nextTimerState;
+      setTimeLeft(nextDisplaySeconds);
     }
 
     setConsumedPotionInstanceIds((prev) =>

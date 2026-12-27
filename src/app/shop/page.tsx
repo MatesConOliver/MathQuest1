@@ -14,7 +14,7 @@ import Link from "next/link";
 import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
 import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
-import { canBuyItem, canRepairItem, canSellItem } from "@/lib/itemPolicy";
+import { canBuyItem, canRepairItem, canSellItem, getEquippedSlotForInstance, UNEQUIP_BEFORE_SELL_MSG } from "@/lib/itemPolicy";
 import { formatItemStatEntries, isBrokenWeaponInstance, isWeaponItem } from "@/lib/gameStats";
 
 type ShopTab = 'buy' | 'sell' | 'repair';
@@ -229,13 +229,8 @@ function ShopContent() {
   }, [repairableList, selectedRepairInstanceId]);
 
   // Check if an instance is equipped
-  const getEquippedSlot = (instanceId: string): string | null => {
-    if (!character?.equipment) return null;
-    for (const [slot, eqId] of Object.entries(character.equipment)) {
-      if (eqId === instanceId) return slot;
-    }
-    return null;
-  };
+  const getEquippedSlot = (instanceId: string): string | null =>
+    getEquippedSlotForInstance(instanceId, character?.equipment);
 
   // Stat summary helper (shared consistent labels & correct factor percentage display)
   const getItemStats = (item: GameItem) =>
@@ -299,10 +294,10 @@ function ShopContent() {
     if (!user || !character) return;
     const def = allItemsMap[invItem.itemId];
 
-    const sellPolicy = canSellItem(invItem, def);
+    const sellPolicy = canSellItem(invItem, def, character.equipment);
     if (!sellPolicy.allowed) {
-      setMsg(sellPolicy.reason || "This item cannot be sold!");
-      setTimeout(() => setMsg(""), 2200);
+      setMsg(sellPolicy.reason || UNEQUIP_BEFORE_SELL_MSG);
+      setTimeout(() => setMsg(""), 2500);
       return;
     }
 
@@ -317,31 +312,19 @@ function ShopContent() {
         i => i.instanceId !== invItem.instanceId
       );
 
-      // Unequip if equipped
-      const updatedEquipment = { ...(character.equipment || {}) };
-      let unequippedSlot: string | null = null;
-      for (const [slot, id] of Object.entries(updatedEquipment)) {
-        if (id === invItem.instanceId) {
-          (updatedEquipment as any)[slot] = null;
-          unequippedSlot = slot;
-        }
-      }
-
       await updateDoc(charRef, {
         gold: increment(sellPrice),
         inventory: updatedInventory,
-        equipment: updatedEquipment
       });
 
       setCharacter(prev => prev ? ({
         ...prev,
         gold: prev.gold + sellPrice,
         inventory: updatedInventory,
-        equipment: updatedEquipment
       }) : null);
 
       if (playSfx) playSfx("/item-sold.mp3");
-      setMsg(`Sold ${itemName}${broken ? ' (Scrap)' : ''} for +${sellPrice} Gold${unequippedSlot ? ` (unequipped from ${unequippedSlot})` : ''}`);
+      setMsg(`Sold ${itemName}${broken ? ' (Scrap)' : ''} for +${sellPrice} Gold`);
       setTimeout(() => setMsg(""), 2500);
     } catch (error) {
       console.error(error);
@@ -796,9 +779,9 @@ function ShopContent() {
 
                         {/* Equipped Alert Banner */}
                         {equippedSlot && (
-                          <div className="p-2.5 rounded-xl bg-blue-950/40 border border-blue-500/40 text-blue-300 text-xs flex items-center gap-2">
-                            <Shield className="w-4 h-4 text-blue-400 shrink-0" />
-                            <span>Currently equipped in <strong>{equippedSlot}</strong>. Selling will automatically unequip it.</span>
+                          <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
+                            <Shield className="w-4 h-4 text-amber-400 shrink-0" />
+                            <span>Currently equipped in <strong>{equippedSlot}</strong>. {UNEQUIP_BEFORE_SELL_MSG}</span>
                           </div>
                         )}
 
@@ -847,10 +830,15 @@ function ShopContent() {
 
                       <button
                         onClick={() => handleSell(selectedSellItem)}
-                        className="w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider bg-emerald-400 hover:bg-emerald-300 text-gray-950 shadow-md active:scale-98 transition-all flex items-center justify-center gap-2"
+                        disabled={Boolean(equippedSlot)}
+                        className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                          equippedSlot
+                            ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
+                            : 'bg-emerald-400 hover:bg-emerald-300 text-gray-950 shadow-md active:scale-98'
+                        }`}
                       >
                         <Coins className="w-4 h-4" />
-                        <span>Sell Item (+{sellPrice} Gold)</span>
+                        <span>{equippedSlot ? 'Unequip to Sell' : `Sell Item (+${sellPrice} Gold)`}</span>
                       </button>
                     </div>
                   );
@@ -969,6 +957,7 @@ function ShopContent() {
                   const originalPrice = def?.price || def?.goldValue || 10;
                   const scrapPrice = getSellPrice(selectedRepairItem, def);
                   const displayName = def?.name || "Weapon";
+                  const equippedSlot = getEquippedSlot(selectedRepairItem.instanceId);
 
                   return (
                     <div className="w-full md:w-[380px] bg-gray-950/90 backdrop-blur-md rounded-2xl border border-indigo-400/30 p-5 shadow-2xl flex flex-col justify-between gap-4">
@@ -1008,6 +997,11 @@ function ShopContent() {
                             <p className="text-[11px] leading-relaxed text-red-300/90">
                               Weapons with 0 durability are completely shattered. Blacksmiths cannot reforge them. You may salvage it for <strong>10%</strong> of its original value (<strong>+{scrapPrice} Gold</strong>).
                             </p>
+                            {equippedSlot && (
+                              <p className="text-[11px] font-semibold text-amber-200 pt-1">
+                                Currently equipped in <strong>{equippedSlot}</strong>. {UNEQUIP_BEFORE_SELL_MSG}
+                              </p>
+                            )}
                           </div>
                         ) : isPristine ? (
                           <div className="p-3 rounded-xl bg-green-950/40 border border-green-500/40 text-green-300 text-xs flex items-center gap-2.5">
@@ -1043,10 +1037,15 @@ function ShopContent() {
                       {broken ? (
                         <button
                           onClick={() => handleSell(selectedRepairItem)}
-                          className="w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider bg-red-600 hover:bg-red-500 text-white shadow-md active:scale-98 transition-all flex items-center justify-center gap-2"
+                          disabled={Boolean(equippedSlot)}
+                          className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                            equippedSlot
+                              ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
+                              : 'bg-red-600 hover:bg-red-500 text-white shadow-md active:scale-98'
+                          }`}
                         >
                           <Coins className="w-4 h-4" />
-                          <span>Sell for Scrap (+{scrapPrice} Gold)</span>
+                          <span>{equippedSlot ? 'Unequip to Sell' : `Sell for Scrap (+${scrapPrice} Gold)`}</span>
                         </button>
                       ) : isPristine ? (
                         <button

@@ -317,25 +317,46 @@ test('08. Max HP: legacy hp > newEffectiveMaxHp clamped safely; equip/unequip ca
 
   // Unequip from stale 418 HP -> clamped to 148 first, delta -28 -> 120
   const unequip = computeHpAfterEquipmentChange(110, 418, eqBoth, eqHelmetOnly, inv, CATALOG);
+  assert.equal(unequip.allowed, true);
   assert.equal(unequip.oldMax, 148);
   assert.equal(unequip.newMax, 120);
   assert.equal(unequip.proposedHp, 120);
-  assert.equal(unequip.wouldDie, false);
 
   // Re-equip returns symmetrically to 148 (no HP generation loop)
-  const reequip = computeHpAfterEquipmentChange(110, unequip.proposedHp, eqHelmetOnly, eqBoth, inv, CATALOG);
+  const reequip = computeHpAfterEquipmentChange(
+    110,
+    unequip.proposedHp ?? 0,
+    eqHelmetOnly,
+    eqBoth,
+    inv,
+    CATALOG
+  );
+  assert.equal(reequip.allowed, true);
   assert.equal(reequip.proposedHp, 148);
 
   // Injured round-trip stays injured
   const injDown = computeHpAfterEquipmentChange(110, 80, eqBoth, eqHelmetOnly, inv, CATALOG);
+  assert.equal(injDown.allowed, true);
   assert.equal(injDown.proposedHp, 52);
-  const injUp = computeHpAfterEquipmentChange(110, injDown.proposedHp, eqHelmetOnly, eqBoth, inv, CATALOG);
+  const injUp = computeHpAfterEquipmentChange(
+    110,
+    injDown.proposedHp ?? 0,
+    eqHelmetOnly,
+    eqBoth,
+    inv,
+    CATALOG
+  );
+  assert.equal(injUp.allowed, true);
   assert.equal(injUp.proposedHp, 80);
 
-  // Unequip lethal check triggers wouldDie with safe fallback HP = 1
+  // Unequip lethal check is strictly BLOCKED (no 1 HP fallback)
   const lethal = computeHpAfterEquipmentChange(110, 10, eqBoth, eqHelmetOnly, inv, CATALOG);
-  assert.equal(lethal.wouldDie, true);
-  assert.equal(lethal.proposedHp, 1);
+  assert.equal(lethal.allowed, false);
+  assert.equal(lethal.proposedHp, null);
+  assert.equal(
+    lethal.reason,
+    "You don't have enough HP to change this equipment. Heal before trying again."
+  );
 });
 
 // ===========================================================================
