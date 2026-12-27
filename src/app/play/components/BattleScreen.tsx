@@ -160,6 +160,8 @@ interface BattleScreenProps {
   totalTime: number;
   isPaused: boolean;
   isEscaping: boolean;
+  isResolvingBattle?: boolean;
+  resolvingOutcome?: 'win' | 'loss' | 'escape' | null;
   selectedChoice: number | null;
   gameItems: Record<string, GameItem>;
   inventory: InventoryItem[];
@@ -364,7 +366,7 @@ function StatusPlate({
 export function BattleScreen(props: BattleScreenProps) {
   const {
     character, foe, waveIndex = 0, totalWaves = 1, nextFoeName, currentQuestion, currentQIndex, totalQuestions, playerHp, playerMaxHp, foeHp, msg, timeLeft, totalTime,
-    isPaused, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
+    isPaused, isResolvingBattle = false, resolvingOutcome = null, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
     setShowEscapeConfirm, showSubquestionMenu, abandonGroupTurnCost, handleAnswer, nextQuestion, continueSubquestion, abandonGroup,
     skipQuestion, executeEscape, usePotion, subArea, locationOrder, locationName, combatEffect, user,
     specialFightActive, activeSpecialFightId, isPhase2, phase2SpeedPercent, onCompleteSpecialFight,
@@ -625,17 +627,21 @@ export function BattleScreen(props: BattleScreenProps) {
                     {/* 3. SKIP TURN */}
                     <button
                       onClick={skipQuestion}
-                      className="bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white font-bold py-2 px-3 rounded-xl shadow border border-gray-700 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
+                      disabled={isResolvingBattle}
+                      className="bg-gray-800 hover:bg-gray-700 disabled:opacity-50 disabled:cursor-not-allowed text-gray-300 hover:text-white font-bold py-2 px-3 rounded-xl shadow border border-gray-700 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
                     >
                       <span>⏭</span> Skip Turn
                     </button>
 
                     {/* 4. FLEE / RUN */}
                     <button
-                      onClick={() => setShowEscapeConfirm(true)}
-                      className="bg-red-950/80 hover:bg-red-900 text-red-200 font-bold py-2 px-3 rounded-xl shadow border border-red-800/60 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
+                      onClick={() => {
+                        if (!isResolvingBattle) setShowEscapeConfirm(true);
+                      }}
+                      disabled={isResolvingBattle}
+                      className="bg-red-950/80 hover:bg-red-900 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 font-bold py-2 px-3 rounded-xl shadow border border-red-800/60 transition-transform hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-1.5 text-xs"
                     >
-                      <GameIcon name="escape" fallback="🏃" size="sm" className="mr-1" /> Retreat
+                      <GameIcon name="escape" fallback="🏃" size="sm" className="mr-1" /> {resolvingOutcome === 'escape' ? 'Saving...' : 'Retreat'}
                     </button>
                   </div>
                 </div>
@@ -826,7 +832,8 @@ export function BattleScreen(props: BattleScreenProps) {
                       waveIndex < totalWaves - 1 ? (
                         <button
                           onClick={nextQuestion}
-                          className="w-full bg-gradient-to-r from-indigo-500 via-purple-500 to-indigo-600 hover:from-indigo-400 hover:to-purple-400 text-white font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
+                          disabled={isResolvingBattle}
+                          className="w-full bg-gradient-to-r from-indigo-500 via-purple-500 to-indigo-600 hover:from-indigo-400 hover:to-purple-400 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                         >
                           <span>
                             Next Wave ({waveIndex + 2}/{totalWaves}): {nextFoeName || "Next Foe"}
@@ -836,29 +843,32 @@ export function BattleScreen(props: BattleScreenProps) {
                       ) : (
                         <button
                           onClick={nextQuestion}
-                          className="w-full bg-gradient-to-r from-yellow-400 via-amber-400 to-yellow-500 hover:from-yellow-300 hover:to-amber-300 text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
+                          disabled={isResolvingBattle}
+                          className="w-full bg-gradient-to-r from-yellow-400 via-amber-400 to-yellow-500 hover:from-yellow-300 hover:to-amber-300 disabled:opacity-60 disabled:cursor-not-allowed text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                         >
                           <GameIcon name="victory" fallback="🏆" size="sm" />
-                          <span>Claim Victory!</span>
-                          <span className="text-xl">🎉</span>
+                          <span>{isResolvingBattle ? 'Saving...' : 'Claim Victory!'}</span>
+                          <span className="text-xl">{isResolvingBattle ? '⏳' : '🎉'}</span>
                         </button>
                       )
                     ) : playerHp <= 0 ? (
                       <button
                         onClick={nextQuestion}
-                        className="w-full bg-red-700 hover:bg-red-600 text-white font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
+                        disabled={isResolvingBattle}
+                        className="w-full bg-red-700 hover:bg-red-600 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                       >
                         <GameIcon name="defeat" fallback="💀" size="sm" />
-                        <span>You Have Fallen... Continue</span>
-                        <span className="text-xl">➡️</span>
+                        <span>{isResolvingBattle ? 'Saving...' : 'You Have Fallen... Continue'}</span>
+                        <span className="text-xl">{isResolvingBattle ? '⏳' : '➡️'}</span>
                       </button>
                     ) : (
                       <button
                         onClick={nextQuestion}
-                        className="w-full bg-yellow-400 hover:bg-yellow-300 text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
+                        disabled={isResolvingBattle}
+                        className="w-full bg-yellow-400 hover:bg-yellow-300 disabled:opacity-60 disabled:cursor-not-allowed text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                       >
-                        <span>Next Question</span>
-                        <span className="text-xl">➡️</span>
+                        <span>{isResolvingBattle ? 'Saving...' : 'Next Question'}</span>
+                        <span className="text-xl">{isResolvingBattle ? '⏳' : '➡️'}</span>
                       </button>
                     )}
                   </div>
@@ -885,8 +895,11 @@ export function BattleScreen(props: BattleScreenProps) {
 
       {showEscapeConfirm && (
         <EscapeConfirm
+          isSaving={isResolvingBattle}
           onConfirm={executeEscape}
-          onCancel={() => setShowEscapeConfirm(false)}
+          onCancel={() => {
+            if (!isResolvingBattle) setShowEscapeConfirm(false);
+          }}
         />
       )}
 
@@ -1336,7 +1349,15 @@ function ObjectsModal({
 }
 
 // ESCAPE CONFIRM MODAL
-function EscapeConfirm({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) {
+function EscapeConfirm({
+  isSaving = false,
+  onConfirm,
+  onCancel,
+}: {
+  isSaving?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
   return (
     <div className="fixed inset-0 bg-black/85 backdrop-blur-md flex items-center justify-center z-50 p-4 animate-in fade-in duration-150">
       <div className="bg-gray-900 border-2 border-red-500/50 rounded-2xl p-6 w-full max-w-sm text-center text-white shadow-2xl space-y-4">
@@ -1347,13 +1368,15 @@ function EscapeConfirm({ onConfirm, onCancel }: { onConfirm: () => void; onCance
         <div className="flex justify-around gap-3 pt-2">
           <button
             onClick={onConfirm}
-            className="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 px-4 rounded-xl transition-all active:scale-95"
+            disabled={isSaving}
+            className="w-full bg-red-600 hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold py-2.5 px-4 rounded-xl transition-all active:scale-95"
           >
-            Yes, Escape
+            {isSaving ? 'Saving...' : 'Yes, Escape'}
           </button>
           <button
             onClick={onCancel}
-            className="w-full bg-gray-700 hover:bg-gray-600 text-white font-bold py-2.5 px-4 rounded-xl transition-all active:scale-95"
+            disabled={isSaving}
+            className="w-full bg-gray-700 hover:bg-gray-600 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold py-2.5 px-4 rounded-xl transition-all active:scale-95"
           >
             Keep Fighting
           </button>

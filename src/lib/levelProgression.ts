@@ -166,11 +166,10 @@ export function isRareCandyItem(
  * Resolves consuming exactly one Rare Candy:
  * - Grants exactly +1 level with identical permanent benefits to XP level-up
  *   (+5 base Max HP, +5 current HP capped at new effective Max HP, +1 unspent attribute point).
- * - Preserves partial XP untouched (never adds artificial XP or resets XP).
+ * - Resets XP to 0 for the new level regardless of prior accumulated XP.
  */
 export function resolveRareCandyProgression(input: ProgressionInput): ProgressionResult {
   const oldLevel = Number.isFinite(input.level) && input.level >= 1 ? Math.floor(input.level) : 1;
-  const safeXp = Number.isFinite(input.xp) ? Math.max(0, input.xp) : 0;
   const newLevel = oldLevel + 1;
   const xpToNextLevel = calculateXpToNextLevel(newLevel);
   const hpAndPoints = resolveBaseAndEffectiveHpAfterLevels(input, 1);
@@ -179,7 +178,7 @@ export function resolveRareCandyProgression(input: ProgressionInput): Progressio
     oldLevel,
     newLevel,
     levelsGained: 1,
-    newXp: safeXp,
+    newXp: 0,
     xpToNextLevel,
     ...hpAndPoints,
   };

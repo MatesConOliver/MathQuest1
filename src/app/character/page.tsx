@@ -974,6 +974,7 @@ export default function CharacterPage() {
 
             const candyUpdates: Record<string, unknown> = {
               level: progression.newLevel,
+              xp: progression.newXp,
               maxHp: progression.newBaseMaxHp,
               hp: progression.newHp,
               unspentPoints: progression.newUnspentPoints,
@@ -1002,6 +1003,7 @@ export default function CharacterPage() {
             return {
               ...prev,
               level: committed.progression.newLevel,
+              xp: committed.progression.newXp,
               maxHp: committed.progression.newBaseMaxHp,
               hp: committed.progression.newHp,
               unspentPoints: committed.progression.newUnspentPoints,

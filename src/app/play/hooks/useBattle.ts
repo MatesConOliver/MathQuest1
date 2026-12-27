@@ -9,13 +9,11 @@ import {
   QuestionDoc,
   GameItem,
   InventoryItem,
-  PkmAchievementEntry,
 } from '@/types/game';
 import { getDoc, updateDoc, db } from '@/lib/firebase';
 import { arrayUnion, collection, getDocs as getFirebaseDocs, query, where, orderBy, increment } from 'firebase/firestore';
 import { useAudio } from '@/context/AudioContext';
-import { generatePkmRewardCode, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from '@/lib/pkm';
-import { getEncounterWaveConfigs, resolveEncounterDisplay } from '@/lib/encounterDisplay';
+import { getEncounterWaveConfigs } from '@/lib/encounterDisplay';
 import {
   applyCombatDurabilityWear,
   calculateDamageFromStats,
@@ -25,14 +23,18 @@ import {
   calculatePotionHealAmount,
   calculateQuestionX,
   clampHpToEffectiveMax,
-  createInventoryItemInstance,
   getFactorPercentBonus,
   itemHasCombatBuffs,
 } from '@/lib/gameStats';
 import {
-  mergePkmAchievements,
-  resolveExperienceProgression,
-} from '@/lib/levelProgression';
+  applyWinToCharacterState,
+  BattleResolutionGuard,
+  BattleTerminalOutcome,
+  createBattleResolutionGuard,
+  runTerminalEscapeResolution,
+  runTerminalLossResolution,
+  runTerminalWinResolution,
+} from '@/lib/battleResolution';
 import {
   ActiveQuestionTimerState,
   applyTimeConsumableToActiveQuestion,
@@ -134,6 +136,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const questionKeySeqRef = useRef(0);
   const timerStateRef = useRef<ActiveQuestionTimerState>(createQuestionTimerState(0, 30, 1));
   const specialFightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const escapeRedirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resolutionGuardRef = useRef<BattleResolutionGuard>(createBattleResolutionGuard());
   const consumedPotionIdsRef = useRef<Set<string>>(new Set());
   const battleInventoryRef = useRef<InventoryItem[]>([]);
   const handleAnswerRef = useRef<
@@ -162,6 +166,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, []);
   const [isPaused, setIsPaused] = useState(false);
   const [isEscaping, setIsEscaping] = useState(false);
+  const [isResolvingBattle, setIsResolvingBattle] = useState(false);
+  const [resolvingOutcome, setResolvingOutcome] = useState<BattleTerminalOutcome | null>(null);
   const [selectedChoice, setSelectedChoice] = useState<number | null>(null);
   const [levelUpData, setLevelUpData] = useState<{
     oldLvl: number;
@@ -207,12 +213,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     }
   }, [character?.inventory, mode]);
 
-  // Cleanup any pending special fight overlay timer on unmount.
+  // Cleanup any pending timers on unmount.
   useEffect(() => {
     return () => {
       if (specialFightTimeoutRef.current) {
         clearTimeout(specialFightTimeoutRef.current);
         specialFightTimeoutRef.current = null;
+      }
+      if (escapeRedirectTimerRef.current) {
+        clearTimeout(escapeRedirectTimerRef.current);
+        escapeRedirectTimerRef.current = null;
       }
     };
   }, []);
@@ -221,6 +231,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     if (specialFightTimeoutRef.current) {
       clearTimeout(specialFightTimeoutRef.current);
       specialFightTimeoutRef.current = null;
+    }
+    if (escapeRedirectTimerRef.current) {
+      clearTimeout(escapeRedirectTimerRef.current);
+      escapeRedirectTimerRef.current = null;
     }
   }, []);
 
@@ -306,160 +320,67 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   );
   const handleWin = useCallback(async () => {
     if (!user || !character || !currentEncounter || !currentEncounter.id) return;
+    if (resolutionGuardRef.current.isLocked()) return;
+
     const encounterId = currentEncounter.id;
+    const encounterWithId = { ...currentEncounter, id: encounterId };
+    const sourceInventory =
+      battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
-    const xpGain = currentEncounter.winRewardXp || 0;
-    const goldGain = currentEncounter.winRewardGold || 0;
-    const skillsGained = currentEncounter.winRewardSkills || {};
-    setXpReward(xpGain);
-    setGoldReward(goldGain);
-    setSkillGains(skillsGained);
-
-    // Consolidate inventory with updated durabilities from this battle (minus consumed potions)
-    const finalInventory = (battleInventory.length > 0 ? battleInventory : character.inventory).filter(
-      (i) => !consumedPotionInstanceIds.includes(i.instanceId)
-    );
-
-    const progression = resolveExperienceProgression({
-      level: character.level,
-      xp: character.xp || 0,
-      xpGain,
-      baseMaxHp: character.maxHp,
-      currentHp: playerHp,
-      unspentPoints: character.unspentPoints,
-      equipment: character.equipment,
-      inventory: finalInventory,
+    await runTerminalWinResolution({
+      guard: resolutionGuardRef.current,
+      character,
+      encounter: encounterWithId,
+      primaryFoe: waves[0]?.foe || foe,
       gameItems,
-    });
-    const { oldLevel: oldLvl, newLevel: newLvl, newXp, hpGain, pointsGain, newHp: resolvedNewHp } = progression;
-
-    if (currentEncounter.winRewardItems) {
-        setLootDrops(currentEncounter.winRewardItems.map(id => gameItems[id]?.name || 'Unknown Item'));
-    }
-
-    // Check for Pokemáticos (PKM) Reward Code generation (encounter + level milestones)
-    let newlyEarnedPkmReward: EarnedPkmReward | null = null;
-    let encounterAchievementEntry: PkmAchievementEntry | null = null;
-    const pkmActivityId = currentEncounter.pkmActivityId?.trim();
-    if (character.pkmStudentId && pkmActivityId) {
-      const pkmCode = generatePkmRewardCode(character.pkmStudentId, pkmActivityId);
-      const resolvedTitle = resolveEncounterDisplay(currentEncounter, waves[0]?.foe || foe).title;
-      newlyEarnedPkmReward = {
-        code: pkmCode,
-        activityId: pkmActivityId,
-        activityName: resolvedTitle || pkmActivityId,
-      };
-      encounterAchievementEntry = {
-        activityId: newlyEarnedPkmReward.activityId,
-        activityName: newlyEarnedPkmReward.activityName,
-        code: newlyEarnedPkmReward.code,
-        earnedAt: Date.now(),
-      };
-      setEarnedPkmReward(newlyEarnedPkmReward);
-    } else {
-      setEarnedPkmReward(null);
-    }
-
-    const missingLevelMilestones = character.pkmStudentId
-      ? getMissingLevelMilestoneAchievements(newLvl, character.pkmStudentId, character.pkmAchievements || {})
-      : {};
-    const newlyEarnedLevelPkmRewards: EarnedPkmReward[] = Object.values(missingLevelMilestones).map(entry => ({
-      code: entry.code,
-      activityId: entry.activityId,
-      activityName: entry.activityName,
-    }));
-    setLevelUpPkmRewards(newlyEarnedLevelPkmRewards);
-
-    try {
-        const rewardInstances = (currentEncounter.winRewardItems || []).map((itemId) =>
-          createInventoryItemInstance(itemId, gameItems[itemId])
+      battleInventory: sourceInventory,
+      consumedPotionInstanceIds:
+        consumedPotionIdsRef.current.size > 0
+          ? Array.from(consumedPotionIdsRef.current)
+          : consumedPotionInstanceIds,
+      playerHp,
+      buildIncrement: (v) => increment(v),
+      buildArrayUnion: (v) => arrayUnion(v),
+      persist: (updates) => updateDoc('characters', user.uid, updates),
+      onBeforePersist: (payload) => {
+        setIsResolvingBattle(true);
+        setResolvingOutcome('win');
+        setXpReward(payload.xpGain);
+        setGoldReward(payload.goldGain);
+        setSkillGains(payload.skillsGained);
+        if (currentEncounter.winRewardItems) {
+          setLootDrops(payload.lootDrops);
+        }
+        setEarnedPkmReward(payload.newlyEarnedPkmReward);
+        setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
+      },
+      onCommitted: (payload) => {
+        setCharacter((prev) =>
+          applyWinToCharacterState(prev, encounterId, currentEncounter.winRewardStoryFlag, payload)
         );
-        const baseInventory = [...finalInventory, ...rewardInstances];
-
-        // Ensure the player has the Achievement Log item in their backpack if any PKM code was earned
-        const updatedInventory = (newlyEarnedPkmReward || newlyEarnedLevelPkmRewards.length > 0)
-          ? ensureAchievementLogItem(baseInventory)
-          : baseInventory;
-
-        const updates: Record<string, unknown> = {
-            hp: resolvedNewHp,
-            xp: newXp,
-            level: newLvl,
-            gold: increment(goldGain),
-            maxHp: increment(hpGain),
-            unspentPoints: increment(pointsGain),
-            inventory: updatedInventory,
-            [`encounterWins.${encounterId}`]: increment(1)
-        };
-
-        if (encounterAchievementEntry) {
-          updates[`pkmAchievements.${encounterAchievementEntry.activityId}`] = encounterAchievementEntry;
+        if (payload.newLevel > payload.oldLevel) {
+          setLevelUpData({
+            oldLvl: payload.oldLevel,
+            newLvl: payload.newLevel,
+            hpGain: payload.hpGain,
+            pointsGain: payload.pointsGain,
+          });
         }
-
-        for (const [actId, entry] of Object.entries(missingLevelMilestones)) {
-          updates[`pkmAchievements.${actId}`] = entry;
-        }
-
-        if (currentEncounter.winRewardStoryFlag) {
-          updates.pendingProgressionFlags = arrayUnion(currentEncounter.winRewardStoryFlag);
-        }
-
-        for (const [skill, amount] of Object.entries(skillsGained)) {
-            if (amount && amount > 0) {
-                updates[`skills.${skill}`] = increment(amount);
-            }
-        }
-        
-        await updateDoc('characters', user.uid, updates);
-
-        setCharacter(prev => {
-            if (!prev) return null;
-            const newWins = { ...(prev.encounterWins || {}) };
-            newWins[encounterId] = (newWins[encounterId] || 0) + 1;
-            const mergedAchievements = mergePkmAchievements(
-              prev.pkmAchievements,
-              encounterAchievementEntry,
-              missingLevelMilestones
-            );
-            return {
-                ...prev,
-                hp: resolvedNewHp,
-                xp: newXp,
-                level: newLvl,
-                gold: prev.gold + goldGain,
-                maxHp: prev.maxHp + hpGain,
-                unspentPoints: (prev.unspentPoints || 0) + pointsGain,
-                skills: {
-                    algebra: (prev.skills?.algebra || 0) + (skillsGained.algebra || 0),
-                    functions: (prev.skills?.functions || 0) + (skillsGained.functions || 0),
-                    geometry: (prev.skills?.geometry || 0) + (skillsGained.geometry || 0),
-                    probabilityAndStatistics: (prev.skills?.probabilityAndStatistics || 0) + (skillsGained.probabilityAndStatistics || 0),
-                    calculus: (prev.skills?.calculus || 0) + (skillsGained.calculus || 0),
-                },
-                inventory: updatedInventory,
-                encounterWins: newWins,
-                storyFlags: prev.storyFlags,
-                pendingProgressionFlags: currentEncounter.winRewardStoryFlag
-                  ? [...new Set([...(prev.pendingProgressionFlags || []), currentEncounter.winRewardStoryFlag])]
-                  : prev.pendingProgressionFlags,
-                ...(mergedAchievements !== undefined ? { pkmAchievements: mergedAchievements } : {}),
-            };
-        });
-
-        if (newLvl > oldLvl) {
-            setLevelUpData({ oldLvl, newLvl, hpGain, pointsGain });
-        }
-
         clearPendingSpecialFightTimer();
         resetBattleConsumedState();
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
         setIsBattleOver(true);
         setMode('win');
-
-    } catch (error) {
+      },
+      onError: (error) => {
         console.error('Error updating character on win:', error);
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
         setMsg('Could not save victory progress.');
         setMode('lobby');
-    }
+      },
+    });
   }, [user, character, currentEncounter, waves, foe, gameItems, playerHp, consumedPotionInstanceIds, battleInventory, setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]);
 
   const targetLocationId = useMemo(() => {
@@ -499,35 +420,55 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
   const handleLoss = useCallback(async (reason: string) => {
     if (!user || !character) return;
-    
-    const goldLoss = Math.floor((character.gold || 0) * 0.20);
-    const finalReason = `${reason} You lost ${goldLoss} gold.`;
+    if (resolutionGuardRef.current.isLocked()) return;
 
-    // Consolidate inventory with updated durabilities from this battle (minus consumed potions)
-    const finalInventory = (battleInventory.length > 0 ? battleInventory : character.inventory).filter(
-      (i) => !consumedPotionInstanceIds.includes(i.instanceId)
-    );
+    const sourceInventory =
+      battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
-    try {
-        await updateDoc('characters', user.uid, {
-            hp: battleStats.maxHp, // Restore to full health
-            gold: increment(-goldLoss),
-            inventory: finalInventory
-        });
-        
-        setCharacter(p => p ? ({ ...p, hp: battleStats.maxHp, gold: p.gold - goldLoss, inventory: finalInventory }) : null);
-
+    await runTerminalLossResolution({
+      guard: resolutionGuardRef.current,
+      character,
+      battleInventory: sourceInventory,
+      consumedPotionInstanceIds:
+        consumedPotionIdsRef.current.size > 0
+          ? Array.from(consumedPotionIdsRef.current)
+          : consumedPotionInstanceIds,
+      restoredHp: battleStats.maxHp,
+      reason,
+      buildIncrement: (v) => increment(v),
+      persist: (updates) => updateDoc('characters', user.uid, updates),
+      onBeforePersist: () => {
+        setIsResolvingBattle(true);
+        setResolvingOutcome('loss');
+      },
+      onCommitted: (payload) => {
+        setCharacter((p) =>
+          p
+            ? {
+                ...p,
+                hp: payload.restoredHp,
+                gold: p.gold - payload.goldLoss,
+                inventory: payload.finalInventory,
+              }
+            : null
+        );
         clearPendingSpecialFightTimer();
         resetBattleConsumedState();
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
         router.push('/play', { scroll: false });
-        setMsg(finalReason);
+        setMsg(payload.finalReason);
         setIsBattleOver(true);
         setMode('lose');
-    } catch (e) {
+      },
+      onError: (e) => {
         console.error('Error updating character on loss: ', e);
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
         setMsg('Error saving character state.');
         setMode('lobby');
-    }
+      },
+    });
   }, [user, character, battleStats, consumedPotionInstanceIds, battleInventory, router, setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]);
 
   // Draws a new random question from the eligible starter pool for the target wave.
@@ -580,6 +521,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [currentWaveIndex, waves, questions, currentQuestion, fetchGroupQuestions, questionMatchesTags]);
 
   const advanceQuestion = useCallback(async (abandonCurrentGroup: boolean) => {
+    if (resolutionGuardRef.current.isLocked()) return;
     if (foeHp <= 0) {
       // Check if there is another wave remaining in this encounter
       if (currentWaveIndex < waves.length - 1) {
@@ -665,7 +607,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       expectedInstanceId?: number,
       options?: { playerHpOverride?: number; prefixMessage?: string }
     ) => {
-      if (isPaused || !currentQuestion) return;
+      if (isPaused || !currentQuestion || resolutionGuardRef.current.isLocked()) return;
 
       const resolution = resolveQuestionAction(timerStateRef.current, choiceIndex, Date.now(), {
         expectedInstanceId,
@@ -945,6 +887,12 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setBattleInventory(startingInventory);
           clearPendingSpecialFightTimer();
           resetBattleConsumedState();
+          // Start a fresh resolution session for this new battle/retry so prior
+          // completed or late-resolving operations cannot collide with it.
+          resolutionGuardRef.current.startNewBattle();
+          setIsResolvingBattle(false);
+          setResolvingOutcome(null);
+          setIsEscaping(false);
 
           const startingEffectiveMaxHp = calculateEffectiveBattleStats(
             character,
@@ -1212,43 +1160,63 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   };
 
   const executeEscape = async () => {
-    setShowEscapeConfirm(false);
-    setIsPaused(true);
+    if (resolutionGuardRef.current.isLocked()) return;
 
     if (!user || !character) {
+      setShowEscapeConfirm(false);
       setMsg('Could not save escape.');
       setIsPaused(false);
       return;
     }
 
-    const finalInventory = (battleInventory.length > 0 ? battleInventory : character.inventory).filter(
-      (i) => !consumedPotionInstanceIds.includes(i.instanceId)
-    );
+    const sourceInventory =
+      battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
-    try {
-      await updateDoc('characters', user.uid, {
-        hp: playerHp,
-        inventory: finalInventory
-      });
+    await runTerminalEscapeResolution({
+      guard: resolutionGuardRef.current,
+      character,
+      battleInventory: sourceInventory,
+      consumedPotionInstanceIds:
+        consumedPotionIdsRef.current.size > 0
+          ? Array.from(consumedPotionIdsRef.current)
+          : consumedPotionInstanceIds,
+      playerHp,
+      persist: (updates) => updateDoc('characters', user.uid, updates),
+      onBeforePersist: () => {
+        setShowEscapeConfirm(false);
+        setIsPaused(true);
+        setIsResolvingBattle(true);
+        setResolvingOutcome('escape');
+      },
+      onCommitted: (payload, sessionId) => {
+        setCharacter((prev) =>
+          prev
+            ? { ...prev, hp: payload.playerHp, inventory: payload.finalInventory }
+            : null
+        );
+        clearPendingSpecialFightTimer();
+        resetBattleConsumedState();
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
+        setMsg('You successfully escaped!');
+        setIsEscaping(true);
+        setIsBattleOver(true);
 
-      setCharacter((prev) =>
-        prev ? { ...prev, hp: playerHp, inventory: finalInventory } : null
-      );
-      clearPendingSpecialFightTimer();
-      resetBattleConsumedState();
-      setMsg('You successfully escaped!');
-      setIsEscaping(true);
-      setIsBattleOver(true);
-
-      setTimeout(() => {
-        const dest = buildReturnMapUrl();
-        router.push(dest);
-      }, 2000);
-    } catch (error) {
-      console.error('Error saving escape:', error);
-      setMsg('Could not save escape. Please try again.');
-      setIsPaused(false);
-    }
+        escapeRedirectTimerRef.current = setTimeout(() => {
+          escapeRedirectTimerRef.current = null;
+          if (!resolutionGuardRef.current.isActiveSession(sessionId)) return;
+          const dest = buildReturnMapUrl();
+          router.push(dest);
+        }, 2000);
+      },
+      onError: (error) => {
+        console.error('Error saving escape:', error);
+        setIsResolvingBattle(false);
+        setResolvingOutcome(null);
+        setMsg('Could not save escape. Please try again.');
+        setIsPaused(false);
+      },
+    });
   };
 
   const usePotion = (item: InventoryItem) => {
@@ -1257,6 +1225,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       !character ||
       mode !== 'battle' ||
       isBattleOver ||
+      resolutionGuardRef.current.isLocked() ||
       specialFightActive ||
       !currentQuestion ||
       !gameItems[item.itemId] ||
@@ -1430,6 +1399,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     totalTime,
     isPaused,
     isEscaping,
+    isResolvingBattle,
+    resolvingOutcome,
     selectedChoice,
     gameItems,
     availableInventory,

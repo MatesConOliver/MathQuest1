@@ -804,7 +804,7 @@ test('F1.2-42 Rare Candy grants +1 level, +5 base maxHp, +5 hp, +1 unspent point
   assert.equal(res.newUnspentPoints, 3);
 });
 
-test('F1.2-43 Rare Candy preserves partial XP without resetting or adding artificial XP', () => {
+test('F1.2-43 Rare Candy resets XP to 0 for the new level regardless of prior XP', () => {
   const res = resolveRareCandyProgression({
     level: 9,
     xp: 173,
@@ -813,7 +813,7 @@ test('F1.2-43 Rare Candy preserves partial XP without resetting or adding artifi
     unspentPoints: 0,
   });
   assert.equal(res.newLevel, 10);
-  assert.equal(res.newXp, 173);
+  assert.equal(res.newXp, 0);
 });
 
 test('F1.2-44 Rare Candy never overheals beyond new effective max HP', () => {
@@ -980,14 +980,19 @@ test('F1.2-54 Rare Candy transaction guard and double-click ref exist in charact
   assert.match(charSrc, /resolveRareCandyProgression/);
 });
 
-test('F1.2-55 useBattle handleWin uses centralized resolveExperienceProgression & createInventoryItemInstance', () => {
+test('F1.2-55 useBattle handleWin delegates to battleResolution using centralized helpers', () => {
   const battleSrc = fs.readFileSync(
     path.join(process.cwd(), 'src/app/play/hooks/useBattle.ts'),
     'utf8'
   );
-  assert.match(battleSrc, /resolveExperienceProgression/);
-  assert.match(battleSrc, /createInventoryItemInstance/);
-  assert.match(battleSrc, /mergePkmAchievements/);
+  const resSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/lib/battleResolution.ts'),
+    'utf8'
+  );
+  assert.match(battleSrc, /runTerminalWinResolution/);
+  assert.match(resSrc, /resolveExperienceProgression/);
+  assert.match(resSrc, /createInventoryItemInstance/);
+  assert.match(resSrc, /mergePkmAchievements/);
 });
 
 test('F1.2-56 Rare Candy leaves equipped gear untouched and consumes strictly by instanceId', () => {

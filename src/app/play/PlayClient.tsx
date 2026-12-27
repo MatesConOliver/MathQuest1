@@ -86,6 +86,8 @@ export default function PlayClient() {
           totalTime={battle.totalTime}
           isPaused={battle.isPaused}
           isEscaping={battle.isEscaping}
+          isResolvingBattle={battle.isResolvingBattle}
+          resolvingOutcome={battle.resolvingOutcome}
           selectedChoice={battle.selectedChoice}
           gameItems={battle.gameItems}
           inventory={battle.availableInventory}

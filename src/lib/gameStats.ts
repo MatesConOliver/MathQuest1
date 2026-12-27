@@ -96,8 +96,21 @@ function isArmorOrHeadDefinition(def?: GameItem | null): boolean {
   return def?.slot === 'armor' || def?.slot === 'head' || def?.type === 'armor';
 }
 
+function isWeaponSlotDefinition(def?: GameItem | null): boolean {
+  return def?.slot === 'mainHand' || def?.slot === 'offHand';
+}
+
+function isExplicitNonWeaponDefinition(def?: GameItem | null): boolean {
+  if (!def) return false;
+  if (isArmorOrHeadDefinition(def)) return true;
+  if (!isWeaponSlotDefinition(def) && (def.type === 'potion' || def.type === 'misc')) {
+    return true;
+  }
+  return false;
+}
+
 function isWeaponDefinition(def?: GameItem | null): boolean {
-  return def?.slot === 'mainHand' || def?.slot === 'offHand' || def?.type === 'weapon';
+  return isWeaponSlotDefinition(def) || def?.type === 'weapon';
 }
 
 function generateDefaultInstanceId(): string {
@@ -109,11 +122,12 @@ function generateDefaultInstanceId(): string {
 
 /**
  * Checks whether an item represents a weapon (mainHand / offHand / type === 'weapon').
- * Armor and head gear are never classified as weapons even if legacy instances contain stray durability fields.
+ * Armor, head gear, potions, and misc items without explicit weapon slots are never
+ * classified as weapons even if legacy definitions/instances contain residual durability fields.
  */
 export function isWeaponItem(def?: GameItem | null, inv?: InventoryItem | null): boolean {
   if (!def && !inv) return false;
-  if (isArmorOrHeadDefinition(def)) return false;
+  if (isExplicitNonWeaponDefinition(def)) return false;
   if (isWeaponDefinition(def)) return true;
   if (isPositiveFiniteNumber(def?.maxDurability)) return true;
   if (!def && isPositiveFiniteNumber(inv?.maxDurability)) return true;
@@ -130,7 +144,7 @@ export function resolveItemDurability(
   def?: GameItem | null
 ): ResolvedItemDurability {
   const isWeapon = isWeaponItem(def, inv);
-  if (!isWeapon || isArmorOrHeadDefinition(def)) {
+  if (!isWeapon || isExplicitNonWeaponDefinition(def)) {
     return {
       isWeapon: false,
       hasDurability: false,
@@ -199,7 +213,7 @@ export function createInventoryItemInstance(
     obtainedAt,
   };
 
-  if (def && !isArmorOrHeadDefinition(def) && isWeaponDefinition(def) && isPositiveFiniteNumber(def.maxDurability)) {
+  if (def && !isExplicitNonWeaponDefinition(def) && isWeaponDefinition(def) && isPositiveFiniteNumber(def.maxDurability)) {
     instance.durability = def.maxDurability;
     instance.maxDurability = def.maxDurability;
   }
