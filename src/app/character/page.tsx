@@ -13,6 +13,19 @@ import { HealthBar } from "@/app/play/components/shared/Bars";
 import { GameIcon } from "@/components/GameIcon";
 import { Copy, Check, X } from "lucide-react";
 import { ACHIEVEMENT_LOG_ITEM_ID, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from "@/lib/pkm";
+import {
+  calculateEffectiveBattleStats,
+  calculateEffectiveMaxHp,
+  calculatePotionHealAmount,
+  clampHpToEffectiveMax,
+  computeHpAfterEquipmentChange,
+  getFactorPercentBonus,
+  getHealPercentFraction,
+  isBrokenWeaponInstance,
+  itemHasCombatBuffs,
+  itemHasHeal,
+} from "@/lib/gameStats";
+import { canSellItem, isAchievementLogItem as isLogItem, isAdminProtectedItem, isGmGiftConsumable } from "@/lib/itemPolicy";
 
 // --- COMPONENTS ---
 
@@ -114,37 +127,36 @@ function ItemStatsTooltip({
         {def.name} Stats
       </div>
       <div className="space-y-1">
-        {s.a && <div>🟥 Stat A: <span className="text-red-300 font-bold">+{s.a}</span></div>}
-        {s.b && <div>🟧 Stat B: <span className="text-orange-300 font-bold">+{s.b}</span></div>}
-        {s.c && <div>🟦 Stat C: <span className="text-blue-300 font-bold">+{s.c}</span></div>}
-        {s.d && <div>🟩 Stat D: <span className="text-green-300 font-bold">+{s.d}</span></div>}
-        {s.xBonus && <div>✖️ Difficulty (x): <span className="text-indigo-300 font-bold">+{s.xBonus}</span></div>}
+        {s.a && <div>🟥 Mastery (A): <span className="text-red-300 font-bold">+{s.a}</span></div>}
+        {s.b && <div>🟧 Insight (B): <span className="text-orange-300 font-bold">+{s.b}</span></div>}
+        {s.c && <div>🟦 Understanding (C): <span className="text-blue-300 font-bold">+{s.c}</span></div>}
+        {s.d && <div>🟩 Focus (D): <span className="text-green-300 font-bold">+{s.d}{def.type === 'potion' ? ' during battle' : ''}</span></div>}
+        {s.xBonus && <div>✖️ Difficulty / Damage (x): <span className="text-indigo-300 font-bold">+{s.xBonus}{def.type === 'potion' ? ' during battle' : ''}</span></div>}
 
         {s.damage?.mult && (
-          <div>💥 Damage: <span className="text-purple-300 font-bold">
-            {s.damage.mult > 1 ? `+${Math.round((s.damage.mult - 1) * 100)}%` : `${s.damage.mult > 0 ? '+' : ''}${Math.round(s.damage.mult * 100)}%`}
+          <div>💥 Damage Multiplier (k): <span className="text-purple-300 font-bold">
+            {s.damage.mult > 1 ? `+${Math.round((s.damage.mult - 1) * 100)}%` : `${s.damage.mult > 0 ? '+' : ''}${Math.round(s.damage.mult * 100)}%`}{def.type === 'potion' ? ' during battle' : ''}
           </span></div>
         )}
 
-        {s.maxHp?.flat && <div className="flex items-center gap-1.5"><GameIcon name="hp" fallback="❤️" size="sm" /> Max HP: <span className="text-pink-300 font-bold">+{s.maxHp.flat}</span></div>}
-        {s.maxHp?.mult && (
+        {s.maxHp?.flat && <div className="flex items-center gap-1.5"><GameIcon name="hp" fallback="❤️" size="sm" /> Max HP: <span className="text-pink-300 font-bold">+{s.maxHp.flat} Max HP</span></div>}
+        {getFactorPercentBonus(s.maxHp?.mult) !== 0 && (
           <div className="flex items-center gap-1.5"><GameIcon name="hp" fallback="❤️" size="sm" /> Max HP: <span className="text-pink-300 font-bold">
-            +{Math.round((s.maxHp.mult > 1 ? s.maxHp.mult - 1 : s.maxHp.mult) * 100)}%
+            {getFactorPercentBonus(s.maxHp?.mult) >= 0 ? '+' : ''}{Math.round(getFactorPercentBonus(s.maxHp?.mult) * 100)}% Max HP
           </span></div>
         )}
 
-        {s.heal?.flat && <div className="flex items-center gap-1.5"><GameIcon name="potion" fallback="🧪" size="sm" /> Restores: <span className="text-green-300 font-bold">{s.heal.flat} HP</span></div>}
-        {s.heal?.mult && (
-          <div className="flex items-center gap-1.5"><GameIcon name="potion" fallback="🧪" size="sm" /> Restores: <span className="text-green-300 font-bold">
-            +{Math.round((s.heal.mult > 1 ? s.heal.mult - 1 : s.heal.mult) * 100)}% HP
+        {s.heal?.flat && <div className="flex items-center gap-1.5"><GameIcon name="potion" fallback="🧪" size="sm" /> Healing: <span className="text-green-300 font-bold">+{s.heal.flat} HP</span></div>}
+        {getHealPercentFraction(s.heal?.mult) !== 0 && (
+          <div className="flex items-center gap-1.5"><GameIcon name="potion" fallback="🧪" size="sm" /> Healing: <span className="text-green-300 font-bold">
+            +{Math.round(getHealPercentFraction(s.heal?.mult) * 100)}% Max HP Healing
           </span></div>
         )}
 
-        {s.time?.flat && <div className="flex items-center gap-1.5"><GameIcon name="timer" fallback="⏳" size="sm" /> Time: <span className="text-yellow-300 font-bold">+{s.time.flat}s</span></div>}
-        {/* Fixed: 1.05 represents a +5% increase */}
-        {s.time?.mult && (
-          <div className="flex items-center gap-1.5"><GameIcon name="timer" fallback="⏳" size="sm" /> Time: <span className="text-yellow-300 font-bold">
-            +{Math.round((s.time.mult > 1 ? s.time.mult - 1 : s.time.mult) * 100)}%
+        {s.time?.flat && <div className="flex items-center gap-1.5"><GameIcon name="timer" fallback="⏳" size="sm" /> Question Time: <span className="text-yellow-300 font-bold">+{s.time.flat}s{def.type === 'potion' ? ' (this question)' : ''}</span></div>}
+        {getFactorPercentBonus(s.time?.mult) !== 0 && (
+          <div className="flex items-center gap-1.5"><GameIcon name="timer" fallback="⏳" size="sm" /> Question Time: <span className="text-yellow-300 font-bold">
+            {getFactorPercentBonus(s.time?.mult) >= 0 ? '+' : ''}{Math.round(getFactorPercentBonus(s.time?.mult) * 100)}% Question Time{def.type === 'potion' ? ' (this question)' : ''}
           </span></div>
         )}
 
@@ -194,14 +206,15 @@ const InventoryItemCard = ({
 }) => {
   const cardRef = useRef<HTMLDivElement>(null);
   const [isTooltipOpen, setIsTooltipOpen] = useState(false);
-  const isGoldPouch = item.itemId === 'gift_gold_bounty' || item.itemId === 'gift_gm_note' || item.customData?.goldAmount !== undefined || !!def.goldValue;
+  const isGoldPouch = isGmGiftConsumable(item, def);
   const isGmNoteOnly = item.itemId === 'gift_gm_note' || item.customData?.goldAmount === 0;
-  const isAchievementLog = item.itemId === 'achievement_log' || def.id === 'achievement_log' || def.name.toLowerCase() === 'achievement log';
+  const isAchievementLog = isLogItem(item, def);
+  const isProtected = isAdminProtectedItem(item, def);
   const goldAmount = item.customData?.goldAmount ?? (def.goldValue ?? 0);
   const displayName = isAchievementLog ? "Achievement Log" : (item.customData?.title || def.name);
 
   const isWeapon = def.slot === "mainHand" || def.slot === "offHand" || def.type === "weapon";
-  const isBroken = isWeapon && (item.maxDurability || 0) > 0 && (item.durability || 0) <= 0;
+  const isBroken = isBrokenWeaponInstance(item, def);
   const isGear = !isAchievementLog && (def.slot || ["armor", "head", "mainHand", "offHand", "weapon", "shield"].includes(def.type as string));
 
   // Sell Price: Usual = 50% of original price, Broken = 10% of original price (20% of usual sell price)
@@ -307,7 +320,7 @@ const InventoryItemCard = ({
               : "Use"}
           </button>
 
-          {!isGoldPouch && !isAchievementLog && (
+          {!isProtected && (
             <button 
               onClick={() => onSell(item)}
               disabled={isEquipped}
@@ -396,7 +409,7 @@ function EquipRow({ slotName, slotKey, equippedId, gameItems, inventory, onUnequ
 
   const def = instance ? gameItems[instance.itemId] : null;
   const isWeaponSlot = slotKey === "mainHand" || slotKey === "offHand";
-  const isBroken = isWeaponSlot && instance && (instance.maxDurability || 0) > 0 && (instance.durability || 0) <= 0;
+  const isBroken = isWeaponSlot && instance ? isBrokenWeaponInstance(instance, def) : false;
 
   const slotIcons: Record<string, { name: string; fallback: string }> = {
     mainHand: { name: "equippedMainHand", fallback: "⚔️" },
@@ -538,27 +551,7 @@ const calculateMaxHpForEquipment = (
   equipment: Character["equipment"] | undefined,
   inventory: InventoryItem[],
   gameItems: Record<string, GameItem>
-) => {
-  let hpFlat = baseMaxHp;
-  let hpMult = 0;
-
-  Object.values(equipment || {}).forEach((equippedInstanceId) => {
-    if (!equippedInstanceId) return;
-    const instance = inventory.find((i) => i.instanceId === equippedInstanceId);
-    if (!instance) return;
-    const def = gameItems[instance.itemId];
-    if (!def || !def.stats) return;
-
-    const isWeapon = def.slot === "mainHand" || def.slot === "offHand" || def.type === "weapon";
-    const isBroken = isWeapon && (instance.maxDurability || 0) > 0 && (instance.durability || 0) <= 0;
-    if (isBroken) return;
-
-    if (def.stats.maxHp?.flat) hpFlat += def.stats.maxHp.flat;
-    if (def.stats.maxHp?.mult) hpMult += def.stats.maxHp.mult;
-  });
-
-  return Math.floor(hpFlat * (1 + hpMult));
-};
+) => calculateEffectiveMaxHp(baseMaxHp, equipment, inventory, gameItems);
 
 // --- MAIN PAGE ---
 
@@ -665,56 +658,19 @@ export default function CharacterPage() {
     const baseB = char.stats?.b || 0;
     const baseC = char.stats?.c || 0;
     const baseD = char.stats?.d || 0;
-    const baseHp = char.maxHp;
 
-    // 3. Initialize Totals
-    let totalA = baseA;
-    let totalB = baseB;
-    let totalC = baseC;
-    let totalD = baseD;
-    
-    let totalXBonus = 0;
-    let totalK = 1; 
+    // 3. Compute effective stats using shared helper (factor convention for maxHp.mult)
+    const effective = calculateEffectiveBattleStats(char, char.inventory, gameItems);
 
-    let hpFlat = baseHp;
-    let hpMult = 0; 
+    // 4. Add pending upgrades
+    const finalTotalA = effective.a + pendingUpgrades.a;
+    const finalTotalB = effective.b + pendingUpgrades.b;
+    const finalTotalC = effective.c + pendingUpgrades.c;
+    const finalTotalD = effective.d + pendingUpgrades.d;
+    const finalMaxHp = effective.maxHp;
+    const totalK = effective.k;
 
-    // 4. Loop Equipment (Your existing logic)
-    Object.values(char.equipment || {}).forEach(equippedInstanceId => {
-      if (!equippedInstanceId) return;
-      const instance = char.inventory.find(i => i.instanceId === equippedInstanceId);
-      if (!instance) return;
-      const def = gameItems[instance.itemId];
-      if (!def || !def.stats) return;
-
-      const isWeapon = def.slot === "mainHand" || def.slot === "offHand" || def.type === "weapon";
-      const isBroken = isWeapon && (instance.maxDurability || 0) > 0 && (instance.durability || 0) <= 0;
-      if (isBroken) return;
-
-      const s = def.stats;
-
-      if (s.a) totalA += s.a;
-      if (s.b) totalB += s.b;
-      if (s.c) totalC += s.c;
-      if (s.d) totalD += s.d;
-      if (s.xBonus) totalXBonus += s.xBonus;
-
-      if (s.damage?.mult) totalK += s.damage.mult;
-
-      if (s.maxHp?.flat) hpFlat += s.maxHp.flat;
-      if (s.maxHp?.mult) hpMult += s.maxHp.mult;
-    });
-
-    // 5. ADD PENDING UPGRADES (The new interactive part)
-    const finalTotalA = totalA + pendingUpgrades.a;
-    const finalTotalB = totalB + pendingUpgrades.b;
-    const finalTotalC = totalC + pendingUpgrades.c;
-    const finalTotalD = totalD + pendingUpgrades.d;
-
-    // 6. Final Calculations
-    const finalMaxHp = Math.floor(hpFlat * (1 + hpMult));
-
-    // 7. Dynamic Power Function
+    // 5. Dynamic Power Function
     const calculatePower = (xVal: number) => {
       const termA = (finalTotalA / 400) * Math.pow(xVal, 3);
       const termB = (finalTotalB / 40) * Math.pow(xVal, 2);
@@ -728,7 +684,7 @@ export default function CharacterPage() {
         b: finalTotalB, baseB,
         c: finalTotalC, baseC,
         d: finalTotalD, baseD,
-        xBonus: totalXBonus,
+        xBonus: effective.xBonus,
         k: totalK,
         maxHp: finalMaxHp,
         currentPower: calculatePower(previewX),
@@ -797,14 +753,17 @@ export default function CharacterPage() {
   const resolveHpAfterEquipmentChange = (newEquipment: Character["equipment"]): number | null => {
     if (!char) return null;
 
-    const oldMax = calculateMaxHpForEquipment(char.maxHp, char.equipment, char.inventory, gameItems);
-    const newMax = calculateMaxHpForEquipment(char.maxHp, newEquipment, char.inventory, gameItems);
-    const delta = newMax - oldMax;
-
     const currentHp = char.hp ?? char.maxHp;
-    const proposedHp = currentHp + delta;
+    const result = computeHpAfterEquipmentChange(
+      char.maxHp,
+      currentHp,
+      char.equipment,
+      newEquipment,
+      char.inventory,
+      gameItems
+    );
 
-    if (proposedHp <= 0) {
+    if (result.wouldDie) {
       const confirmed = confirm(
         "Removing this item would drop your HP to 0 or below. Your HP will be set to 1 instead. Continue?"
       );
@@ -812,7 +771,7 @@ export default function CharacterPage() {
       return 1;
     }
 
-    return proposedHp;
+    return result.proposedHp;
   };
 
   const handleEquip = async (item: InventoryItem) => {
@@ -866,9 +825,9 @@ export default function CharacterPage() {
     if (!char || !user) return;
     const def = gameItems[item.itemId];
 
-    // Achievement Log cannot be sold
-    if (item.itemId === 'achievement_log' || def?.id === 'achievement_log' || def?.name.toLowerCase() === 'achievement log') {
-      setMsg("⚠️ The Achievement Log cannot be sold.");
+    const sellPolicy = canSellItem(item, def);
+    if (!sellPolicy.allowed) {
+      setMsg(`⚠️ ${sellPolicy.reason || "This item cannot be sold."}`);
       setTimeout(() => setMsg(""), 2500);
       return;
     }
@@ -883,8 +842,7 @@ export default function CharacterPage() {
     }
 
     // Broken objects are sellable for 10% of original price (20% of 50% usual sell price)
-    const isWeapon = def.slot === "mainHand" || def.slot === "offHand" || def.type === "weapon";
-    const isBroken = isWeapon && (item.maxDurability || 0) > 0 && (item.durability || 0) <= 0;
+    const isBroken = isBrokenWeaponInstance(item, def);
     const usualSellPrice = Math.max(1, Math.floor(def.price * 0.5));
     const sellPrice = isBroken ? Math.max(1, Math.floor(def.price * 0.1)) : usualSellPrice;
 
@@ -993,23 +951,9 @@ export default function CharacterPage() {
 
     // Potion / Healing Consumable
     if (def.type === 'potion' || !!def.stats?.heal || def.name.toLowerCase().includes('potion')) {
-        const currentHp = (char as any).hp ?? char.maxHp;
-        const healFlat = def.stats?.heal?.flat || 0;
-        const healMult = def.stats?.heal?.mult || 0;
-        const hasHeal = healFlat > 0 || healMult > 0;
-
-        const hasCombatBuffs = Boolean(
-          (def.stats?.a || 0) !== 0 ||
-          (def.stats?.b || 0) !== 0 ||
-          (def.stats?.c || 0) !== 0 ||
-          (def.stats?.d || 0) !== 0 ||
-          (def.stats?.xBonus || 0) !== 0 ||
-          (def.stats?.damage?.mult || 0) > 0 ||
-          (def.stats?.time?.flat || 0) !== 0 ||
-          (def.stats?.time?.mult || 0) !== 0 ||
-          (def.stats?.maxHp?.flat || 0) !== 0 ||
-          (def.stats?.maxHp?.mult || 0) !== 0
-        );
+        const currentHp = clampHpToEffectiveMax(char.hp ?? char.maxHp, derivedStats.maxHp);
+        const hasHeal = itemHasHeal(def);
+        const hasCombatBuffs = itemHasCombatBuffs(def);
 
         // If it ONLY provides combat buffs without healing, protect it from being wasted outside combat
         if (hasCombatBuffs && !hasHeal) {
@@ -1025,14 +969,11 @@ export default function CharacterPage() {
           return;
         }
 
-        const healAmt = hasHeal
-          ? Math.round(healFlat + (derivedStats.maxHp * (healMult > 1 ? healMult - 1 : healMult)))
-          : 20;
-
+        const healAmt = calculatePotionHealAmount(def, derivedStats.maxHp);
         const newHp = Math.min(derivedStats.maxHp, currentHp + healAmt);
 
         const newInventory = char.inventory.filter(i => (i.instanceId ? i.instanceId !== item.instanceId : i.itemId !== item.itemId));
-        setChar({ ...char, inventory: newInventory, hp: newHp } as any);
+        setChar({ ...char, inventory: newInventory, hp: newHp });
         await updateDoc(doc(db, "characters", user.uid), {
             hp: newHp,
             inventory: newInventory
@@ -1180,8 +1121,8 @@ export default function CharacterPage() {
             <div className="grid grid-cols-2 gap-3">
               {/* 1. HEALTH BOX */}
               {(() => {
-                  const currentHp = char.hp ?? char.maxHp;
                   const maxHp = derivedStats.maxHp;
+                  const currentHp = clampHpToEffectiveMax(char.hp ?? char.maxHp, maxHp);
                   
                   return (
                       <div className="p-3 border rounded-xl flex flex-col justify-between h-28 bg-white dark:bg-gray-700/30 border-gray-200 dark:border-gray-600">

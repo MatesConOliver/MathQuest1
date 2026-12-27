@@ -8,6 +8,12 @@ import { CombatEffect, CombatBuffs } from "../hooks/useBattle";
 import { SolutionModal } from "@/components/SolutionModal";
 import { getSpecialFightById } from "./specialFights/registry";
 import { GameIcon } from "@/components/GameIcon";
+import {
+  getFactorPercentBonus,
+  getHealPercentFraction,
+  isBrokenWeaponInstance,
+  itemHasCombatBuffs,
+} from "@/lib/gameStats";
 
 // RENDER HELPERS
 const renderLegacyMixedText = (text: string | undefined): React.ReactNode => {
@@ -267,7 +273,8 @@ function StatusPlate({
 
   const hasBuffs = !isFoe && combatBuffs && (
     combatBuffs.d !== 0 || combatBuffs.c !== 0 || combatBuffs.b !== 0 || combatBuffs.a !== 0 ||
-    combatBuffs.kBonus !== 0 || combatBuffs.xBonus !== 0 || combatBuffs.timeFlat !== 0
+    combatBuffs.kBonus !== 0 || combatBuffs.xBonus !== 0 ||
+    combatBuffs.maxHpFlat !== 0 || combatBuffs.maxHpMult !== 0
   );
 
   return (
@@ -326,12 +333,17 @@ function StatusPlate({
           )}
           {combatBuffs.xBonus !== 0 && (
             <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-950/80 border border-indigo-500/50 text-indigo-300 font-bold font-mono">
-              🧪 X +{combatBuffs.xBonus}
+              🧪 Difficulty x +{combatBuffs.xBonus}
             </span>
           )}
-          {combatBuffs.timeFlat !== 0 && (
-            <span className="text-[9px] px-1.5 py-0.2 rounded bg-yellow-950/80 border border-yellow-500/50 text-yellow-300 font-bold font-mono">
-              🧪 +{combatBuffs.timeFlat}s
+          {combatBuffs.maxHpFlat !== 0 && (
+            <span className="text-[9px] px-1.5 py-0.2 rounded bg-pink-950/80 border border-pink-500/50 text-pink-300 font-bold font-mono">
+              🧪 +{combatBuffs.maxHpFlat} Max HP
+            </span>
+          )}
+          {combatBuffs.maxHpMult !== 0 && (
+            <span className="text-[9px] px-1.5 py-0.2 rounded bg-pink-950/80 border border-pink-500/50 text-pink-300 font-bold font-mono">
+              🧪 +{Math.round(combatBuffs.maxHpMult * 100)}% Max HP
             </span>
           )}
         </div>
@@ -414,12 +426,7 @@ export function BattleScreen(props: BattleScreenProps) {
   const mainHandEquippedId = character?.equipment?.mainHand;
   const mainHandInstance = mainHandEquippedId ? inventory.find(i => i.instanceId === mainHandEquippedId) : null;
   const mainHandWeapon = mainHandInstance ? gameItems[mainHandInstance.itemId] : null;
-  const isMainHandBroken = Boolean(
-    mainHandWeapon &&
-    mainHandInstance &&
-    (mainHandInstance.maxDurability || 0) > 0 &&
-    (mainHandInstance.durability || 0) <= 0
-  );
+  const isMainHandBroken = isBrokenWeaponInstance(mainHandInstance, mainHandWeapon);
 
   // Background styling with dynamic fallback
   const bgStyle: React.CSSProperties = subArea?.imageUrl
@@ -1066,7 +1073,7 @@ function ObjectsModal({
                 const instance = equippedId ? inventory.find((i) => i.instanceId === equippedId) : null;
                 const def = instance ? gameItems[instance.itemId] : null;
                 const isWeapon = slot.key === "mainHand" || slot.key === "offHand";
-                const isBroken = isWeapon && instance && (instance.maxDurability || 0) > 0 && (instance.durability || 0) <= 0;
+                const isBroken = isWeapon && instance ? isBrokenWeaponInstance(instance, def) : false;
                 const s = def?.stats || {};
 
                 if (!def || !instance) {
@@ -1128,26 +1135,31 @@ function ObjectsModal({
                           {s.a ? <span className="px-1.5 py-0.5 rounded bg-red-950/60 border border-red-500/40 text-red-300 font-bold">A +{s.a}</span> : null}
                           {s.b ? <span className="px-1.5 py-0.5 rounded bg-orange-950/60 border border-orange-500/40 text-orange-300 font-bold">B +{s.b}</span> : null}
                           {s.c ? <span className="px-1.5 py-0.5 rounded bg-blue-950/60 border border-blue-500/40 text-blue-300 font-bold">C +{s.c}</span> : null}
-                          {s.d ? <span className="px-1.5 py-0.5 rounded bg-green-950/60 border border-green-500/40 text-green-300 font-bold">D +{s.d}</span> : null}
-                          {s.xBonus ? <span className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-500/40 text-indigo-300 font-bold">X +{s.xBonus}</span> : null}
+                          {s.d ? <span className="px-1.5 py-0.5 rounded bg-green-950/60 border border-green-500/40 text-green-300 font-bold">Focus (D) +{s.d}</span> : null}
+                          {s.xBonus ? <span className="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-500/40 text-indigo-300 font-bold">Difficulty (x) +{s.xBonus}</span> : null}
                           {s.damage?.mult ? (
                             <span className="px-1.5 py-0.5 rounded bg-purple-950/60 border border-purple-500/40 text-purple-300 font-bold">
-                              💥 Dmg +{Math.round((s.damage.mult > 1 ? s.damage.mult - 1 : s.damage.mult) * 100)}%
+                              💥 Damage (k) +{Math.round((s.damage.mult > 1 ? s.damage.mult - 1 : s.damage.mult) * 100)}%
                             </span>
                           ) : null}
                           {s.maxHp?.flat ? (
                             <span className="px-1.5 py-0.5 rounded bg-pink-950/60 border border-pink-500/40 text-pink-300 font-bold inline-flex items-center gap-1">
-                              <GameIcon name="hp" fallback="❤️" size="xs" /> +{s.maxHp.flat} HP
+                              <GameIcon name="hp" fallback="❤️" size="xs" /> +{s.maxHp.flat} Max HP
+                            </span>
+                          ) : null}
+                          {getFactorPercentBonus(s.maxHp?.mult) !== 0 ? (
+                            <span className="px-1.5 py-0.5 rounded bg-pink-950/60 border border-pink-500/40 text-pink-300 font-bold inline-flex items-center gap-1">
+                              <GameIcon name="hp" fallback="❤️" size="xs" /> {getFactorPercentBonus(s.maxHp?.mult) >= 0 ? '+' : ''}{Math.round(getFactorPercentBonus(s.maxHp?.mult) * 100)}% Max HP
                             </span>
                           ) : null}
                           {s.time?.flat ? (
                             <span className="px-1.5 py-0.5 rounded bg-yellow-950/60 border border-yellow-500/40 text-yellow-300 font-bold inline-flex items-center gap-1">
-                              <GameIcon name="timer" fallback="⏳" size="xs" /> +{s.time.flat}s
+                              <GameIcon name="timer" fallback="⏳" size="xs" /> +{s.time.flat}s Question Time
                             </span>
                           ) : null}
-                          {s.time?.mult ? (
+                          {getFactorPercentBonus(s.time?.mult) !== 0 ? (
                             <span className="px-1.5 py-0.5 rounded bg-yellow-950/60 border border-yellow-500/40 text-yellow-300 font-bold inline-flex items-center gap-1">
-                              <GameIcon name="timer" fallback="⏳" size="xs" /> +{Math.round((s.time.mult > 1 ? s.time.mult - 1 : s.time.mult) * 100)}%
+                              <GameIcon name="timer" fallback="⏳" size="xs" /> {getFactorPercentBonus(s.time?.mult) >= 0 ? '+' : ''}{Math.round(getFactorPercentBonus(s.time?.mult) * 100)}% Question Time
                             </span>
                           ) : null}
                         </div>
@@ -1183,14 +1195,23 @@ function ObjectsModal({
                 displayConsumables.map(({ item, quantity }) => {
                   const gameItem = gameItems[item.itemId];
                   const s = gameItem?.stats || {};
-                  const healFlat = s.heal?.flat;
-                  const healMult = s.heal?.mult;
-                  const hasBuffs = !!(
-                    s.a || s.b || s.c || s.d || s.xBonus || s.damage?.mult ||
-                    s.maxHp?.flat || s.maxHp?.mult || s.time?.flat || s.time?.mult
-                  );
+                  const healFlat = s.heal?.flat || 0;
+                  const healPct = getHealPercentFraction(s.heal?.mult);
+                  const maxHpPct = getFactorPercentBonus(s.maxHp?.mult);
+                  const timePct = getFactorPercentBonus(s.time?.mult);
+                  const hasBuffs = itemHasCombatBuffs(gameItem);
                   const isHpFull = playerHp >= playerMaxHp;
                   const canDrink = !isHpFull || hasBuffs;
+
+                  const healParts: string[] = [];
+                  if (healFlat > 0) healParts.push(`+${healFlat} HP`);
+                  if (healPct > 0) healParts.push(`+${Math.round(healPct * 100)}% Max HP Healing`);
+                  const healLabel =
+                    healParts.length > 0
+                      ? healParts.join(', ')
+                      : hasBuffs
+                      ? 'Temporary Combat Buff'
+                      : 'Restores HP';
 
                   return (
                     <div
@@ -1211,19 +1232,22 @@ function ObjectsModal({
                             <span className="text-yellow-400 font-mono text-xs">(x{quantity})</span>
                           </h4>
                           <p className="text-[11px] text-green-300 font-semibold mt-0.5">
-                            {healFlat ? `Restores +${healFlat} HP` : healMult ? `Restores +${Math.round(healMult * 100)}% HP` : hasBuffs ? 'Temporary Combat Buff' : 'Restores HP'}
+                            {healLabel}
                           </p>
 
                           {/* Potion Stat Buff Badges */}
                           {hasBuffs && (
                             <div className="flex flex-wrap gap-1 mt-1 text-[9px]">
-                              {s.d ? <span className="px-1.5 py-0.5 rounded bg-green-950/70 border border-green-500/50 text-green-300 font-bold font-mono">D {s.d > 0 ? '+' : ''}{s.d}</span> : null}
-                              {s.c ? <span className="px-1.5 py-0.5 rounded bg-blue-950/70 border border-blue-500/50 text-blue-300 font-bold font-mono">C {s.c > 0 ? '+' : ''}{s.c}</span> : null}
-                              {s.b ? <span className="px-1.5 py-0.5 rounded bg-orange-950/70 border border-orange-500/50 text-orange-300 font-bold font-mono">B {s.b > 0 ? '+' : ''}{s.b}</span> : null}
-                              {s.a ? <span className="px-1.5 py-0.5 rounded bg-red-950/70 border border-red-500/50 text-red-300 font-bold font-mono">A {s.a > 0 ? '+' : ''}{s.a}</span> : null}
-                              {s.xBonus ? <span className="px-1.5 py-0.5 rounded bg-indigo-950/70 border border-indigo-500/50 text-indigo-300 font-bold font-mono">X +{s.xBonus}</span> : null}
-                              {s.damage?.mult ? <span className="px-1.5 py-0.5 rounded bg-purple-950/70 border border-purple-500/50 text-purple-300 font-bold font-mono">DMG +{Math.round(s.damage.mult * 100)}%</span> : null}
-                              {s.time?.flat ? <span className="px-1.5 py-0.5 rounded bg-yellow-950/70 border border-yellow-500/50 text-yellow-300 font-bold font-mono">+{s.time.flat}s Time</span> : null}
+                              {s.d ? <span className="px-1.5 py-0.5 rounded bg-green-950/70 border border-green-500/50 text-green-300 font-bold font-mono">+{s.d} Focus (D) during battle</span> : null}
+                              {s.c ? <span className="px-1.5 py-0.5 rounded bg-blue-950/70 border border-blue-500/50 text-blue-300 font-bold font-mono">C {s.c > 0 ? '+' : ''}{s.c} during battle</span> : null}
+                              {s.b ? <span className="px-1.5 py-0.5 rounded bg-orange-950/70 border border-orange-500/50 text-orange-300 font-bold font-mono">B {s.b > 0 ? '+' : ''}{s.b} during battle</span> : null}
+                              {s.a ? <span className="px-1.5 py-0.5 rounded bg-red-950/70 border border-red-500/50 text-red-300 font-bold font-mono">A {s.a > 0 ? '+' : ''}{s.a} during battle</span> : null}
+                              {s.xBonus ? <span className="px-1.5 py-0.5 rounded bg-indigo-950/70 border border-indigo-500/50 text-indigo-300 font-bold font-mono">Difficulty (x) +{s.xBonus}</span> : null}
+                              {s.damage?.mult ? <span className="px-1.5 py-0.5 rounded bg-purple-950/70 border border-purple-500/50 text-purple-300 font-bold font-mono">Damage (k) +{Math.round(s.damage.mult * 100)}%</span> : null}
+                              {s.maxHp?.flat ? <span className="px-1.5 py-0.5 rounded bg-pink-950/70 border border-pink-500/50 text-pink-300 font-bold font-mono">+{s.maxHp.flat} Max HP</span> : null}
+                              {maxHpPct !== 0 ? <span className="px-1.5 py-0.5 rounded bg-pink-950/70 border border-pink-500/50 text-pink-300 font-bold font-mono">{maxHpPct >= 0 ? '+' : ''}{Math.round(maxHpPct * 100)}% Max HP</span> : null}
+                              {s.time?.flat ? <span className="px-1.5 py-0.5 rounded bg-yellow-950/70 border border-yellow-500/50 text-yellow-300 font-bold font-mono">+{s.time.flat}s Question Time (this Q)</span> : null}
+                              {timePct !== 0 ? <span className="px-1.5 py-0.5 rounded bg-yellow-950/70 border border-yellow-500/50 text-yellow-300 font-bold font-mono">{timePct >= 0 ? '+' : ''}{Math.round(timePct * 100)}% Question Time (this Q)</span> : null}
                             </div>
                           )}
 

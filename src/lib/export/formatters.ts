@@ -213,14 +213,51 @@ function buildItemsCsv(records: ExportItemRecord[]): string {
 
 function buildQuestionsCsv(
   records: ExportQuestionRecord[],
-  options?: Record<string, unknown>
+  options?: Record<string, unknown>,
+  preset?: string
 ): string {
+  const includeImages = options?.includeImageReferences !== false;
+
+  if (preset === 'studentWorksheet') {
+    const wsHeaders: string[] = [
+      'exerciseNumber',
+      'group',
+      'part',
+      'title',
+      'prompt',
+      'choiceCount',
+      'choices',
+      'timeLimit',
+    ];
+    if (includeImages) {
+      wsHeaders.push('hasImageDependency', 'imageRefs');
+    }
+
+    const wsRows = records.map((q) => {
+      const row: Array<unknown> = [
+        q.exerciseNumber,
+        q.groupNumber !== undefined ? `Group ${q.groupNumber}` : undefined,
+        q.partNumber,
+        q.title,
+        q.promptDisplay,
+        q.choices.length,
+        q.choices.map((c) => `${c.letter}) ${c.text}`).join(' || '),
+        q.timeLimit,
+      ];
+      if (includeImages) {
+        row.push(q.hasImageDependency, q.imageRefs?.join('; '));
+      }
+      return row;
+    });
+
+    return formatCsvTable(wsHeaders, wsRows);
+  }
+
   const includeAnswers = options?.includeCorrectAnswers !== false;
   const includeGm = options?.includeGmSolutions !== false;
   const includeAi = options?.includeAiSolutions !== false;
   const includeAiVerify = options?.includeAiVerification !== false;
   const includeTech = options?.includeTechnicalMetadata !== false;
-  const includeImages = options?.includeImageReferences !== false;
 
   const headers: string[] = [
     'documentId',
@@ -232,6 +269,8 @@ function buildQuestionsCsv(
     'prompt',
     'choiceCount',
     'choices',
+    'hasStructuralDiscrepancy',
+    'structuralDiscrepancies',
     'tags',
     'associatedLocations',
     'hasLocationConflict',
@@ -273,8 +312,10 @@ function buildQuestionsCsv(
       q.promptDisplay,
       q.choices.length,
       q.choices.map((c) => `${c.letter}) ${c.text}`).join(' || '),
-      q.tags.join('; '),
-      q.associatedLocationNames.join('; '),
+      q.hasStructuralDiscrepancy,
+      q.structuralDiscrepancies?.join(' | '),
+      q.tags?.join('; '),
+      q.associatedLocationNames?.join('; '),
       q.hasLocationConflict,
       q.timeLimit,
     ];
@@ -544,7 +585,8 @@ export function formatExportToCsv<T extends AnyExportRecord>(bundle: ExportBundl
     case 'questions':
       return buildQuestionsCsv(
         bundle.records as unknown as ExportQuestionRecord[],
-        bundle.options
+        bundle.options,
+        bundle.preset
       );
     case 'locations':
       return buildLocationsCsv(bundle.records as unknown as ExportLocationRecord[]);
@@ -581,9 +623,13 @@ function formatTxtRecord(
   category: ExportCategory,
   record: AnyExportRecord,
   index: number,
-  options?: Record<string, unknown>
+  options?: Record<string, unknown>,
+  preset?: string
 ): string {
-  const lines: string[] = [`--- Record #${index + 1} ---`];
+  const isWorksheet = category === 'questions' && preset === 'studentWorksheet';
+  const lines: string[] = [
+    isWorksheet ? `--- Exercise #${(record as ExportQuestionRecord).exerciseNumber ?? index + 1} ---` : `--- Record #${index + 1} ---`,
+  ];
 
   switch (category) {
     case 'items': {
@@ -622,12 +668,40 @@ function formatTxtRecord(
 
     case 'questions': {
       const q = record as ExportQuestionRecord;
+      const includeImages = options?.includeImageReferences !== false;
+
+      if (isWorksheet) {
+        if (q.groupNumber !== undefined) {
+          lines.push(`Group ${q.groupNumber}${q.partNumber !== undefined ? ` · Part ${q.partNumber}` : ''}`);
+        }
+        pushIfPresent(lines, 'Title', q.title);
+        pushIfPresent(lines, 'Time Limit (s)', q.timeLimit);
+        if (q.hasImageDependency && includeImages && q.imageRefs?.length) {
+          lines.push(`Images: ${q.imageRefs.join(' | ')}`);
+        }
+        lines.push('Prompt:');
+        lines.push(
+          q.promptDisplay
+            .split('\n')
+            .map((l) => `  ${l}`)
+            .join('\n') || '  (empty prompt)'
+        );
+        lines.push('Choices:');
+        if (q.choices.length === 0) {
+          lines.push('  (no choices)');
+        } else {
+          for (const c of q.choices) {
+            lines.push(`  ${c.letter}) ${c.text}`);
+          }
+        }
+        break;
+      }
+
       const includeAnswers = options?.includeCorrectAnswers !== false;
       const includeGm = options?.includeGmSolutions !== false;
       const includeAi = options?.includeAiSolutions !== false;
       const includeAiVerify = options?.includeAiVerification !== false;
       const includeTech = options?.includeTechnicalMetadata !== false;
-      const includeImages = options?.includeImageReferences !== false;
 
       lines.push(`Document ID: ${q.documentId}`);
       pushIfPresent(lines, 'Title', q.title);
@@ -640,10 +714,10 @@ function formatTxtRecord(
             : `(${q.groupTotalCount ?? 1} total)`;
         lines.push(`Group ID: ${q.groupId} | Order: ${fmtExact(q.order)} | ${groupStatus}`);
       }
-      lines.push(`Tags: ${q.tags.length > 0 ? q.tags.join(', ') : '(none)'}`);
+      lines.push(`Tags: ${q.tags && q.tags.length > 0 ? q.tags.join(', ') : '(none)'}`);
       lines.push(
         `Locations: ${
-          q.associatedLocationNames.length > 0
+          q.associatedLocationNames && q.associatedLocationNames.length > 0
             ? q.associatedLocationNames.join(', ') + (q.hasLocationConflict ? ' [CONFLICT]' : '')
             : '(none)'
         }`
@@ -658,6 +732,9 @@ function formatTxtRecord(
         lines.push(
           `Image Dependency: Yes${includeImages && q.imageRefs?.length ? ` (${q.imageRefs.join(' | ')})` : ''}`
         );
+      }
+      if (q.hasStructuralDiscrepancy && q.structuralDiscrepancies?.length) {
+        lines.push(`Structural Discrepancies: ${q.structuralDiscrepancies.join(' | ')}`);
       }
       lines.push('Prompt:');
       lines.push(
@@ -675,6 +752,12 @@ function formatTxtRecord(
         lines.push('  (no choices)');
       } else {
         for (const c of q.choices) {
+          lines.push(`  ${c.letter}) ${c.text}`);
+        }
+      }
+      if (q.legacyChoices?.length) {
+        lines.push('Legacy Choices (retained for review):');
+        for (const c of q.legacyChoices) {
           lines.push(`  ${c.letter}) ${c.text}`);
         }
       }
@@ -867,30 +950,52 @@ function formatTxtRecord(
 }
 
 export function formatExportToTxt<T extends AnyExportRecord>(bundle: ExportBundle<T>): string {
-  const header: string[] = [
-    '============================================================',
-    'MathQuest — Dungeons and Papers | GM Export Center',
-    `Category: ${bundle.categoryLabel}`,
-    ...(bundle.preset ? [`Preset: ${bundle.preset === 'studentWorksheet' ? 'STUDENT WORKSHEET (answers & solutions stripped)' : bundle.preset === 'fullAudit' ? 'FULL AUDIT' : 'CUSTOM'}`] : []),
-    `Exported At: ${bundle.exportedAt}`,
-    `Filters: ${formatFiltersSummary(bundle.filters)}`,
-    `Total Records: ${bundle.recordCount}`,
-    ...(bundle.warnings.skippedAuxiliaryLocations > 0
-      ? [`Auxiliary docs skipped in locations: ${bundle.warnings.skippedAuxiliaryLocations} (${bundle.warnings.skippedAuxiliaryLocationIds.join(', ')})`]
-      : []),
-    ...(bundle.warnings.incompleteGroups.length > 0
-      ? [`Incomplete Groups Detected: ${bundle.warnings.incompleteGroups.map((g) => `${g.groupId} (${g.matchedCount}/${g.totalCount})`).join(', ')}`]
-      : []),
-    `Notice: ${bundle.notice}`,
-    '============================================================',
-  ];
+  const isWorksheet = bundle.category === 'questions' && bundle.preset === 'studentWorksheet';
+  const skippedAux = bundle.warnings?.skippedAuxiliaryLocations ?? 0;
+  const incompleteGroups = bundle.warnings?.incompleteGroups ?? [];
+  const header: string[] = isWorksheet
+    ? [
+        '============================================================',
+        'MathQuest — Dungeons and Papers | Student Worksheet',
+        `Exported At: ${bundle.exportedAt}`,
+        `Total Exercises: ${bundle.recordCount}`,
+        `Notice: ${bundle.notice}`,
+        '============================================================',
+      ]
+    : [
+        '============================================================',
+        'MathQuest — Dungeons and Papers | GM Export Center',
+        `Category: ${bundle.categoryLabel}`,
+        ...(bundle.preset
+          ? [
+              `Preset: ${
+                bundle.preset === 'fullAudit' ? 'FULL AUDIT' : 'CUSTOM'
+              }`,
+            ]
+          : []),
+        `Exported At: ${bundle.exportedAt}`,
+        ...(bundle.filters ? [`Filters: ${formatFiltersSummary(bundle.filters)}`] : []),
+        `Total Records: ${bundle.recordCount}`,
+        ...(skippedAux > 0
+          ? [
+              `Auxiliary docs skipped in locations: ${skippedAux} (${(bundle.warnings?.skippedAuxiliaryLocationIds ?? []).join(', ')})`,
+            ]
+          : []),
+        ...(incompleteGroups.length > 0
+          ? [
+              `Incomplete Groups Detected: ${incompleteGroups.map((g) => `${g.groupId} (${g.matchedCount}/${g.totalCount})`).join(', ')}`,
+            ]
+          : []),
+        `Notice: ${bundle.notice}`,
+        '============================================================',
+      ];
 
   if (bundle.records.length === 0) {
     return `${header.join('\n')}\n\n(No records matched the selected filters.)\n`;
   }
 
   const body = bundle.records
-    .map((rec, idx) => formatTxtRecord(bundle.category, rec, idx, bundle.options))
+    .map((rec, idx) => formatTxtRecord(bundle.category, rec, idx, bundle.options, bundle.preset))
     .join('\n\n');
 
   return `${header.join('\n')}\n\n${body}\n`;

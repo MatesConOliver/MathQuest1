@@ -18,6 +18,7 @@ import {
   escapeCsvCell,
   isValidLocationDoc,
   sanitizeAssetRef,
+  sanitizeMarkdownImages,
   serializeTimestamp,
 } from '../sanitize';
 import {
@@ -343,7 +344,7 @@ async function runAll() {
 
     const bundle = buildExportBundle({ category: 'locations', raw: SYNTHETIC_RAW, exportedAt: FIXED_ISO });
     assert.equal(bundle.recordCount, 2);
-    assert.equal(bundle.warnings.skippedAuxiliaryLocations, 4);
+    assert.equal(bundle.warnings?.skippedAuxiliaryLocations, 4);
   });
 
   // 4. Questions: modern, mixed, correctIndex: 0, GM vs AI discrepancy, image positions
@@ -405,7 +406,7 @@ async function runAll() {
     const conflictRes = filterAndTransformQuestions(SYNTHETIC_RAW, DEFAULT_QUESTION_FILTERS, FULL_AUDIT_QUESTION_OPTIONS);
     const conflictQ = conflictRes.records.find((q) => q.documentId === 'q_conflict')!;
     assert.equal(conflictQ.hasLocationConflict, true);
-    assert.equal(conflictQ.associatedLocationIds.length, 2);
+    assert.equal(conflictQ.associatedLocationIds?.length, 2);
 
     const withoutTags = filterAndTransformQuestions(
       SYNTHETIC_RAW,
@@ -480,6 +481,49 @@ async function runAll() {
       assert.ok(!csvStr.includes(token), `CSV leaked ${token}`);
       assert.ok(!txtStr.includes(token), `TXT leaked ${token}`);
     }
+
+    // R1: Also verify internal metadata & IDs are completely excluded
+    const wsInternalForbidden = [
+      'documentId',
+      'q_modern_zero',
+      'q_group_part2',
+      'q_conflict',
+      'q_untagged_unlocated',
+      'groupId',
+      'grp_lin',
+      'structureType',
+      'associatedLocationIds',
+      'associatedLocationNames',
+      'hasLocationConflict',
+      'loc_1',
+      'loc_3',
+      'loading_screen_settings',
+      'system_icons',
+      'skippedAuxiliaryLocationIds',
+      'missingIds',
+      'filters',
+      '"tags"',
+      'shared_tag',
+      'Algebra',
+      'includeCorrectAnswers',
+      'incompleteGroups',
+      'conflictQuestionCount',
+    ];
+    for (const token of wsInternalForbidden) {
+      assert.ok(!jsonStr.includes(token), `Worksheet JSON leaked internal metadata: ${token}`);
+      assert.ok(!csvStr.includes(token), `Worksheet CSV leaked internal metadata: ${token}`);
+      assert.ok(!txtStr.includes(token), `Worksheet TXT leaked internal metadata: ${token}`);
+    }
+
+    // Pedagogical content & numbering MUST still be present
+    assert.ok(txtStr.includes('Exercise #1'));
+    assert.ok(txtStr.includes('Group 1'));
+    assert.ok(txtStr.includes('Solve linear equation'));
+    assert.ok(csvStr.includes('exerciseNumber,group,part,title,prompt,choiceCount,choices,timeLimit'));
+    const wsParsed = JSON.parse(jsonStr);
+    assert.equal(wsParsed.records[0].exerciseNumber, 1);
+    assert.equal('warnings' in wsParsed, false);
+    assert.equal('filters' in wsParsed, false);
   });
 
   // 8. Tags inventory including zero-question tag
@@ -671,6 +715,278 @@ async function runAll() {
     assert.ok(gmPage.includes('resolveInitialTab(searchParams.get("tab"))'));
     assert.ok(gmPage.includes('<Suspense'));
     assert.ok(gmPage.includes('activeTab === "exports" && <ExportCenterPanel />'));
+  });
+
+  // 16. R1 regression: Mixed question in Student Worksheet uses modern prompt only (no duplicate legacy prompt)
+  await test('R1: Student Worksheet omits duplicate legacy prompt when modern promptContent exists', () => {
+    const rawMixed: LoadedRawDatasets = {
+      locations: [{ id: 'loc_1', data: { name: 'Alpha', order: 1, assignedTags: ['t1'] } }],
+      questions: [
+        {
+          id: 'q_mix_ws',
+          data: {
+            title: 'Mixed Worksheet Check',
+            promptContent: [{ type: 'text', value: 'MODERN_PROMPT_TEXT' }],
+            promptText: 'LEGACY_PROMPT_DUPLICATE',
+            promptLatex: 'LEGACY_LATEX_DUPLICATE',
+            choicesContent: [{ content: [{ type: 'text', value: 'Opt A' }] }],
+            choices: ['Opt A'],
+            correctIndex: 0,
+            tags: ['t1'],
+            groupId: 'INTERNAL_GRP_99',
+            order: 1,
+            timeLimit: 60,
+          },
+        },
+      ],
+    };
+
+    const wsBundle = buildExportBundle({
+      category: 'questions',
+      raw: rawMixed,
+      questionOptions: STUDENT_WORKSHEET_QUESTION_OPTIONS,
+      questionPreset: 'studentWorksheet',
+      exportedAt: FIXED_ISO,
+    });
+
+    const jsonStr = formatExportToJson(wsBundle);
+    const txtStr = formatExportToTxt(wsBundle);
+    const csvStr = formatExportToCsv(wsBundle);
+
+    for (const out of [jsonStr, txtStr, csvStr]) {
+      assert.ok(out.includes('MODERN_PROMPT_TEXT'));
+      assert.ok(!out.includes('LEGACY_PROMPT_DUPLICATE'));
+      assert.ok(!out.includes('LEGACY_LATEX_DUPLICATE'));
+      assert.ok(!out.includes('INTERNAL_GRP_99'));
+      assert.ok(!out.includes('q_mix_ws'));
+    }
+
+    // Full Audit still keeps legacy fields for inspection
+    const auditBundle = buildExportBundle({
+      category: 'questions',
+      raw: rawMixed,
+      questionOptions: FULL_AUDIT_QUESTION_OPTIONS,
+      questionPreset: 'fullAudit',
+      exportedAt: FIXED_ISO,
+    });
+    const auditJson = formatExportToJson(auditBundle);
+    assert.ok(auditJson.includes('LEGACY_PROMPT_DUPLICATE'));
+    assert.ok(auditJson.includes('INTERNAL_GRP_99'));
+  });
+
+  // 17. R2 regression: Grouped questions across different locations remain contiguous regardless of input order
+  await test('R2: Grouped questions across different locations never interleave across input permutations', () => {
+    const locations = [
+      { id: 'loc_a', data: { name: 'Location A', order: 1, assignedTags: ['ta'] } },
+      { id: 'loc_b', data: { name: 'Location B', order: 2, assignedTags: ['tb'] } },
+      { id: 'loc_c', data: { name: 'Location C', order: 3, assignedTags: ['tc'] } },
+    ];
+    const qA = {
+      id: 'q_a',
+      data: { title: 'G1', groupId: 'G', order: 1, tags: ['ta'], promptText: 'G1', choices: ['1'], correctIndex: 0, timeLimit: 30 },
+    };
+    const qB = {
+      id: 'q_b',
+      data: { title: 'X1', groupId: 'X', order: 1, tags: ['tb'], promptText: 'X1', choices: ['1'], correctIndex: 0, timeLimit: 30 },
+    };
+    const qC = {
+      id: 'q_c',
+      data: { title: 'G2', groupId: 'G', order: 2, tags: ['tc'], promptText: 'G2', choices: ['1'], correctIndex: 0, timeLimit: 30 },
+    };
+
+    const permutations = [
+      [qA, qB, qC],
+      [qC, qB, qA],
+      [qB, qC, qA],
+      [qB, qA, qC],
+    ];
+
+    for (const perm of permutations) {
+      const res = filterAndTransformQuestions(
+        { locations, questions: perm },
+        DEFAULT_QUESTION_FILTERS,
+        FULL_AUDIT_QUESTION_OPTIONS,
+        'fullAudit'
+      );
+      const ids = res.records.map((r) => r.documentId);
+      assert.deepEqual(ids, ['q_a', 'q_c', 'q_b'], `Unexpected order for permutation: ${ids.join(',')}`);
+    }
+  });
+
+  // 18. R3 regression: Embedded Markdown images sanitized in all text fields while preserving math/links/newlines
+  await test('R3: Embedded Markdown images are sanitized across text fields while preserving math, links, and newlines', () => {
+    const sample =
+      'Compute f(x) = (x+1)^2\nSee [docs](https://example.com/guide) and ![chart](https://cdn.example.com/a(1).png?token=SECRET&v=2) and ![b64](data:image/png;base64,ABC123)';
+    const sanitizedKeep = sanitizeMarkdownImages(sample, true);
+    assert.equal(sanitizedKeep.hasMarkdownImage, true);
+    assert.ok(sanitizedKeep.text.includes('Compute f(x) = (x+1)^2\n'));
+    assert.ok(sanitizedKeep.text.includes('[docs](https://example.com/guide)'));
+    assert.ok(sanitizedKeep.text.includes('![chart](https://cdn.example.com/a(1).png?v=2&REDACTED_SIGNED_PARAMS=true)'));
+    assert.ok(sanitizedKeep.text.includes('![b64]([BASE64_IMAGE_OMITTED])'));
+    assert.ok(!sanitizedKeep.text.includes('SECRET'));
+    assert.ok(!sanitizedKeep.text.includes('ABC123'));
+
+    const sanitizedOmit = sanitizeMarkdownImages(sample, false);
+    assert.ok(sanitizedOmit.text.includes('[Image omitted: chart]'));
+    assert.ok(sanitizedOmit.text.includes('[Image omitted: b64]'));
+    assert.ok(!sanitizedOmit.text.includes('cdn.example.com'));
+
+    const rawMd: LoadedRawDatasets = {
+      items: [
+        {
+          id: 'i_md',
+          data: {
+            id: 'i_md',
+            name: 'Map Scroll',
+            description: 'Shows ![map](https://cdn.example.com/map.png?Signature=SIGITEM)',
+            type: 'misc',
+            price: 10,
+            order: 1,
+          },
+        },
+      ],
+      questions: [
+        {
+          id: 'q_md',
+          data: {
+            title: 'Markdown Question',
+            promptText: 'Look at ![fig](https://cdn.example.com/fig.png?token=TOK_PROMPT)\nUse $f(x)$',
+            choices: ['![c0](data:image/png;base64,CHOICE_B64)', 'Normal (x+1)'],
+            correctIndex: 1,
+            solutionText: 'Step 1 ![sol](https://cdn.example.com/sol.png?X-Goog-Signature=TOK_SOL)',
+            aiSolution: { text: 'AI ![ai](https://cdn.example.com/ai.png?token=TOK_AI)' },
+            tags: [],
+            timeLimit: 60,
+          },
+        },
+      ],
+    };
+
+    const itemJson = formatExportToJson(buildExportBundle({ category: 'items', raw: rawMd, exportedAt: FIXED_ISO }));
+    assert.ok(!itemJson.includes('SIGITEM'));
+    assert.ok(itemJson.includes('REDACTED_SIGNED_PARAMS=true'));
+
+    const qAuditBundle = buildExportBundle({
+      category: 'questions',
+      raw: rawMd,
+      questionOptions: FULL_AUDIT_QUESTION_OPTIONS,
+      questionPreset: 'fullAudit',
+      exportedAt: FIXED_ISO,
+    });
+    for (const out of [
+      formatExportToJson(qAuditBundle),
+      formatExportToTxt(qAuditBundle),
+      formatExportToCsv(qAuditBundle),
+    ]) {
+      assert.ok(!out.includes('TOK_PROMPT'));
+      assert.ok(!out.includes('CHOICE_B64'));
+      assert.ok(!out.includes('TOK_SOL'));
+      assert.ok(!out.includes('TOK_AI'));
+      assert.ok(out.includes('Normal (x+1)'));
+    }
+
+    const qOmitBundle = buildExportBundle({
+      category: 'questions',
+      raw: rawMd,
+      questionOptions: { ...STUDENT_WORKSHEET_QUESTION_OPTIONS, includeImageReferences: false },
+      questionPreset: 'studentWorksheet',
+      exportedAt: FIXED_ISO,
+    });
+    assert.ok(!formatExportToTxt(qOmitBundle).includes('cdn.example.com'));
+    assert.ok(formatExportToTxt(qOmitBundle).includes('[Image omitted: fig]'));
+  });
+
+  // 19. R4 regression: Mixed question choice length mismatch preserves all 4 choices & flags discrepancy
+  await test('R4: Mixed choices resolve per index, preserve extra legacy options, keep correctIndex, and flag discrepancies', () => {
+    const rawMixedChoices: LoadedRawDatasets = {
+      questions: [
+        {
+          id: 'q_mix_4',
+          data: {
+            title: 'Mixed Choices',
+            promptText: 'Pick D',
+            choicesContent: [
+              { content: [{ type: 'text', value: 'Modern A' }] },
+              { content: [] }, // empty modern slot -> fallback to legacy B
+            ],
+            choices: ['Legacy A', 'Legacy B', 'Legacy C', 'Legacy D'],
+            correctIndex: 3,
+            tags: [],
+            timeLimit: 60,
+          },
+        },
+      ],
+    };
+
+    const auditRes = filterAndTransformQuestions(
+      rawMixedChoices,
+      DEFAULT_QUESTION_FILTERS,
+      FULL_AUDIT_QUESTION_OPTIONS,
+      'fullAudit'
+    );
+    assert.equal(auditRes.structuralDiscrepancyCount, 1);
+    const q = auditRes.records[0];
+    assert.equal(q.choices.length, 4);
+    assert.equal(q.choices[0].text, 'Modern A');
+    assert.equal(q.choices[1].text, 'Legacy B');
+    assert.equal(q.choices[2].text, 'Legacy C');
+    assert.equal(q.choices[3].text, 'Legacy D');
+    assert.equal(q.correctIndex, 3);
+    assert.equal(q.correctLetter, 'D');
+    assert.equal(q.correctAnswerContent, 'Legacy D');
+    assert.equal(q.hasStructuralDiscrepancy, true);
+    assert.ok(q.structuralDiscrepancies && q.structuralDiscrepancies.length >= 2);
+    assert.equal(q.legacyChoices?.length, 4);
+
+    // Student Worksheet keeps all 4 choices without leaking internal discrepancy metadata
+    const wsRes = filterAndTransformQuestions(
+      rawMixedChoices,
+      DEFAULT_QUESTION_FILTERS,
+      STUDENT_WORKSHEET_QUESTION_OPTIONS,
+      'studentWorksheet'
+    );
+    assert.equal(wsRes.structuralDiscrepancyCount, 1); // GM UI still sees the warning!
+    const wsRec = wsRes.records[0];
+    assert.equal(wsRec.choices.length, 4);
+    assert.equal(wsRec.choices[3].text, 'Legacy D');
+    assert.equal('structuralDiscrepancies' in wsRec, false);
+    assert.equal('legacyChoices' in wsRec, false);
+  });
+
+  // 20. R5 regression: Group ID exact match vs partial search (G1, G10, G11)
+  await test('R5: Group ID exact match returns only G1 while partial search matches G1, G10, G11', () => {
+    const rawGroups: LoadedRawDatasets = {
+      questions: [
+        { id: 'q1', data: { title: 'One', groupId: 'G1', order: 1, promptText: '1', choices: ['a'], correctIndex: 0, tags: [], timeLimit: 30 } },
+        { id: 'q10', data: { title: 'Ten', groupId: 'G10', order: 1, promptText: '10', choices: ['a'], correctIndex: 0, tags: [], timeLimit: 30 } },
+        { id: 'q11', data: { title: 'Eleven', groupId: 'G11', order: 1, promptText: '11', choices: ['a'], correctIndex: 0, tags: [], timeLimit: 30 } },
+      ],
+    };
+
+    const exactRes = filterAndTransformQuestions(
+      rawGroups,
+      { ...DEFAULT_QUESTION_FILTERS, groupId: 'G1', groupMatchMode: 'exact' },
+      FULL_AUDIT_QUESTION_OPTIONS
+    );
+    assert.deepEqual(exactRes.records.map((r) => r.documentId), ['q1']);
+
+    const partialRes = filterAndTransformQuestions(
+      rawGroups,
+      { ...DEFAULT_QUESTION_FILTERS, groupId: 'G1', groupMatchMode: 'partial' },
+      FULL_AUDIT_QUESTION_OPTIONS
+    );
+    assert.deepEqual(partialRes.records.map((r) => r.documentId), ['q1', 'q10', 'q11']);
+  });
+
+  // 21. R6 & R7 checks: stale refresh protection and single-pass precomputedQuestionResult reuse
+  await test('R6 & R7: ExportCenterPanel guards failed refreshes and reuses single-pass question transformation', () => {
+    const panel = fs.readFileSync(path.join(process.cwd(), 'src/app/gm/panels/ExportCenterPanel.tsx'), 'utf8');
+    assert.ok(panel.includes('refreshErrorByCategory'));
+    assert.ok(panel.includes('allowStaleDownloadByCategory'));
+    assert.ok(panel.includes('isDownloadBlockedByStaleRefresh'));
+    assert.ok(panel.includes('Use Previous Snapshot'));
+    assert.ok(panel.includes('Refresh failed — keeping previous snapshot'));
+    assert.ok(panel.includes('precomputedQuestionResult: questionMetaInfo ?? undefined'));
   });
 
   console.log(`\nALL ${passed} TESTS PASSED.`);

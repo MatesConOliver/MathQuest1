@@ -115,6 +115,12 @@ export function ExportCenterPanel() {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [refreshErrorByCategory, setRefreshErrorByCategory] = useState<
+    Partial<Record<ExportCategory, string>>
+  >({});
+  const [allowStaleDownloadByCategory, setAllowStaleDownloadByCategory] = useState<
+    Partial<Record<ExportCategory, boolean>>
+  >({});
 
   const requestCounterRef = useRef(0);
 
@@ -125,40 +131,63 @@ export function ExportCenterPanel() {
 
   const activeDataset = datasetsByCategory[category];
   const activeLoadedAt = loadedAtByCategory[category];
+  const activeRefreshError = refreshErrorByCategory[category];
+  const activeAllowStale = allowStaleDownloadByCategory[category] === true;
+  const isDownloadBlockedByStaleRefresh = Boolean(
+    activeDataset && activeRefreshError && !activeAllowStale
+  );
   const activePreset = useMemo(() => detectPreset(questionOptions), [questionOptions]);
 
-  const loadDataForCategory = useCallback(async (targetCategory: ExportCategory) => {
-    const requestId = ++requestCounterRef.current;
-    setIsLoading(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
+  const loadDataForCategory = useCallback(
+    async (targetCategory: ExportCategory) => {
+      const requestId = ++requestCounterRef.current;
+      const hadPreviousSnapshot = Boolean(datasetsByCategory[targetCategory]);
+      setIsLoading(true);
+      setErrorMessage(null);
+      setStatusMessage(null);
 
-    try {
-      const data = await loadCategoryDatasets(db, targetCategory);
-      if (requestId !== requestCounterRef.current) return;
+      try {
+        const data = await loadCategoryDatasets(db, targetCategory);
+        if (requestId !== requestCounterRef.current) return;
 
-      setDatasetsByCategory((prev) => ({ ...prev, [targetCategory]: data }));
-      setLoadedAtByCategory((prev) => ({
-        ...prev,
-        [targetCategory]: new Date().toLocaleTimeString(),
-      }));
-      const cols = getRequiredCollectionsForCategory(targetCategory).join(", ");
-      setStatusMessage(`Loaded read-only snapshot (${cols}).`);
-    } catch (err) {
-      if (requestId !== requestCounterRef.current) return;
-      const msg = err instanceof Error ? err.message : "Unknown Firestore read error.";
-      setErrorMessage(
-        `Failed to load data for ${targetCategory}. No partial export was shown. Details: ${msg}`
-      );
-    } finally {
-      if (requestId === requestCounterRef.current) {
-        setIsLoading(false);
+        setDatasetsByCategory((prev) => ({ ...prev, [targetCategory]: data }));
+        setLoadedAtByCategory((prev) => ({
+          ...prev,
+          [targetCategory]: new Date().toLocaleString(),
+        }));
+        setRefreshErrorByCategory((prev) => {
+          const next = { ...prev };
+          delete next[targetCategory];
+          return next;
+        });
+        setAllowStaleDownloadByCategory((prev) => {
+          const next = { ...prev };
+          delete next[targetCategory];
+          return next;
+        });
+        const cols = getRequiredCollectionsForCategory(targetCategory).join(", ");
+        setStatusMessage(`Loaded read-only snapshot (${cols}).`);
+      } catch (err) {
+        if (requestId !== requestCounterRef.current) return;
+        const msg = err instanceof Error ? err.message : "Unknown Firestore read error.";
+        if (hadPreviousSnapshot) {
+          setRefreshErrorByCategory((prev) => ({ ...prev, [targetCategory]: msg }));
+          setAllowStaleDownloadByCategory((prev) => ({ ...prev, [targetCategory]: false }));
+        } else {
+          setErrorMessage(
+            `Failed to load data for ${targetCategory}. No partial export was shown. Details: ${msg}`
+          );
+        }
+      } finally {
+        if (requestId === requestCounterRef.current) {
+          setIsLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [datasetsByCategory]
+  );
 
   const handleCategoryChange = (next: ExportCategory) => {
-    // Invalidate any in-flight request for the previous category
     requestCounterRef.current++;
     setCategory(next);
     setIsLoading(false);
@@ -177,10 +206,11 @@ export function ExportCenterPanel() {
     setStatusMessage("Filters cleared.");
   };
 
+  // R7: Compute question filtering & transformation ONCE and reuse in bundle assembly
   const questionMetaInfo = useMemo(() => {
     if (category !== "questions" || !activeDataset) return null;
-    return filterAndTransformQuestions(activeDataset, questionFilters, questionOptions);
-  }, [category, activeDataset, questionFilters, questionOptions]);
+    return filterAndTransformQuestions(activeDataset, questionFilters, questionOptions, activePreset);
+  }, [category, activeDataset, questionFilters, questionOptions, activePreset]);
 
   const currentBundle: ExportBundle | null = useMemo(() => {
     if (!activeDataset) return null;
@@ -191,6 +221,7 @@ export function ExportCenterPanel() {
       questionFilters,
       questionOptions,
       questionPreset: activePreset,
+      precomputedQuestionResult: questionMetaInfo ?? undefined,
       search: genericSearch,
     });
   }, [
@@ -200,6 +231,7 @@ export function ExportCenterPanel() {
     questionFilters,
     questionOptions,
     activePreset,
+    questionMetaInfo,
     genericSearch,
   ]);
 
@@ -236,7 +268,7 @@ export function ExportCenterPanel() {
   }, [category, itemFilters, questionFilters, genericSearch, format, locationLabelMap, activePreset]);
 
   const handleDownload = () => {
-    if (!currentBundle) return;
+    if (!currentBundle || isDownloadBlockedByStaleRefresh) return;
     setErrorMessage(null);
     try {
       const output = formatExport(currentBundle, format);
@@ -405,7 +437,46 @@ export function ExportCenterPanel() {
         </div>
       )}
 
-      {statusMessage && !errorMessage && (
+      {activeRefreshError && activeDataset && (
+        <div
+          role="alert"
+          className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-sm"
+        >
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <div className="flex-1 min-w-0">
+            <div className="font-bold">Refresh failed — keeping previous snapshot</div>
+            <div className="text-xs mt-0.5">
+              Error: {activeRefreshError}. Preserved data was loaded at{" "}
+              <span className="font-semibold">{activeLoadedAt || "unknown time"}</span>.
+              {activeAllowStale
+                ? " You chose to allow downloading the previous snapshot."
+                : " Download is paused until you refresh successfully or explicitly choose to use the previous snapshot."}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => loadDataForCategory(category)}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white"
+            >
+              Retry Refresh
+            </button>
+            {!activeAllowStale && (
+              <button
+                type="button"
+                onClick={() =>
+                  setAllowStaleDownloadByCategory((prev) => ({ ...prev, [category]: true }))
+                }
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500 text-amber-900 dark:text-amber-100 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+              >
+                Use Previous Snapshot
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {statusMessage && !errorMessage && !activeRefreshError && (
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-sm">
           <div className="flex items-center gap-2 min-w-0">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -603,22 +674,73 @@ export function ExportCenterPanel() {
                 }
               />
 
-              <Input
-                label="Group ID"
-                placeholder="Filter by groupId..."
-                value={questionFilters.groupId}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                  setQuestionFilters((prev) => ({ ...prev, groupId: e.target.value }))
-                }
-                list="export-group-ids"
-              />
-              {questionMetaInfo && questionMetaInfo.allAvailableGroupIds.length > 0 && (
-                <datalist id="export-group-ids">
-                  {questionMetaInfo.allAvailableGroupIds.map((gid) => (
-                    <option key={gid} value={gid} />
-                  ))}
-                </datalist>
-              )}
+              <div className="mb-2">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-bold text-gray-500 uppercase dark:text-gray-400">
+                    {questionFilters.groupMatchMode === "partial"
+                      ? "Group ID (Partial Search)"
+                      : "Group ID (Exact Match)"}
+                  </label>
+                  <div className="inline-flex rounded border border-gray-300 dark:border-gray-600 overflow-hidden text-[10px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setQuestionFilters((prev) => ({ ...prev, groupMatchMode: "exact" }))
+                      }
+                      className={`px-1.5 py-0.5 ${
+                        questionFilters.groupMatchMode !== "partial"
+                          ? "bg-blue-600 text-white"
+                          : "bg-white dark:bg-gray-700 text-gray-600 dark:text-gray-300"
+                      }`}
+                    >
+                      Exact
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setQuestionFilters((prev) => ({ ...prev, groupMatchMode: "partial" }))
+                      }
+                      className={`px-1.5 py-0.5 ${
+                        questionFilters.groupMatchMode === "partial"
+                          ? "bg-blue-600 text-white"
+                          : "bg-white dark:bg-gray-700 text-gray-600 dark:text-gray-300"
+                      }`}
+                    >
+                      Partial
+                    </button>
+                  </div>
+                </div>
+                {questionFilters.groupMatchMode === "partial" ? (
+                  <input
+                    type="text"
+                    placeholder="Contains text..."
+                    value={questionFilters.groupId}
+                    onChange={(e) =>
+                      setQuestionFilters((prev) => ({ ...prev, groupId: e.target.value }))
+                    }
+                    className="w-full p-2 border rounded-lg text-sm bg-white border-gray-300 dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+                  />
+                ) : (
+                  <select
+                    value={questionFilters.groupId}
+                    onChange={(e) =>
+                      setQuestionFilters((prev) => ({
+                        ...prev,
+                        groupId: e.target.value,
+                        groupMatchMode: "exact",
+                      }))
+                    }
+                    className="w-full p-2 border rounded-lg text-sm bg-white border-gray-300 dark:bg-gray-700 dark:border-gray-600 dark:text-white"
+                  >
+                    <option value="">All groups</option>
+                    {(questionMetaInfo?.allAvailableGroupIds ?? []).map((gid) => (
+                      <option key={gid} value={gid}>
+                        {gid}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
 
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase mb-1 dark:text-gray-400">
@@ -890,21 +1012,52 @@ export function ExportCenterPanel() {
                 Filename: <span className="text-gray-800 dark:text-gray-200">{computedFilename}</span>
               </div>
               <div className="flex flex-wrap gap-2 pt-1 text-[11px]">
-                {currentBundle.warnings.skippedAuxiliaryLocations > 0 && (
+                {(questionMetaInfo?.skippedAuxiliaryLocationIds.length ??
+                  currentBundle.warnings?.skippedAuxiliaryLocations ??
+                  0) > 0 && (
                   <span className="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200">
-                    Skipped {currentBundle.warnings.skippedAuxiliaryLocations} auxiliary location doc
-                    {currentBundle.warnings.skippedAuxiliaryLocations === 1 ? "" : "s"}
+                    Skipped{" "}
+                    {questionMetaInfo?.skippedAuxiliaryLocationIds.length ??
+                      currentBundle.warnings?.skippedAuxiliaryLocations ??
+                      0}{" "}
+                    auxiliary location doc
+                    {(questionMetaInfo?.skippedAuxiliaryLocationIds.length ??
+                      currentBundle.warnings?.skippedAuxiliaryLocations ??
+                      0) === 1
+                      ? ""
+                      : "s"}
                   </span>
                 )}
-                {currentBundle.warnings.conflictQuestionCount > 0 && (
+                {(questionMetaInfo?.conflictQuestionCount ??
+                  currentBundle.warnings?.conflictQuestionCount ??
+                  0) > 0 && (
                   <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 font-semibold">
-                    {currentBundle.warnings.conflictQuestionCount} location conflict
-                    {currentBundle.warnings.conflictQuestionCount === 1 ? "" : "s"}
+                    {questionMetaInfo?.conflictQuestionCount ??
+                      currentBundle.warnings?.conflictQuestionCount ??
+                      0}{" "}
+                    location conflict
+                    {(questionMetaInfo?.conflictQuestionCount ??
+                      currentBundle.warnings?.conflictQuestionCount ??
+                      0) === 1
+                      ? ""
+                      : "s"}
                   </span>
                 )}
-                {currentBundle.warnings.unlocatedQuestionCount > 0 && (
+                {(questionMetaInfo?.unlocatedQuestionCount ??
+                  currentBundle.warnings?.unlocatedQuestionCount ??
+                  0) > 0 && (
                   <span className="px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-900/40 text-purple-800 dark:text-purple-200 font-semibold">
-                    {currentBundle.warnings.unlocatedQuestionCount} without location
+                    {questionMetaInfo?.unlocatedQuestionCount ??
+                      currentBundle.warnings?.unlocatedQuestionCount ??
+                      0}{" "}
+                    without location
+                  </span>
+                )}
+                {(questionMetaInfo?.structuralDiscrepancyCount ?? 0) > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-red-100 dark:bg-red-900/40 text-red-800 dark:text-red-200 font-semibold">
+                    {questionMetaInfo!.structuralDiscrepancyCount} mixed choice discrepanc
+                    {questionMetaInfo!.structuralDiscrepancyCount === 1 ? "y" : "ies"} — review
+                    {activePreset === "studentWorksheet" ? " before giving to students" : " in Full Audit"}
                   </span>
                 )}
               </div>
@@ -913,7 +1066,8 @@ export function ExportCenterPanel() {
             <button
               type="button"
               onClick={handleDownload}
-              className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold text-sm bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-colors shrink-0"
+              disabled={isDownloadBlockedByStaleRefresh}
+              className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold text-sm bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white shadow-sm transition-colors shrink-0"
             >
               <Download className="w-4 h-4" />
               Download {format.toUpperCase()}
@@ -939,7 +1093,7 @@ export function ExportCenterPanel() {
               )}
               {category === "questions" && activePreset === "studentWorksheet" && (
                 <span className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
-                  Answers & solutions stripped before serialization
+                  Answers, solutions & internal metadata stripped
                 </span>
               )}
             </div>

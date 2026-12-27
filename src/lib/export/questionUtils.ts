@@ -12,6 +12,7 @@ import {
   readExactNumber,
   readOptionalString,
   sanitizeAssetRef,
+  sanitizeMarkdownImages,
   serializeTimestamp,
 } from './sanitize';
 
@@ -39,6 +40,7 @@ export interface ParsedQuestionMeta {
   hasAiSolution: boolean;
   hasAnySolution: boolean;
   hasAiDiscrepancy: boolean;
+  hasStructuralDiscrepancy: boolean;
   searchableText: string;
 }
 
@@ -48,7 +50,6 @@ export function normalizeTag(tag: string): string {
 
 export function choiceIndexToLetter(index: number | null | undefined): string | null {
   if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return null;
-  // Standard A-Z, then AA.. for unusual choice counts > 26
   let n = index;
   let result = '';
   do {
@@ -83,15 +84,16 @@ export function buildTagToLocationsMap(
 function parseContentBlocks(
   rawBlocks: unknown,
   includeImageReferences: boolean
-): { blocks: ExportContentBlock[]; imageRefs: string[]; text: string } {
+): { blocks: ExportContentBlock[]; imageRefs: string[]; text: string; hasImage: boolean } {
   if (!Array.isArray(rawBlocks)) {
-    return { blocks: [], imageRefs: [], text: '' };
+    return { blocks: [], imageRefs: [], text: '', hasImage: false };
   }
 
   const blocks: ExportContentBlock[] = [];
   const imageRefs: string[] = [];
   const parts: string[] = [];
   let imageCounter = 0;
+  let hasImage = false;
 
   rawBlocks.forEach((raw, idx) => {
     if (!isPlainRecord(raw)) return;
@@ -99,6 +101,7 @@ function parseContentBlocks(
     const rawValue = typeof raw.value === 'string' ? raw.value : String(raw.value ?? '');
 
     if (type === 'image') {
+      hasImage = true;
       imageCounter++;
       const safeRef = sanitizeAssetRef(rawValue) || '[IMAGE_OMITTED]';
       if (includeImageReferences) {
@@ -113,8 +116,13 @@ function parseContentBlocks(
       blocks.push({ type: 'latex', value: rawValue, position: idx });
       parts.push(`$${rawValue}$`);
     } else {
-      blocks.push({ type: 'text', value: rawValue, position: idx });
-      parts.push(rawValue);
+      const md = sanitizeMarkdownImages(rawValue, includeImageReferences);
+      if (md.hasMarkdownImage) {
+        hasImage = true;
+        if (includeImageReferences) imageRefs.push(...md.imageRefs);
+      }
+      blocks.push({ type: 'text', value: md.text, position: idx });
+      parts.push(md.text);
     }
   });
 
@@ -122,6 +130,7 @@ function parseContentBlocks(
     blocks,
     imageRefs,
     text: parts.join(' ').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').trim(),
+    hasImage,
   };
 }
 
@@ -141,45 +150,157 @@ function detectStructureType(data: Record<string, unknown>): 'modern' | 'legacy'
   return 'empty';
 }
 
+function normalizeChoiceComparable(text: string): string {
+  return text.replace(/^\$|\$$/g, '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Resolves choices per index across `choicesContent` (modern) and `choices` (legacy)
+ * so extra legacy options or empty modern slots are never silently dropped.
+ * Preserves original order and never alters `correctIndex`.
+ */
 function buildChoices(
   data: Record<string, unknown>,
   includeImageReferences: boolean
-): { choices: ExportChoiceRecord[]; imageRefs: string[] } {
+): {
+  choices: ExportChoiceRecord[];
+  legacyChoices?: ExportChoiceRecord[];
+  imageRefs: string[];
+  hasImage: boolean;
+  discrepancies: string[];
+} {
+  const modernArr = Array.isArray(data.choicesContent) ? data.choicesContent : [];
+  const legacyArr = Array.isArray(data.choices) ? data.choices : [];
+  const maxLen = Math.max(modernArr.length, legacyArr.length);
   const imageRefs: string[] = [];
+  const discrepancies: string[] = [];
+  let hasImage = false;
+  let hasLegacyDiff = false;
 
-  if (Array.isArray(data.choicesContent) && data.choicesContent.length > 0) {
-    const choices = data.choicesContent.map((rawChoice, index): ExportChoiceRecord => {
+  if (modernArr.length > 0 && legacyArr.length > 0 && modernArr.length !== legacyArr.length) {
+    discrepancies.push(
+      `Choice count mismatch: choicesContent has ${modernArr.length}, legacy choices has ${legacyArr.length}.`
+    );
+  }
+
+  const choices: ExportChoiceRecord[] = [];
+  const legacyChoices: ExportChoiceRecord[] = [];
+
+  for (let index = 0; index < maxLen; index++) {
+    const letter = choiceIndexToLetter(index) || String(index);
+
+    let modernText = '';
+    let modernBlocks: ExportContentBlock[] | undefined;
+    let modernRefs: string[] = [];
+    let modernHasImage = false;
+    let hasValidModern = false;
+
+    if (index < modernArr.length) {
+      const rawChoice = modernArr[index];
       const contentArr = isPlainRecord(rawChoice) ? rawChoice.content : [];
       const parsed = parseContentBlocks(contentArr, includeImageReferences);
-      imageRefs.push(...parsed.imageRefs);
-      return omitUndefined({
-        index,
-        letter: choiceIndexToLetter(index) || String(index),
-        text: parsed.text,
-        blocks: parsed.blocks,
-        imageRefs: parsed.imageRefs.length > 0 ? parsed.imageRefs : undefined,
-      }) as ExportChoiceRecord;
-    });
-    return { choices, imageRefs };
+      modernText = parsed.text;
+      modernBlocks = parsed.blocks;
+      modernRefs = parsed.imageRefs;
+      modernHasImage = parsed.hasImage;
+      hasValidModern =
+        parsed.text.trim().length > 0 ||
+        parsed.blocks.some((b) => b.type === 'image' || b.value.trim().length > 0);
+    }
+
+    let legacyText = '';
+    let legacyRefs: string[] = [];
+    let legacyHasImage = false;
+    let hasValidLegacy = false;
+
+    if (index < legacyArr.length) {
+      const rawLegacy = typeof legacyArr[index] === 'string' ? legacyArr[index] : String(legacyArr[index] ?? '');
+      const md = sanitizeMarkdownImages(rawLegacy, includeImageReferences);
+      legacyHasImage = md.hasMarkdownImage;
+      legacyRefs = includeImageReferences ? md.imageRefs : [];
+      legacyText =
+        data.choiceType === 'latex' && md.text && !md.text.startsWith('$') && !md.hasMarkdownImage
+          ? `$${md.text}$`
+          : md.text;
+      hasValidLegacy = legacyText.trim().length > 0 || legacyHasImage;
+      legacyChoices.push(
+        omitUndefined({
+          index,
+          letter,
+          text: legacyText,
+          imageRefs: legacyRefs.length > 0 ? legacyRefs : undefined,
+        }) as ExportChoiceRecord
+      );
+    }
+
+    if (hasValidModern) {
+      if (modernHasImage) hasImage = true;
+      imageRefs.push(...modernRefs);
+      choices.push(
+        omitUndefined({
+          index,
+          letter,
+          text: modernText,
+          blocks: modernBlocks,
+          imageRefs: modernRefs.length > 0 ? modernRefs : undefined,
+        }) as ExportChoiceRecord
+      );
+      if (
+        hasValidLegacy &&
+        normalizeChoiceComparable(modernText) !== normalizeChoiceComparable(legacyText)
+      ) {
+        hasLegacyDiff = true;
+        discrepancies.push(
+          `Choice ${letter} (index ${index}) differs between choicesContent and legacy choices.`
+        );
+      }
+    } else if (hasValidLegacy) {
+      if (legacyHasImage) hasImage = true;
+      imageRefs.push(...legacyRefs);
+      choices.push(
+        omitUndefined({
+          index,
+          letter,
+          text: legacyText,
+          imageRefs: legacyRefs.length > 0 ? legacyRefs : undefined,
+        }) as ExportChoiceRecord
+      );
+      if (modernArr.length > 0) {
+        hasLegacyDiff = true;
+        discrepancies.push(
+          index < modernArr.length
+            ? `Choice ${letter} (index ${index}) is empty in choicesContent; used legacy choice fallback.`
+            : `Choice ${letter} (index ${index}) exists only in legacy choices (missing from choicesContent).`
+        );
+      }
+    } else {
+      choices.push({ index, letter, text: '' });
+      if (modernArr.length > 0 || legacyArr.length > 0) {
+        discrepancies.push(`Choice ${letter} (index ${index}) is empty in both structures.`);
+      }
+    }
   }
 
-  if (Array.isArray(data.choices) && data.choices.length > 0) {
-    const choices = data.choices.map((rawChoice, index): ExportChoiceRecord => {
-      const rawText = typeof rawChoice === 'string' ? rawChoice : String(rawChoice ?? '');
-      const text =
-        data.choiceType === 'latex' && rawText && !rawText.startsWith('$')
-          ? `$${rawText}$`
-          : rawText;
-      return {
-        index,
-        letter: choiceIndexToLetter(index) || String(index),
-        text,
-      };
-    });
-    return { choices, imageRefs };
+  const correctIndex = readExactNumber(data.correctIndex);
+  if (typeof correctIndex === 'number' && Number.isInteger(correctIndex)) {
+    if (correctIndex < 0 || correctIndex >= choices.length) {
+      discrepancies.push(
+        `Configured correctIndex (${correctIndex}) is out of range for ${choices.length} choice(s).`
+      );
+    } else if (!choices[correctIndex]?.text.trim()) {
+      discrepancies.push(
+        `Configured correctIndex (${correctIndex}) points to an empty choice.`
+      );
+    }
   }
 
-  return { choices: [], imageRefs };
+  return {
+    choices,
+    legacyChoices: hasLegacyDiff && legacyChoices.length > 0 ? legacyChoices : undefined,
+    imageRefs,
+    hasImage,
+    discrepancies,
+  };
 }
 
 function buildPrompt(
@@ -193,10 +314,23 @@ function buildPrompt(
   promptType?: string | null;
   promptImageRef?: string | null;
   legacyImageRef?: string | null;
+  hasModernPrompt: boolean;
+  hasImage: boolean;
   imageRefs: string[];
 } {
   const imageRefs: string[] = [];
-  const promptText = readOptionalString(data.promptText);
+  let hasImage = false;
+  const rawPromptText = readOptionalString(data.promptText);
+  const sanitizedPromptText =
+    typeof rawPromptText === 'string'
+      ? sanitizeMarkdownImages(rawPromptText, includeImageReferences)
+      : undefined;
+  const promptText = sanitizedPromptText ? sanitizedPromptText.text : rawPromptText;
+  if (sanitizedPromptText?.hasMarkdownImage) {
+    hasImage = true;
+    if (includeImageReferences) imageRefs.push(...sanitizedPromptText.imageRefs);
+  }
+
   const promptLatex = readOptionalString(data.promptLatex);
   const promptType = readOptionalString(data.promptType);
   const promptImageRef = includeImageReferences ? sanitizeAssetRef(data.promptImageUrl) : undefined;
@@ -204,18 +338,24 @@ function buildPrompt(
 
   let promptContent: ExportContentBlock[] | undefined;
   let promptDisplay = '';
+  let hasModernPrompt = false;
 
   if (Array.isArray(data.promptContent) && data.promptContent.length > 0) {
     const parsed = parseContentBlocks(data.promptContent, includeImageReferences);
-    promptContent = parsed.blocks;
-    imageRefs.push(...parsed.imageRefs);
-    promptDisplay = parsed.text;
+    if (parsed.text.length > 0 || parsed.hasImage) {
+      hasModernPrompt = true;
+      promptContent = parsed.blocks;
+      if (parsed.hasImage) hasImage = true;
+      if (includeImageReferences) imageRefs.push(...parsed.imageRefs);
+      promptDisplay = parsed.text;
+    }
   }
 
   const legacyParts: string[] = [];
   if (typeof promptText === 'string' && promptText.trim()) legacyParts.push(promptText);
   if (typeof promptLatex === 'string' && promptLatex.trim()) legacyParts.push(`$${promptLatex}$`);
   if (typeof data.promptImageUrl === 'string' && data.promptImageUrl.trim()) {
+    hasImage = true;
     if (includeImageReferences && promptImageRef) {
       imageRefs.push(promptImageRef);
       legacyParts.push(`[Prompt Image: ${promptImageRef}]`);
@@ -224,6 +364,7 @@ function buildPrompt(
     }
   }
   if (typeof data.imageUrl === 'string' && data.imageUrl.trim()) {
+    hasImage = true;
     if (includeImageReferences && legacyImageRef && !imageRefs.includes(legacyImageRef)) {
       imageRefs.push(legacyImageRef);
       legacyParts.push(`[Legacy Image: ${legacyImageRef}]`);
@@ -244,6 +385,8 @@ function buildPrompt(
     promptType,
     promptImageRef,
     legacyImageRef,
+    hasModernPrompt,
+    hasImage,
     imageRefs,
   };
 }
@@ -269,7 +412,9 @@ export function parseQuestionMeta(
       matchedLocMap.set(m.id, m);
     }
   }
-  const associatedLocations = Array.from(matchedLocMap.values());
+  const associatedLocations = Array.from(matchedLocMap.values()).sort(
+    (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+  );
   const hasLocationConflict = associatedLocations.length > 1;
 
   const hasGmSolution =
@@ -282,6 +427,7 @@ export function parseQuestionMeta(
   const hasAiDiscrepancy = !!aiObj && aiObj.isDiscrepancy === true;
 
   const promptParsed = buildPrompt(d, false);
+  const choiceCheck = buildChoices(d, false);
   const title = readOptionalString(d.title);
 
   const searchableText = [
@@ -315,20 +461,16 @@ export function parseQuestionMeta(
     hasAiSolution,
     hasAnySolution: hasGmSolution || hasAiSolution,
     hasAiDiscrepancy,
+    hasStructuralDiscrepancy: choiceCheck.discrepancies.length > 0,
     searchableText,
   };
 }
 
 /**
- * Transforms a parsed question into a safe export record respecting EVERY
- * `QuestionExportOptions` checkbox BEFORE serialization.
- *
- * When `includeCorrectAnswers` is false, NO answer index, letter, or answer
- * marker appears anywhere in the returned object.
- * When `includeGmSolutions` is false, NO `solutionText` or `solutionUrl` appears.
- * When `includeAiSolutions` is false, NO `aiSolutionText` appears.
- * When `includeAiVerification` is false, NO discrepancy/verification info appears.
- * When `includeTechnicalMetadata` is false, NO internal/AI/timestamp metadata appears.
+ * Transforms a parsed question into a safe export record BEFORE serialization.
+ * When `isWorksheet` is true (Student Worksheet preset), strictly strips all
+ * internal IDs, tags, location IDs, structure types, conflicts, rewards, AI
+ * metadata, answers, solutions, and duplicate legacy prompt fields.
  */
 export function transformQuestionForExport(
   meta: ParsedQuestionMeta,
@@ -338,25 +480,53 @@ export function transformQuestionForExport(
     totalCount: number;
     incomplete: boolean;
     addedToCompleteGroup: boolean;
+  },
+  extra?: {
+    isWorksheet?: boolean;
+    exerciseNumber?: number;
+    groupNumber?: number;
+    partNumber?: number;
   }
 ): ExportQuestionRecord {
+  const isWorksheet = extra?.isWorksheet === true;
   const d = meta.entry.data;
   const prompt = buildPrompt(d, options.includeImageReferences);
-  const { choices, imageRefs: choiceImages } = buildChoices(d, options.includeImageReferences);
+  const {
+    choices,
+    legacyChoices,
+    imageRefs: choiceImages,
+    hasImage: choiceHasImage,
+    discrepancies: choiceDiscrepancies,
+  } = buildChoices(d, options.includeImageReferences);
 
   const allImageRefs = Array.from(new Set([...prompt.imageRefs, ...choiceImages]));
-  const hasImageDependency =
-    (Array.isArray(d.promptContent) &&
-      d.promptContent.some((b) => isPlainRecord(b) && b.type === 'image')) ||
-    (Array.isArray(d.choicesContent) &&
-      d.choicesContent.some(
-        (c) =>
-          isPlainRecord(c) &&
-          Array.isArray(c.content) &&
-          c.content.some((b) => isPlainRecord(b) && b.type === 'image')
-      )) ||
-    (typeof d.promptImageUrl === 'string' && d.promptImageUrl.trim().length > 0) ||
-    (typeof d.imageUrl === 'string' && d.imageUrl.trim().length > 0);
+  const hasImageDependency = prompt.hasImage || choiceHasImage;
+
+  if (isWorksheet) {
+    const worksheetChoices: ExportChoiceRecord[] = choices.map((c) =>
+      omitUndefined({
+        index: c.index,
+        letter: c.letter,
+        text: c.text,
+        imageRefs: options.includeImageReferences && c.imageRefs?.length ? c.imageRefs : undefined,
+      }) as ExportChoiceRecord
+    );
+
+    const worksheetRecord: ExportQuestionRecord = {
+      exerciseNumber: extra?.exerciseNumber,
+      groupNumber: extra?.groupNumber,
+      partNumber: extra?.partNumber,
+      title: meta.title,
+      promptDisplay: prompt.promptDisplay,
+      ...(prompt.hasModernPrompt && prompt.promptContent ? { promptContent: prompt.promptContent } : {}),
+      hasImageDependency: hasImageDependency || undefined,
+      imageRefs: options.includeImageReferences && allImageRefs.length > 0 ? allImageRefs : undefined,
+      choices: worksheetChoices,
+      timeLimit: meta.timeLimit,
+    };
+
+    return omitUndefined(worksheetRecord as ExportQuestionRecord & Record<string, unknown>);
+  }
 
   const record: ExportQuestionRecord = {
     documentId: meta.documentId,
@@ -372,7 +542,10 @@ export function transformQuestionForExport(
     hasImageDependency: hasImageDependency || undefined,
     imageRefs: options.includeImageReferences && allImageRefs.length > 0 ? allImageRefs : undefined,
     choices,
+    legacyChoices,
     choiceType: readOptionalString(d.choiceType),
+    hasStructuralDiscrepancy: choiceDiscrepancies.length > 0 ? true : undefined,
+    structuralDiscrepancies: choiceDiscrepancies.length > 0 ? choiceDiscrepancies : undefined,
     tags: meta.tags,
     associatedLocationIds: meta.associatedLocations.map((l) => l.id),
     associatedLocationNames: meta.associatedLocations.map((l) => l.name),
@@ -400,7 +573,7 @@ export function transformQuestionForExport(
     if (typeof correctIndex === 'number' && Number.isInteger(correctIndex) && correctIndex >= 0) {
       record.correctLetter = choiceIndexToLetter(correctIndex);
       const matchedChoice = choices[correctIndex];
-      record.correctAnswerContent = matchedChoice ? matchedChoice.text : null;
+      record.correctAnswerContent = matchedChoice && matchedChoice.text ? matchedChoice.text : null;
     } else {
       record.correctLetter = null;
       record.correctAnswerContent = null;
@@ -408,18 +581,30 @@ export function transformQuestionForExport(
   }
 
   if (options.includeGmSolutions) {
-    record.solutionText = readOptionalString(d.solutionText);
+    const rawSol = readOptionalString(d.solutionText);
+    record.solutionText =
+      typeof rawSol === 'string'
+        ? sanitizeMarkdownImages(rawSol, options.includeImageReferences).text
+        : rawSol;
     record.solutionUrl = sanitizeAssetRef(d.solutionUrl);
   }
 
   const aiObj = isPlainRecord(d.aiSolution) ? d.aiSolution : undefined;
   if (aiObj) {
     if (options.includeAiSolutions) {
-      record.aiSolutionText = readOptionalString(aiObj.text);
+      const rawAiSol = readOptionalString(aiObj.text);
+      record.aiSolutionText =
+        typeof rawAiSol === 'string'
+          ? sanitizeMarkdownImages(rawAiSol, options.includeImageReferences).text
+          : rawAiSol;
     }
     if (options.includeAiVerification) {
       record.aiIsDiscrepancy = typeof aiObj.isDiscrepancy === 'boolean' ? aiObj.isDiscrepancy : undefined;
-      record.aiDiscrepancyNote = readOptionalString(aiObj.discrepancyNote);
+      const rawNote = readOptionalString(aiObj.discrepancyNote);
+      record.aiDiscrepancyNote =
+        typeof rawNote === 'string'
+          ? sanitizeMarkdownImages(rawNote, options.includeImageReferences).text
+          : rawNote;
       const verifiedIdx = readExactNumber(aiObj.verifiedCorrectIndex);
       record.aiVerifiedCorrectIndex = verifiedIdx;
       record.aiVerifiedCorrectLetter =

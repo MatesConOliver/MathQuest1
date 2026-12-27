@@ -23,6 +23,8 @@ export type ExportFormat = 'txt' | 'json' | 'csv';
 
 export type TagMatchMode = 'any' | 'all';
 
+export type GroupMatchMode = 'exact' | 'partial';
+
 export type ShopAvailabilityFilter = 'all' | 'inShop' | 'notInShop';
 
 export type SolutionStatusFilter = 'all' | 'none' | 'gm' | 'ai' | 'discrepancy';
@@ -50,6 +52,7 @@ export interface QuestionFilters {
   minTimeLimit: string;
   maxTimeLimit: string;
   groupId: string;
+  groupMatchMode: GroupMatchMode;
   search: string;
 }
 
@@ -108,6 +111,7 @@ export const DEFAULT_QUESTION_FILTERS: QuestionFilters = {
   minTimeLimit: '',
   maxTimeLimit: '',
   groupId: '',
+  groupMatchMode: 'exact',
   search: '',
 };
 
@@ -238,9 +242,12 @@ export interface ExportChoiceRecord {
 }
 
 export interface ExportQuestionRecord {
-  documentId: string;
+  exerciseNumber?: number;
+  groupNumber?: number;
+  partNumber?: number;
+  documentId?: string;
   title?: string | null;
-  structureType: 'modern' | 'legacy' | 'mixed' | 'empty';
+  structureType?: 'modern' | 'legacy' | 'mixed' | 'empty';
   promptDisplay: string;
   promptContent?: ExportContentBlock[];
   promptText?: string | null;
@@ -251,11 +258,14 @@ export interface ExportQuestionRecord {
   hasImageDependency?: boolean;
   imageRefs?: string[];
   choices: ExportChoiceRecord[];
+  legacyChoices?: ExportChoiceRecord[];
   choiceType?: string | null;
-  tags: string[];
-  associatedLocationIds: string[];
-  associatedLocationNames: string[];
-  hasLocationConflict: boolean;
+  hasStructuralDiscrepancy?: boolean;
+  structuralDiscrepancies?: string[];
+  tags?: string[];
+  associatedLocationIds?: string[];
+  associatedLocationNames?: string[];
+  hasLocationConflict?: boolean;
   groupId?: string | null;
   order?: number | null;
   groupMatchedCount?: number;
@@ -442,6 +452,7 @@ export interface ExportWarnings {
   incompleteGroups: IncompleteGroupWarning[];
   conflictQuestionCount: number;
   unlocatedQuestionCount: number;
+  structuralDiscrepancyCount?: number;
 }
 
 export type AnyExportRecord =
@@ -461,9 +472,9 @@ export interface ExportBundle<T extends AnyExportRecord = AnyExportRecord> {
   categoryLabel: string;
   notice: string;
   preset?: QuestionPreset;
-  filters: Record<string, unknown>;
+  filters?: Record<string, unknown>;
   options?: Record<string, unknown>;
   recordCount: number;
-  warnings: ExportWarnings;
+  warnings?: ExportWarnings;
   records: T[];
 }

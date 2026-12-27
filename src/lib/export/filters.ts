@@ -94,11 +94,15 @@ export function filterItems(items: ExportItemRecord[], filters: ItemFilters): Ex
   });
 }
 
+export const WORKSHEET_EXPORT_NOTICE =
+  'Student worksheet exported locally. Answers, solutions, and internal metadata are excluded.';
+
 export interface QuestionFilterResult {
   records: ExportQuestionRecord[];
   incompleteGroupsDetected: IncompleteGroupWarning[];
   conflictQuestionCount: number;
   unlocatedQuestionCount: number;
+  structuralDiscrepancyCount: number;
   allAvailableTags: string[];
   allAvailableGroupIds: string[];
   locations: Array<{ id: string; name: string; order: number }>;
@@ -108,8 +112,10 @@ export interface QuestionFilterResult {
 export function filterAndTransformQuestions(
   raw: LoadedRawDatasets,
   filters: QuestionFilters,
-  options: QuestionExportOptions
+  options: QuestionExportOptions,
+  preset?: QuestionPreset
 ): QuestionFilterResult {
+  const isWorksheet = preset === 'studentWorksheet';
   const { locations: sanitizedLocs, skippedIds } = sanitizeLocations(deduplicateById(raw.locations ?? []));
   const tagToLocations = buildTagToLocationsMap(sanitizedLocs);
   const allMetas = deduplicateById(raw.questions ?? []).map((entry) =>
@@ -191,8 +197,12 @@ export function filterAndTransformQuestions(
     }
 
     if (groupFilter) {
-      const gid = typeof meta.groupId === 'string' ? meta.groupId.toLowerCase() : '';
-      if (!gid.includes(groupFilter)) return false;
+      const gid = typeof meta.groupId === 'string' ? meta.groupId.trim().toLowerCase() : '';
+      if (filters.groupMatchMode === 'partial') {
+        if (!gid.includes(groupFilter)) return false;
+      } else {
+        if (gid !== groupFilter) return false;
+      }
     }
 
     if (search && !meta.searchableText.includes(search)) return false;
@@ -244,51 +254,101 @@ export function filterAndTransformQuestions(
     }
   }
 
-  // Deterministic sort: keep grouped questions contiguous and sorted by `order`
-  const finalMetas = Array.from(finalMetaMap.values()).sort((a, b) => {
-    const aGroup = typeof a.groupId === 'string' ? a.groupId.trim() : '';
-    const bGroup = typeof b.groupId === 'string' ? b.groupId.trim() : '';
-    if (aGroup && bGroup && aGroup === bGroup) {
-      return compareNullableOrder(a.order, b.order) || a.documentId.localeCompare(b.documentId);
-    }
-    const aLoc = a.associatedLocations[0]?.name ?? '\uffff';
-    const bLoc = b.associatedLocations[0]?.name ?? '\uffff';
-    return (
-      aLoc.localeCompare(bLoc) ||
-      aGroup.localeCompare(bGroup) ||
-      compareNullableOrder(a.order, b.order) ||
-      String(a.title ?? '').localeCompare(String(b.title ?? '')) ||
-      a.documentId.localeCompare(b.documentId)
-    );
-  });
-
-  const records = finalMetas.map((meta) => {
+  // R2: Sort by contiguous units (each group is one unit; each ungrouped question is one unit)
+  // so group members can NEVER be interleaved regardless of locations or input order.
+  const unitMap = new Map<string, ParsedQuestionMeta[]>();
+  for (const meta of finalMetaMap.values()) {
     const gid = typeof meta.groupId === 'string' && meta.groupId.trim() ? meta.groupId.trim() : '';
-    const groupInfo = gid
-      ? (() => {
-          const totalCount = allGroupsMap.get(gid)?.length ?? 1;
-          const matchedCount = matchedCountByGroup.get(gid) ?? 0;
-          const expanded = options.includeCompleteGroups;
-          return {
-            matchedCount,
-            totalCount,
-            incomplete: !expanded && matchedCount < totalCount,
-            addedToCompleteGroup: addedForGroupIds.has(meta.documentId),
-          };
-        })()
-      : undefined;
+    const unitKey = gid ? `g:${gid}` : `q:${meta.documentId}`;
+    const list = unitMap.get(unitKey) ?? [];
+    list.push(meta);
+    unitMap.set(unitKey, list);
+  }
 
-    return transformQuestionForExport(meta, options, groupInfo);
-  });
+  const sortedUnits = Array.from(unitMap.entries())
+    .map(([unitKey, members]) => {
+      const sortedMembers = [...members].sort(
+        (a, b) => compareNullableOrder(a.order, b.order) || a.documentId.localeCompare(b.documentId)
+      );
+      const locationKey = sortedMembers
+        .map((m) => m.associatedLocations[0]?.name ?? '\uffff')
+        .sort((a, b) => a.localeCompare(b))[0];
+      const first = sortedMembers[0];
+      return {
+        unitKey,
+        isGroup: unitKey.startsWith('g:'),
+        groupKey: unitKey.startsWith('g:') ? unitKey.slice(2) : '',
+        locationKey,
+        minOrder: first?.order,
+        titleKey: String(first?.title ?? ''),
+        idKey: first?.documentId ?? '',
+        members: sortedMembers,
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.locationKey.localeCompare(b.locationKey) ||
+        a.groupKey.localeCompare(b.groupKey) ||
+        compareNullableOrder(a.minOrder, b.minOrder) ||
+        a.titleKey.localeCompare(b.titleKey) ||
+        a.idKey.localeCompare(b.idKey)
+    );
+
+  // Flatten units and assign pedagogical numbering for Student Worksheet mode
+  let exerciseCounter = 0;
+  let groupCounter = 0;
+  const groupNumberMap = new Map<string, number>();
+  const finalMetas: ParsedQuestionMeta[] = [];
+  const records: ExportQuestionRecord[] = [];
+
+  for (const unit of sortedUnits) {
+    let unitGroupNumber: number | undefined;
+    if (unit.isGroup) {
+      if (!groupNumberMap.has(unit.groupKey)) {
+        groupNumberMap.set(unit.groupKey, ++groupCounter);
+      }
+      unitGroupNumber = groupNumberMap.get(unit.groupKey);
+    }
+
+    unit.members.forEach((meta, memberIdx) => {
+      finalMetas.push(meta);
+      exerciseCounter++;
+      const gid = unit.isGroup ? unit.groupKey : '';
+      const groupInfo = gid
+        ? (() => {
+            const totalCount = allGroupsMap.get(gid)?.length ?? 1;
+            const matchedCount = matchedCountByGroup.get(gid) ?? 0;
+            const expanded = options.includeCompleteGroups;
+            return {
+              matchedCount,
+              totalCount,
+              incomplete: !expanded && matchedCount < totalCount,
+              addedToCompleteGroup: addedForGroupIds.has(meta.documentId),
+            };
+          })()
+        : undefined;
+
+      records.push(
+        transformQuestionForExport(meta, options, groupInfo, {
+          isWorksheet,
+          exerciseNumber: isWorksheet ? exerciseCounter : undefined,
+          groupNumber: isWorksheet ? unitGroupNumber : undefined,
+          partNumber: isWorksheet && unit.isGroup ? memberIdx + 1 : undefined,
+        })
+      );
+    });
+  }
 
   const conflictQuestionCount = finalMetas.filter((m) => m.hasLocationConflict).length;
   const unlocatedQuestionCount = finalMetas.filter((m) => m.associatedLocations.length === 0).length;
+  const structuralDiscrepancyCount = finalMetas.filter((m) => m.hasStructuralDiscrepancy).length;
 
   return {
     records,
     incompleteGroupsDetected,
     conflictQuestionCount,
     unlocatedQuestionCount,
+    structuralDiscrepancyCount,
     allAvailableTags: Array.from(tagDisplayMap.values()).sort((a, b) =>
       a.localeCompare(b, undefined, { sensitivity: 'base' })
     ),
@@ -575,6 +635,7 @@ export interface BuildExportBundleParams {
   questionFilters?: QuestionFilters;
   questionOptions?: QuestionExportOptions;
   questionPreset?: QuestionPreset;
+  precomputedQuestionResult?: QuestionFilterResult;
   search?: string;
   exportedAt?: string;
 }
@@ -593,9 +654,10 @@ export function buildExportBundle(params: BuildExportBundleParams): ExportBundle
   };
 
   let records: AnyExportRecord[] = [];
-  let filtersSummary: Record<string, unknown> = {};
+  let filtersSummary: Record<string, unknown> | undefined = {};
   let optionsSummary: Record<string, unknown> | undefined;
   let preset: QuestionPreset | undefined;
+  let omitWarnings = false;
 
   switch (category) {
     case 'items': {
@@ -608,15 +670,24 @@ export function buildExportBundle(params: BuildExportBundleParams): ExportBundle
       const f = params.questionFilters ?? DEFAULT_QUESTION_FILTERS;
       const o = params.questionOptions ?? FULL_AUDIT_QUESTION_OPTIONS;
       preset = params.questionPreset ?? 'fullAudit';
-      const result = filterAndTransformQuestions(raw, f, o);
+      const isWorksheet = preset === 'studentWorksheet';
+      const result =
+        params.precomputedQuestionResult ?? filterAndTransformQuestions(raw, f, o, preset);
       records = result.records;
-      warnings.skippedAuxiliaryLocations = result.skippedAuxiliaryLocationIds.length;
-      warnings.skippedAuxiliaryLocationIds = result.skippedAuxiliaryLocationIds;
-      warnings.incompleteGroups = result.incompleteGroupsDetected;
-      warnings.conflictQuestionCount = result.conflictQuestionCount;
-      warnings.unlocatedQuestionCount = result.unlocatedQuestionCount;
-      filtersSummary = { ...f };
-      optionsSummary = { ...o };
+      if (isWorksheet) {
+        filtersSummary = undefined;
+        optionsSummary = { includeImageReferences: o.includeImageReferences };
+        omitWarnings = true;
+      } else {
+        warnings.skippedAuxiliaryLocations = result.skippedAuxiliaryLocationIds.length;
+        warnings.skippedAuxiliaryLocationIds = result.skippedAuxiliaryLocationIds;
+        warnings.incompleteGroups = result.incompleteGroupsDetected;
+        warnings.conflictQuestionCount = result.conflictQuestionCount;
+        warnings.unlocatedQuestionCount = result.unlocatedQuestionCount;
+        warnings.structuralDiscrepancyCount = result.structuralDiscrepancyCount;
+        filtersSummary = { ...f };
+        optionsSummary = { ...o };
+      }
       break;
     }
     case 'locations': {
@@ -669,17 +740,18 @@ export function buildExportBundle(params: BuildExportBundleParams): ExportBundle
     }
   }
 
+  const isWorksheet = category === 'questions' && preset === 'studentWorksheet';
   return {
     exportVersion: EXPORT_VERSION,
     exportedAt,
     category,
-    categoryLabel: meta.label,
-    notice: READ_ONLY_EXPORT_NOTICE,
+    categoryLabel: isWorksheet ? 'Student Worksheet' : meta.label,
+    notice: isWorksheet ? WORKSHEET_EXPORT_NOTICE : READ_ONLY_EXPORT_NOTICE,
     ...(preset ? { preset } : {}),
-    filters: filtersSummary,
+    ...(filtersSummary !== undefined ? { filters: filtersSummary } : {}),
     ...(optionsSummary ? { options: optionsSummary } : {}),
     recordCount: records.length,
-    warnings,
+    ...(!omitWarnings ? { warnings } : {}),
     records,
   };
 }

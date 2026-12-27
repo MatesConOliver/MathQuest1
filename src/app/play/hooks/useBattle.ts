@@ -16,6 +16,27 @@ import { arrayUnion, collection, getDocs as getFirebaseDocs, query, where, order
 import { useAudio } from '@/context/AudioContext';
 import { generatePkmRewardCode, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from '@/lib/pkm';
 import { getEncounterWaveConfigs, resolveEncounterDisplay } from '@/lib/encounterDisplay';
+import {
+  calculateDamageFromStats,
+  calculateEffectiveBattleStats,
+  calculateEffectiveQuestionTime,
+  calculateEquipmentTimeModifiers,
+  calculatePotionHealAmount,
+  calculateQuestionX,
+  clampHpToEffectiveMax,
+  getFactorPercentBonus,
+  itemHasCombatBuffs,
+} from '@/lib/gameStats';
+import {
+  ActiveQuestionTimerState,
+  applyTimeConsumableToActiveQuestion,
+  createQuestionTimerState,
+  markQuestionTimerAnswered,
+  pauseQuestionTimer,
+  resolveClockSpeedMultiplier,
+  resumeQuestionTimer,
+  syncQuestionTimer,
+} from '@/lib/combatTimer';
 
 export interface ResolvedBattleWave {
   foe: FoeDoc;
@@ -100,17 +121,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [isBattleOver, setIsBattleOver] = useState(false);
 
   const [timeLeft, setTimeLeft] = useState(30);
-  const timeLeftRef = useRef(timeLeft);
-  const lastQuestionIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    timeLeftRef.current = timeLeft;
-  }, [timeLeft]);
-
-  const totalTime = useMemo(
-    () => currentQuestion?.timeLimit || 30,
-    [currentQuestion]
-  );
+  const [totalTime, setTotalTime] = useState(30);
+  const [currentQuestionKey, setCurrentQuestionKey] = useState(0);
+  const questionKeySeqRef = useRef(0);
+  const timerStateRef = useRef<ActiveQuestionTimerState>(createQuestionTimerState(0, 30, 1));
+  const specialFightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const consumedPotionIdsRef = useRef<Set<string>>(new Set());
+  const battleInventoryRef = useRef<InventoryItem[]>([]);
+  const handleAnswerRef = useRef<(choiceIndex: number) => void>(() => {});
 
   const questionMatchesTags = useCallback((q: QuestionDoc, tags: string[]) => {
     if (!tags || tags.length === 0) return true;
@@ -164,73 +182,93 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [combatBuffs, setCombatBuffs] = useState<CombatBuffs>(initialCombatBuffs);
 
   useEffect(() => {
-    if (character?.inventory) {
+    battleInventoryRef.current = battleInventory;
+  }, [battleInventory]);
+
+  // Only sync battleInventory from persisted character outside active battle so mid-battle wear is never overwritten.
+  useEffect(() => {
+    if (character?.inventory && (mode === 'lobby' || mode === 'win' || mode === 'lose')) {
+      battleInventoryRef.current = character.inventory;
       setBattleInventory(character.inventory);
     }
-  }, [character?.inventory]);
+  }, [character?.inventory, mode]);
+
+  // Cleanup any pending special fight overlay timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (specialFightTimeoutRef.current) {
+        clearTimeout(specialFightTimeoutRef.current);
+        specialFightTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
+  const clearPendingSpecialFightTimer = useCallback(() => {
+    if (specialFightTimeoutRef.current) {
+      clearTimeout(specialFightTimeoutRef.current);
+      specialFightTimeoutRef.current = null;
+    }
+  }, []);
+
+  const resetBattleConsumedState = useCallback(() => {
+    consumedPotionIdsRef.current = new Set();
+    setConsumedPotionInstanceIds([]);
+    setCombatBuffs(initialCombatBuffs);
+  }, []);
+
+  const beginQuestion = useCallback(
+    (
+      question: QuestionDoc,
+      options?: {
+        encounter?: EncounterDoc | null;
+        inventory?: InventoryItem[];
+        isPhase2?: boolean;
+      }
+    ) => {
+      const enc = options?.encounter !== undefined ? options.encounter : currentEncounter;
+      const invToUse =
+        options?.inventory && options.inventory.length > 0
+          ? options.inventory
+          : battleInventoryRef.current.length > 0
+          ? battleInventoryRef.current
+          : character?.inventory || [];
+      const phase2Active = options?.isPhase2 !== undefined ? options.isPhase2 : isPhase2;
+
+      const timeMods = calculateEquipmentTimeModifiers(character?.equipment, invToUse, gameItems);
+      const effectiveTime = calculateEffectiveQuestionTime(
+        question.timeLimit,
+        enc?.timeMultiplier,
+        timeMods
+      );
+      const speedMultiplier = resolveClockSpeedMultiplier(
+        phase2Active,
+        enc?.phase2TimeSpeedPercent
+      );
+
+      questionKeySeqRef.current += 1;
+      const nextKey = questionKeySeqRef.current;
+      timerStateRef.current = createQuestionTimerState(nextKey, effectiveTime, speedMultiplier);
+
+      setCurrentQuestion(question);
+      setTotalTime(effectiveTime);
+      setTimeLeft(effectiveTime);
+      setCurrentQuestionKey(nextKey);
+    },
+    [currentEncounter, character?.equipment, character?.inventory, gameItems, isPhase2]
+  );
 
   const battleStats = useMemo(() => {
-    if (!character) {
-      return { a: 0, b: 0, c: 0, d: 0, k: 1, xBonus: 0, maxHp: 100 };
-    }
-
-    const baseA = character.stats?.a || 0;
-    const baseB = character.stats?.b || 0;
-    const baseC = character.stats?.c || 0;
-    const baseD = character.stats?.d || 0;
-    const baseHp = character.maxHp;
-
-    // Start with base stats + temporary cumulative combat potion buffs
-    let totalA = baseA + combatBuffs.a;
-    let totalB = baseB + combatBuffs.b;
-    let totalC = baseC + combatBuffs.c;
-    let totalD = baseD + combatBuffs.d;
-    let totalXBonus = combatBuffs.xBonus;
-    let totalK = 1 + combatBuffs.kBonus;
-    let hpFlat = baseHp + combatBuffs.maxHpFlat;
-    let hpMult = combatBuffs.maxHpMult;
-
-    const inventoryToUse = battleInventory.length > 0 ? battleInventory : character.inventory;
-
-    if (character.equipment) {
-        Object.values(character.equipment).forEach((equippedInstanceId) => {
-          if (!equippedInstanceId) return;
-          const instance = inventoryToUse.find(
-            (i) => i.instanceId === equippedInstanceId
-          );
-          if (!instance) return;
-          const def = gameItems[instance.itemId];
-          if (!def || !def.stats) return;
-    
-          const isWeapon = def.slot === "mainHand" || def.slot === "offHand" || def.type === "weapon";
-          const isBroken =
-            isWeapon && (instance.maxDurability || 0) > 0 && (instance.durability || 0) <= 0;
-          if (isBroken) return;
-    
-          const s = def.stats;
-    
-          if (s.a) totalA += s.a;
-          if (s.b) totalB += s.b;
-          if (s.c) totalC += s.c;
-          if (s.d) totalD += s.d;
-          if (s.xBonus) totalXBonus += s.xBonus;
-          if (s.damage?.mult) totalK += s.damage.mult;
-          if (s.maxHp?.flat) hpFlat += s.maxHp.flat;
-          if (s.maxHp?.mult) hpMult += s.maxHp.mult;
-        });
-    }
-
-    const finalMaxHp = Math.floor(hpFlat * (1 + hpMult));
-
-    return {
-      a: totalA,
-      b: totalB,
-      c: totalC,
-      d: totalD,
-      k: totalK,
-      xBonus: totalXBonus,
-      maxHp: finalMaxHp,
-    };
+    const inventoryToUse = battleInventory.length > 0 ? battleInventory : character?.inventory || [];
+    return calculateEffectiveBattleStats(character, inventoryToUse, gameItems, {
+      a: combatBuffs.a,
+      b: combatBuffs.b,
+      c: combatBuffs.c,
+      d: combatBuffs.d,
+      xBonus: combatBuffs.xBonus,
+      kBonus: combatBuffs.kBonus,
+      maxHpFlat: combatBuffs.maxHpFlat,
+      maxHpPctBonus: combatBuffs.maxHpMult,
+    });
   }, [character, gameItems, battleInventory, combatBuffs]);
 
   // Inventory as it should appear during the current battle: potions already used
@@ -248,15 +286,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       const { a, b, c, d, k, xBonus } = battleStats;
       const baseX = Math.max(1, Number.isFinite(questionTimeMinutes) ? questionTimeMinutes : 1);
       const x = baseX + xBonus;
-
-      const termA = (a / 400) * Math.pow(x, 3);
-      const termB = (b / 40) * Math.pow(x, 2);
-      const termC = (1 + c / 10) * x;
-      const termD = d / 2;
-
-      const totalDamage = k * (termA + termB + termC + termD);
-
-      return Math.max(1, Math.floor(totalDamage));
+      return calculateDamageFromStats({ a, b, c, d, k, x });
     },
     [battleStats]
   );
@@ -422,8 +452,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             setLevelUpData({ oldLvl, newLvl, hpGain, pointsGain });
         }
 
-        setConsumedPotionInstanceIds([]);
-        setCombatBuffs(initialCombatBuffs);
+        clearPendingSpecialFightTimer();
+        resetBattleConsumedState();
         setIsBattleOver(true);
         setMode('win');
 
@@ -432,7 +462,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setMsg('Could not save victory progress.');
         setMode('lobby');
     }
-  }, [user, character, currentEncounter, waves, foe, gameItems, playerHp, consumedPotionInstanceIds, battleInventory, setCharacter]);
+  }, [user, character, currentEncounter, waves, foe, gameItems, playerHp, consumedPotionInstanceIds, battleInventory, setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]);
 
   const targetLocationId = useMemo(() => {
     const fromQuery = searchParams.get('locationId');
@@ -489,8 +519,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         
         setCharacter(p => p ? ({ ...p, hp: battleStats.maxHp, gold: p.gold - goldLoss, inventory: finalInventory }) : null);
 
-        setConsumedPotionInstanceIds([]);
-        setCombatBuffs(initialCombatBuffs);
+        clearPendingSpecialFightTimer();
+        resetBattleConsumedState();
         router.push('/play', { scroll: false });
         setMsg(finalReason);
         setIsBattleOver(true);
@@ -500,7 +530,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setMsg('Error saving character state.');
         setMode('lobby');
     }
-  }, [user, character, battleStats, consumedPotionInstanceIds, battleInventory, router, setCharacter]);
+  }, [user, character, battleStats, consumedPotionInstanceIds, battleInventory, router, setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]);
 
   // Draws a new random question from the eligible starter pool for the target wave.
   // If it belongs to a group, fetches and queues up the rest of that group's parts in order.
@@ -575,8 +605,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           handleLoss('No more questions available for the next wave!');
           return;
         }
-        setCurrentQuestion(drawn);
-        setTimeLeft(drawn.timeLimit || 30);
+        beginQuestion(drawn);
         setMsg(`Wave ${currentWaveIndex + 1} cleared! Wave ${nextWaveIdx + 1}: ${nextWave.foe.name} appears!`);
         setIsPaused(false);
         return;
@@ -606,8 +635,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     } else if (questionQueue.length > 0) {
       const [next, ...rest] = questionQueue;
       setQuestionQueue(rest);
-      setCurrentQuestion(next);
-      setTimeLeft(next.timeLimit || 30);
+      beginQuestion(next);
       setIsPaused(false);
       return;
     }
@@ -617,10 +645,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       handleLoss('No more questions available!');
       return;
     }
-    setCurrentQuestion(drawn);
-    setTimeLeft(drawn.timeLimit || 30);
+    beginQuestion(drawn);
     setIsPaused(false);
-  }, [foeHp, currentWaveIndex, waves, playerHp, currentQIndex, questions.length, questionQueue, drawRandomQuestion, handleWin, handleLoss]);
+  }, [foeHp, currentWaveIndex, waves, playerHp, currentQIndex, questions.length, questionQueue, drawRandomQuestion, handleWin, handleLoss, beginQuestion]);
 
   const nextQuestion = useCallback(() => advanceQuestion(false), [advanceQuestion]);
 
@@ -636,8 +663,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
   const handleAnswer = useCallback(
     async (choiceIndex: number) => {
-      if (isPaused || !currentQuestion) return;
+      if (isPaused || !currentQuestion || timerStateRef.current.answered) return;
 
+      timerStateRef.current = markQuestionTimerAnswered(timerStateRef.current, Date.now());
       setIsPaused(true);
       setSelectedChoice(choiceIndex);
 
@@ -648,25 +676,38 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       // - Main hand weapon: loses 1 durability on correct answer
       // - Off hand weapon/shield: loses 1 durability on EVERY answer regardless
       // Armor and head gear NEVER lose durability
-      setBattleInventory((prevInventory) => {
-        const source = prevInventory.length > 0 ? prevInventory : (character?.inventory || []);
-        return source.map((item) => {
-          if (!item.maxDurability) return item;
+      const sourceInventory =
+        battleInventoryRef.current.length > 0
+          ? battleInventoryRef.current
+          : character?.inventory || [];
+      const nextInventory = sourceInventory.map((item) => {
+        if (!item.maxDurability) return item;
 
-          const isMainHand = correct && character?.equipment?.mainHand === item.instanceId;
-          const isOffHand = character?.equipment?.offHand === item.instanceId;
+        const isMainHand = correct && character?.equipment?.mainHand === item.instanceId;
+        const isOffHand = character?.equipment?.offHand === item.instanceId;
 
-          if (isMainHand || isOffHand) {
-            const currentDur = typeof item.durability === 'number' ? item.durability : item.maxDurability;
-            const nextDurability = Math.max(0, currentDur - 1);
-            return { ...item, durability: nextDurability };
-          }
-          return item;
-        });
+        if (isMainHand || isOffHand) {
+          const currentDur = typeof item.durability === 'number' ? item.durability : item.maxDurability;
+          const nextDurability = Math.max(0, currentDur - 1);
+          return { ...item, durability: nextDurability };
+        }
+        return item;
       });
+      battleInventoryRef.current = nextInventory;
+      setBattleInventory(nextInventory);
 
       if (correct) {
-        const foeDamage = calculatePlayerDamage(Math.max(1, (currentQuestion.timeLimit || 30) / 60));
+        // Damage variable `x` strictly uses ORIGINAL question.timeLimit + xBonus
+        // (independent of equipment time bonuses and encounter timeMultiplier).
+        const x = calculateQuestionX(currentQuestion.timeLimit, battleStats.xBonus);
+        const foeDamage = calculateDamageFromStats({
+          a: battleStats.a,
+          b: battleStats.b,
+          c: battleStats.c,
+          d: battleStats.d,
+          k: battleStats.k,
+          x,
+        });
         const calculatedFoeHp = foeHp - foeDamage;
         const maxHp = foe?.maxHp || 50;
         const halfHp = maxHp * 0.5;
@@ -697,7 +738,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setTimeout(() => playSfx('hit'), 140);
 
           // Allow the attack animation to play, then open special fight
-          setTimeout(() => {
+          clearPendingSpecialFightTimer();
+          specialFightTimeoutRef.current = setTimeout(() => {
+            specialFightTimeoutRef.current = null;
             setIsPaused(true);
             setSpecialFightActive(true);
           }, 700);
@@ -750,7 +793,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       character?.inventory,
       foeHp,
       playerHp,
-      calculatePlayerDamage,
+      battleStats,
       foe,
       questionQueue,
       playSfx,
@@ -758,8 +801,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       specialFightTriggered,
       currentWaveIndex,
       waves.length,
+      clearPendingSpecialFightTimer,
     ]
   );
+
+  useEffect(() => {
+    handleAnswerRef.current = (choiceIndex: number) => {
+      void handleAnswer(choiceIndex);
+    };
+  }, [handleAnswer]);
 
   const handleStartEncounter = useCallback(
     (encounter: EncounterDoc) => {
@@ -878,6 +928,18 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             }
           }
 
+          const startingInventory = character?.inventory || [];
+          battleInventoryRef.current = startingInventory;
+          setBattleInventory(startingInventory);
+          clearPendingSpecialFightTimer();
+          resetBattleConsumedState();
+
+          const startingEffectiveMaxHp = calculateEffectiveBattleStats(
+            character,
+            startingInventory,
+            gameItems
+          ).maxHp;
+
           setWaves(resolvedWaves);
           setCurrentWaveIndex(0);
           setFoe(resolvedWaves[0].foe);
@@ -885,21 +947,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setCurrentEncounter(enc);
           setFoeHp(resolvedWaves[0].foe.maxHp);
           if (character) {
-            const currentCharacterHp =
-              character.hp > battleStats.maxHp
-                ? battleStats.maxHp
-                : character.hp;
-            setPlayerHp(currentCharacterHp);
+            setPlayerHp(clampHpToEffectiveMax(character.hp, startingEffectiveMaxHp));
           }
 
           setCurrentQIndex(0);
-          setCurrentQuestion(starter);
           setQuestionQueue(starterQueue);
           const initialUsed = starter.id ? [starter.id] : [];
           usedQuestionIdsRef.current = initialUsed;
           setUsedQuestionIds(initialUsed);
           setShowSubquestionMenu(false);
-          setTimeLeft(starter.timeLimit || 30);
           setIsPaused(false);
           setSelectedChoice(null);
           setCombatEffect(null);
@@ -907,12 +963,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setSpecialFightTriggered(false);
           setActiveSpecialFightId(null);
           setIsPhase2(false);
-          if (character?.inventory) setBattleInventory(character.inventory);
+          beginQuestion(starter, {
+            encounter: enc,
+            inventory: startingInventory,
+            isPhase2: false,
+          });
           setLevelUpData(null);
           setLootDrops([]);
           setSkillGains(null);
-          setConsumedPotionInstanceIds([]);
-          setCombatBuffs(initialCombatBuffs);
           setEarnedPkmReward(null);
           setMode('intro');
         } catch (error) {
@@ -926,7 +984,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
       setupBattle(encounter);
     },
-    [character, battleStats.maxHp, fetchGroupQuestions, foes, questionMatchesTags]
+    [
+      character,
+      gameItems,
+      fetchGroupQuestions,
+      foes,
+      questionMatchesTags,
+      beginQuestion,
+      clearPendingSpecialFightTimer,
+      resetBattleConsumedState,
+    ]
   );
 
   const handleSpecialFightComplete = useCallback(
@@ -942,13 +1009,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setUsedQuestionIds(nextUsed);
       }
 
+      const nextPhase2 = result.success ? true : isPhase2;
       if (result.success) {
         // Foe recovers full HP and enters Phase 2!
         if (foe) {
           setFoeHp(foe.maxHp);
         }
         setIsPhase2(true);
-        const speedBonus = currentEncounter?.phase2TimeSpeedPercent || 25;
+        const speedBonus = currentEncounter?.phase2TimeSpeedPercent ?? 25;
         setMsg(`⚡ PHASE 2 AWAKENED! ${foe?.name || 'The foe'} fully restored HP! Question timer is now ${speedBonus}% faster!`);
         playSfx('attack');
       } else {
@@ -972,15 +1040,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       if (questionQueue.length > 0) {
         const [next, ...rest] = questionQueue;
         setQuestionQueue(rest);
-        setCurrentQuestion(next);
-        setTimeLeft(next.timeLimit || 30);
+        beginQuestion(next, { isPhase2: nextPhase2 });
         setIsPaused(false);
       } else {
         // Draw a fresh question from pool, excluding the answered question
         const drawn = await drawRandomQuestion();
         if (drawn && drawn.id !== answeredQuestionId) {
-          setCurrentQuestion(drawn);
-          setTimeLeft(drawn.timeLimit || 30);
+          beginQuestion(drawn, { isPhase2: nextPhase2 });
           setIsPaused(false);
         } else {
           // Fallback: Pick any starter question for this wave whose id is not answeredQuestionId
@@ -1006,8 +1072,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
               usedQuestionIdsRef.current = nextUsed;
               setUsedQuestionIds(nextUsed);
             }
-            setCurrentQuestion(picked);
-            setTimeLeft(picked.timeLimit || 30);
+            beginQuestion(picked, { isPhase2: nextPhase2 });
             setIsPaused(false);
           } else {
             setIsPaused(false);
@@ -1029,6 +1094,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       currentWaveIndex,
       questionMatchesTags,
       handleLoss,
+      isPhase2,
+      beginQuestion,
     ]
   );
 
@@ -1050,49 +1117,44 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [searchParams, encounters, character, handleStartEncounter, mode]);
 
   useEffect(() => {
-    if (mode !== 'battle' || isPaused || !currentQuestion || specialFightActive) {
+    if (mode !== 'battle' || isPaused || currentQuestionKey === 0 || specialFightActive) {
       return;
     }
 
-    // Phase 2 / special encounter timer speed multiplier (ticks faster if speedBonus > 0)
-    const speedBonus = isPhase2 ? (currentEncounter?.phase2TimeSpeedPercent || 25) : 0;
-    const speedMultiplier = 1 + speedBonus / 100;
+    const speedMultiplier = resolveClockSpeedMultiplier(
+      isPhase2,
+      currentEncounter?.phase2TimeSpeedPercent
+    );
     const tickIntervalMs = Math.max(100, Math.round(500 / speedMultiplier));
 
-    const isNewQuestion = currentQuestion.id !== lastQuestionIdRef.current;
-    lastQuestionIdRef.current = currentQuestion.id || null;
-    const startingSeconds = isNewQuestion ? (currentQuestion.timeLimit || 30) : timeLeftRef.current;
-    const startWallTime = Date.now();
-    let hasTimedOut = false;
+    // Resume from wall clock without resetting elapsed time or restarting on unrelated renders.
+    timerStateRef.current = resumeQuestionTimer(
+      timerStateRef.current,
+      Date.now(),
+      speedMultiplier
+    );
 
     const checkTime = () => {
-      if (hasTimedOut) return false;
-      const elapsedRealMs = Date.now() - startWallTime;
-      const elapsedGameSec = (elapsedRealMs * speedMultiplier) / 1000;
-      const remaining = Math.max(0, Math.ceil(startingSeconds - elapsedGameSec));
+      const result = syncQuestionTimer(timerStateRef.current, Date.now());
+      timerStateRef.current = result.state;
+      setTimeLeft((prev) => (prev === result.displaySeconds ? prev : result.displaySeconds));
 
-      setTimeLeft(remaining);
-
-      if (remaining <= 0) {
-        hasTimedOut = true;
-        setTimeout(() => handleAnswer(-1), 0);
+      if (result.justTimedOut) {
+        setTimeout(() => handleAnswerRef.current(-1), 0);
         return false;
       }
-      return true;
+      return !result.state.timedOut && !result.state.answered;
     };
 
     const interval = setInterval(() => {
-      const continueTicking = checkTime();
-      if (!continueTicking) {
+      if (!checkTime()) {
         clearInterval(interval);
       }
     }, tickIntervalMs);
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        // Tab restored: immediately re-sync remaining time without waiting for throttled interval
-        const continueTicking = checkTime();
-        if (!continueTicking) {
+        if (!checkTime()) {
           clearInterval(interval);
         }
       }
@@ -1107,15 +1169,17 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
+      const paused = pauseQuestionTimer(timerStateRef.current, Date.now());
+      timerStateRef.current = paused.state;
+      setTimeLeft((prev) => (prev === paused.displaySeconds ? prev : paused.displaySeconds));
     };
   }, [
     mode,
     isPaused,
-    currentQuestion,
-    handleAnswer,
+    currentQuestionKey,
     isPhase2,
     currentEncounter?.phase2TimeSpeedPercent,
-    specialFightActive
+    specialFightActive,
   ]);
 
   const handleStartBattle = () => setMode('battle');
@@ -1151,8 +1215,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setCharacter((prev) =>
         prev ? { ...prev, hp: playerHp, inventory: finalInventory } : null
       );
-      setConsumedPotionInstanceIds([]);
-      setCombatBuffs(initialCombatBuffs);
+      clearPendingSpecialFightTimer();
+      resetBattleConsumedState();
       setMsg('You successfully escaped!');
       setIsEscaping(true);
       setIsBattleOver(true);
@@ -1171,37 +1235,52 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const usePotion = (item: InventoryItem) => {
     if (!user || !character || !gameItems[item.itemId] || isPaused) return;
 
+    // Synchronous guard against consuming the exact same potion instance twice.
+    if (consumedPotionIdsRef.current.has(item.instanceId)) return;
+
     const potion = gameItems[item.itemId];
     const s = potion.stats || {};
-
-    const hasHeal = !!(s.heal?.flat || s.heal?.mult);
-    const hasBuffs = !!(
-      s.a || s.b || s.c || s.d || s.xBonus || s.damage?.mult || 
-      s.maxHp?.flat || s.maxHp?.mult || s.time?.flat || s.time?.mult
-    );
+    const hasBuffs = itemHasCombatBuffs(potion);
 
     // If potion ONLY heals (no buffs) and HP is already full, block it.
-    // If it has ANY combat buff, allow drinking even when at full HP!
+    // If it has ANY combat buff (e.g. Green Potion + Focus or time consumable), allow drinking at full HP!
     if (!hasBuffs && playerHp >= battleStats.maxHp) {
       setMsg('HP is already full.');
       setTimeout(() => setMsg(''), 2000);
       return;
     }
 
-    const healFlat = s.heal?.flat || 0;
-    const healMult = s.heal?.mult || 0;
-    const healAmount = (healFlat > 0 || healMult > 0)
-      ? Math.round(healFlat + (battleStats.maxHp * (healMult > 1 ? healMult - 1 : healMult)))
-      : (hasBuffs ? 0 : 20);
+    // Mark consumed synchronously before updating React state.
+    consumedPotionIdsRef.current.add(item.instanceId);
 
-    const newHp = Math.min(battleStats.maxHp, playerHp + healAmount);
+    const healAmount = calculatePotionHealAmount(potion, battleStats.maxHp);
+    const maxHpPctBonus = getFactorPercentBonus(s.maxHp?.mult);
+    const nextMaxHp =
+      s.maxHp?.flat || maxHpPctBonus
+        ? calculateEffectiveBattleStats(character, battleInventoryRef.current, gameItems, {
+            a: combatBuffs.a + (s.a || 0),
+            b: combatBuffs.b + (s.b || 0),
+            c: combatBuffs.c + (s.c || 0),
+            d: combatBuffs.d + (s.d || 0),
+            xBonus: combatBuffs.xBonus + (s.xBonus || 0),
+            kBonus: combatBuffs.kBonus + (s.damage?.mult || 0),
+            maxHpFlat: combatBuffs.maxHpFlat + (s.maxHp?.flat || 0),
+            maxHpPctBonus: combatBuffs.maxHpMult + maxHpPctBonus,
+          }).maxHp
+        : battleStats.maxHp;
+
+    const newHp = Math.min(nextMaxHp, playerHp + healAmount);
 
     // Temporary, combat-only state: nothing is written to Firestore or to the
     // persisted character until the battle is consolidated (win/loss).
     setPlayerHp(newHp);
 
-    // Cumulative combat buffs (stacking across multiple potions)
-    if (hasBuffs) {
+    // Cumulative combat stat buffs (Focus D stacks without limit).
+    // Time consumables intentionally apply ONLY to the active question, never combatBuffs.
+    const hasPersistentBattleStats = Boolean(
+      s.a || s.b || s.c || s.d || s.xBonus || s.damage?.mult || s.maxHp?.flat || maxHpPctBonus
+    );
+    if (hasPersistentBattleStats) {
       setCombatBuffs((prev) => ({
         a: prev.a + (s.a || 0),
         b: prev.b + (s.b || 0),
@@ -1209,31 +1288,45 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         d: prev.d + (s.d || 0),
         xBonus: prev.xBonus + (s.xBonus || 0),
         kBonus: prev.kBonus + (s.damage?.mult || 0),
-        timeFlat: prev.timeFlat + (s.time?.flat || 0),
-        timeMult: prev.timeMult + (s.time?.mult || 0),
+        timeFlat: prev.timeFlat,
+        timeMult: prev.timeMult,
         maxHpFlat: prev.maxHpFlat + (s.maxHp?.flat || 0),
-        maxHpMult: prev.maxHpMult + (s.maxHp?.mult || 0),
+        maxHpMult: prev.maxHpMult + maxHpPctBonus,
       }));
-
-      // If potion has time bonus, add directly to current question timer
-      if (s.time?.flat) {
-        setTimeLeft((prev) => prev + (s.time?.flat || 0));
-      }
     }
 
-    setConsumedPotionInstanceIds((prev) => [...prev, item.instanceId]);
+    // Active-question-only time consumable bonus (preserves elapsed time, non-compounding %)
+    let addedTimeSeconds = 0;
+    if (s.time?.flat || s.time?.mult) {
+      const timeResult = applyTimeConsumableToActiveQuestion(
+        timerStateRef.current,
+        { flatSeconds: s.time?.flat, multFactor: s.time?.mult },
+        Date.now()
+      );
+      timerStateRef.current = timeResult.state;
+      addedTimeSeconds = timeResult.addedSeconds;
+      setTimeLeft(timeResult.displaySeconds);
+    }
+
+    setConsumedPotionInstanceIds((prev) =>
+      prev.includes(item.instanceId) ? prev : [...prev, item.instanceId]
+    );
     setShowInventory(false);
 
     // Construct clear summary message of applied buffs and heal
     const buffList: string[] = [];
     if (healAmount > 0) buffList.push(`+${healAmount} HP`);
-    if (s.d) buffList.push(`D ${s.d > 0 ? '+' : ''}${s.d}`);
+    if (s.d) buffList.push(`Focus (D) ${s.d > 0 ? '+' : ''}${s.d}`);
     if (s.c) buffList.push(`C ${s.c > 0 ? '+' : ''}${s.c}`);
     if (s.b) buffList.push(`B ${s.b > 0 ? '+' : ''}${s.b}`);
     if (s.a) buffList.push(`A ${s.a > 0 ? '+' : ''}${s.a}`);
-    if (s.xBonus) buffList.push(`X +${s.xBonus}`);
-    if (s.damage?.mult) buffList.push(`DMG +${Math.round(s.damage.mult * 100)}%`);
-    if (s.time?.flat) buffList.push(`+${s.time.flat}s Time`);
+    if (s.xBonus) buffList.push(`Difficulty (x) +${s.xBonus}`);
+    if (s.damage?.mult) buffList.push(`Damage (k) +${Math.round(s.damage.mult * 100)}%`);
+    if (s.maxHp?.flat) buffList.push(`+${s.maxHp.flat} Max HP`);
+    if (maxHpPctBonus) buffList.push(`+${Math.round(maxHpPctBonus * 100)}% Max HP`);
+    if (addedTimeSeconds !== 0) {
+      buffList.push(`${addedTimeSeconds > 0 ? '+' : ''}${addedTimeSeconds}s Question Time`);
+    }
 
     const summary = buffList.length > 0 ? buffList.join(', ') : 'Restored health';
     setMsg(`🧪 Drank ${potion.name}! (${summary})`);

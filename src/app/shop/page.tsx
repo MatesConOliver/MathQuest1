@@ -14,6 +14,8 @@ import Link from "next/link";
 import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
 import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
+import { canBuyItem, canRepairItem, canSellItem } from "@/lib/itemPolicy";
+import { formatItemStatEntries, isBrokenWeaponInstance, isWeaponItem } from "@/lib/gameStats";
 
 type ShopTab = 'buy' | 'sell' | 'repair';
 
@@ -121,9 +123,9 @@ function ShopContent() {
       const shopItems: GameItem[] = [];
 
       itemsSnap.forEach((d) => {
-        const itemData = d.data() as GameItem;
+        const itemData = { ...(d.data() as GameItem), id: (d.data() as GameItem).id || d.id };
         map[itemData.id] = itemData;
-        if (itemData.inShop !== false) {
+        if (itemData.inShop !== false && canBuyItem(itemData).allowed) {
           shopItems.push(itemData);
         }
       });
@@ -158,23 +160,8 @@ function ShopContent() {
   }, [character?.inventory]);
 
   // Weapon & Durability Helpers
-  const isWeapon = (def?: GameItem, inv?: InventoryItem) => {
-    if (!def && !inv) return false;
-    return (
-      (inv?.maxDurability !== undefined && inv.maxDurability > 0) ||
-      (def?.maxDurability !== undefined && def.maxDurability > 0) ||
-      def?.slot === 'mainHand' ||
-      def?.slot === 'offHand' ||
-      def?.type === 'weapon'
-    );
-  };
-
-  const isBroken = (inv: InventoryItem, def?: GameItem) => {
-    const isWep = isWeapon(def, inv);
-    const maxDur = inv.maxDurability ?? def?.maxDurability ?? 0;
-    const curDur = inv.durability ?? maxDur;
-    return isWep && maxDur > 0 && curDur <= 0;
-  };
+  const isWeapon = (def?: GameItem, inv?: InventoryItem) => isWeaponItem(def, inv);
+  const isBroken = (inv: InventoryItem, def?: GameItem) => isBrokenWeaponInstance(inv, def);
 
   // Pricing Formulas
   // Normal sell: 50% original price
@@ -193,27 +180,19 @@ function ShopContent() {
     return Math.max(1, Math.ceil(basePrice * 0.5));
   };
 
-  const isAchievementLogItem = (inv: InventoryItem, def?: GameItem) => {
-    return (
-      inv.itemId === 'achievement_log' ||
-      def?.id === 'achievement_log' ||
-      def?.name?.toLowerCase() === 'achievement log'
-    );
-  };
-
-  // Sellable list: all inventory items EXCEPT non-sellable Achievement Log
+  // Sellable list: all inventory items EXCEPT admin-protected items & Achievement Log
   const sellableList = useMemo(() => {
     return inventoryList.filter(inv => {
       const def = allItemsMap[inv.itemId];
-      return !isAchievementLogItem(inv, def);
+      return canSellItem(inv, def).allowed;
     });
   }, [inventoryList, allItemsMap]);
 
-  // Repairable list (weapons and items with durability)
+  // Repairable list (weapons and items with durability, excluding admin-protected items)
   const repairableList = useMemo(() => {
     return inventoryList.filter(inv => {
       const def = allItemsMap[inv.itemId];
-      return isWeapon(def, inv);
+      return isWeapon(def, inv) && canRepairItem(inv, def).allowed;
     });
   }, [inventoryList, allItemsMap]);
 
@@ -258,39 +237,22 @@ function ShopContent() {
     return null;
   };
 
-  // Stat summary helper
-  const getItemStats = (item: GameItem) => {
-    const s = item.stats || {};
-    const list: { label: string; value: string }[] = [];
-
-    if (s.a) list.push({ label: 'Stat A (Cubic)', value: `+${s.a}` });
-    if (s.b) list.push({ label: 'Stat B (Quad)', value: `+${s.b}` });
-    if (s.c) list.push({ label: 'Stat C (Linear)', value: `+${s.c}` });
-    if (s.d) list.push({ label: 'Stat D (Flat)', value: `+${s.d}` });
-    if (s.xBonus) list.push({ label: 'Variable Bonus', value: `X +${s.xBonus}` });
-    if (s.damage?.mult) list.push({ label: 'Damage Bonus', value: `${s.damage.mult > 0 ? '+' : ''}${Math.round(s.damage.mult * 100)}%` });
-    if (s.heal?.flat || s.heal?.mult) {
-      const val = [s.heal?.flat ? `+${s.heal.flat} HP` : '', s.heal?.mult ? `(+${Math.round(s.heal.mult * 100)}%)` : ''].filter(Boolean).join(' ');
-      list.push({ label: 'Health Restoration', value: val });
-    }
-    if (s.maxHp?.flat || s.maxHp?.mult) {
-      const val = [s.maxHp?.flat ? `+${s.maxHp.flat}` : '', s.maxHp?.mult ? `(+${Math.round(s.maxHp.mult * 100)}%)` : ''].filter(Boolean).join(' ');
-      list.push({ label: 'Max Health', value: `${val} HP` });
-    }
-    if (s.time?.flat || s.time?.mult) {
-      const val = [s.time?.flat ? `+${s.time.flat}s` : '', s.time?.mult ? `(+${Math.round((s.time.mult > 1 ? s.time.mult - 1 : s.time.mult) * 100)}%)` : ''].filter(Boolean).join(' ');
-      list.push({ label: 'Question Timer', value: val });
-    }
-    if ((item.slot === 'mainHand' || item.slot === 'offHand' || item.type === 'weapon') && item.maxDurability) {
-      list.push({ label: 'Max Durability', value: `${item.maxDurability} uses` });
-    }
-
-    return list;
-  };
+  // Stat summary helper (shared consistent labels & correct factor percentage display)
+  const getItemStats = (item: GameItem) =>
+    formatItemStatEntries(item, { isConsumable: item.type === 'potion' }).map((entry) => ({
+      label: entry.label,
+      value: entry.value,
+    }));
 
   // BUY ACTION
   const handleBuy = async (item: GameItem) => {
     if (!user || !character) return;
+    const buyPolicy = canBuyItem(item);
+    if (!buyPolicy.allowed) {
+      setMsg(buyPolicy.reason || "This item cannot be purchased.");
+      setTimeout(() => setMsg(""), 2200);
+      return;
+    }
     if (character.gold < item.price) {
       setMsg("Insufficient gold");
       setTimeout(() => setMsg(""), 2200);
@@ -337,8 +299,9 @@ function ShopContent() {
     if (!user || !character) return;
     const def = allItemsMap[invItem.itemId];
 
-    if (isAchievementLogItem(invItem, def)) {
-      setMsg("The Achievement Log cannot be sold!");
+    const sellPolicy = canSellItem(invItem, def);
+    if (!sellPolicy.allowed) {
+      setMsg(sellPolicy.reason || "This item cannot be sold!");
       setTimeout(() => setMsg(""), 2200);
       return;
     }
@@ -387,10 +350,16 @@ function ShopContent() {
     }
   };
 
-  // REPAIR ACTION (50% original price, cannot repair 0 durability broken weapons)
+  // REPAIR ACTION (50% original price, cannot repair 0 durability broken weapons or protected items)
   const handleRepair = async (invItem: InventoryItem) => {
     if (!user || !character) return;
     const def = allItemsMap[invItem.itemId];
+    const repairPolicy = canRepairItem(invItem, def);
+    if (!repairPolicy.allowed) {
+      setMsg(repairPolicy.reason || "This item cannot be repaired.");
+      setTimeout(() => setMsg(""), 2500);
+      return;
+    }
     const broken = isBroken(invItem, def);
 
     if (broken) {

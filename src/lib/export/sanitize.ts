@@ -222,6 +222,98 @@ function sanitizeQueryString(rawQuery: string): string {
 }
 
 /**
+ * Scans free text for embedded Markdown images `![alt](url)` (supporting
+ * `<url>`, balanced parentheses, and optional titles) and sanitizes every
+ * image reference without disturbing LaTeX, math parentheses, normal links
+ * `[label](url)`, or line breaks.
+ */
+export function sanitizeMarkdownImages(
+  raw: string,
+  includeImageReferences = true
+): { text: string; imageRefs: string[]; hasMarkdownImage: boolean } {
+  if (!raw || !raw.includes('![')) {
+    return { text: raw, imageRefs: [], hasMarkdownImage: false };
+  }
+
+  let out = '';
+  let i = 0;
+  const imageRefs: string[] = [];
+  let hasMarkdownImage = false;
+
+  while (i < raw.length) {
+    const start = raw.indexOf('![', i);
+    if (start === -1) {
+      out += raw.slice(i);
+      break;
+    }
+
+    out += raw.slice(i, start);
+    const altEnd = raw.indexOf(']', start + 2);
+    if (altEnd === -1 || raw[altEnd + 1] !== '(') {
+      out += raw.slice(start, start + 2);
+      i = start + 2;
+      continue;
+    }
+
+    const alt = raw.slice(start + 2, altEnd);
+    let cursor = altEnd + 2;
+    let depth = 1;
+    while (cursor < raw.length && depth > 0) {
+      const ch = raw[cursor];
+      if (ch === '\\' && cursor + 1 < raw.length) {
+        cursor += 2;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      cursor++;
+    }
+
+    if (depth !== 0) {
+      out += raw.slice(start, altEnd + 2);
+      i = altEnd + 2;
+      continue;
+    }
+
+    hasMarkdownImage = true;
+    const inner = raw.slice(altEnd + 2, cursor - 1).trim();
+    let urlPart = inner;
+    let titlePart = '';
+
+    if (inner.startsWith('<')) {
+      const closeAngle = inner.indexOf('>');
+      if (closeAngle !== -1) {
+        urlPart = inner.slice(1, closeAngle).trim();
+        titlePart = inner.slice(closeAngle + 1).trim();
+      }
+    } else {
+      const spaceMatch = inner.match(/^(\S+)(\s+["'][\s\S]*["'])$/);
+      if (spaceMatch) {
+        urlPart = spaceMatch[1];
+        titlePart = spaceMatch[2].trim();
+      }
+    }
+
+    if (includeImageReferences) {
+      const safeRef = sanitizeAssetRef(urlPart) || '[IMAGE_OMITTED]';
+      imageRefs.push(safeRef);
+      out += `![${alt}](${safeRef}${titlePart ? ` ${titlePart}` : ''})`;
+    } else {
+      out += alt ? `[Image omitted: ${alt}]` : '[Image omitted]';
+    }
+
+    i = cursor;
+  }
+
+  return { text: out, imageRefs, hasMarkdownImage };
+}
+
+function readSanitizedText(value: unknown): string | null | undefined {
+  const str = readOptionalString(value);
+  return typeof str === 'string' ? sanitizeMarkdownImages(str, true).text : str;
+}
+
+/**
  * Strips keys whose value is strictly `undefined`, preserving `null`, `0`,
  * `false`, empty strings, and negative numbers.
  */
@@ -402,7 +494,7 @@ export function sanitizeItemRecord(entry: RawDocumentEntry): ExportItemRecord {
     documentId: entry.id,
     itemId: readOptionalString(d.id),
     name: readOptionalString(d.name),
-    description: readOptionalString(d.description),
+    description: readSanitizedText(d.description),
     type: readOptionalString(d.type),
     slot: readOptionalString(d.slot),
     price: readExactNumber(d.price),
@@ -439,7 +531,7 @@ export function sanitizeLocations(entries: RawDocumentEntry[]): {
       omitUndefined({
         documentId: entry.id,
         name: String(d.name),
-        description: readOptionalString(d.description),
+        description: readSanitizedText(d.description),
         order: d.order as number,
         assignedTags,
         pathColor: readOptionalString(d.pathColor),
@@ -470,8 +562,8 @@ export function sanitizeSubAreaBase(entry: RawDocumentEntry): Omit<ExportSubArea
   return omitUndefined({
     documentId: entry.id,
     name: typeof d.name === 'string' ? d.name : entry.id,
-    description: readOptionalString(d.description),
-    customDescription: readOptionalString(d.customDescription),
+    description: readSanitizedText(d.description),
+    customDescription: readSanitizedText(d.customDescription),
     order: readExactNumber(d.order),
     locationId: readOptionalString(d.locationId),
     nodeType: readOptionalString(d.nodeType),
@@ -494,7 +586,7 @@ export function sanitizeFoeRecord(entry: RawDocumentEntry): ExportFoeRecord {
   return omitUndefined({
     documentId: entry.id,
     name: typeof d.name === 'string' ? d.name : entry.id,
-    description: readOptionalString(d.description),
+    description: readSanitizedText(d.description),
     emoji: readOptionalString(d.emoji),
     maxHp: readExactNumber(d.maxHp),
     attackDamage: readExactNumber(d.attackDamage),
@@ -559,8 +651,8 @@ export function sanitizeEncounterRecord(
     documentId: entry.id,
     title: resolved.title,
     rawTitle: readOptionalString(d.title),
-    description: resolved.description || readOptionalString(d.description),
-    rawDescription: readOptionalString(d.description),
+    description: readSanitizedText(resolved.description || readOptionalString(d.description)),
+    rawDescription: readSanitizedText(d.description),
     order: readExactNumber(d.order),
     encounterType: d.encounterType === 'shop' ? 'shop' : typeof d.encounterType === 'string' ? d.encounterType : 'battle',
     locationId,
@@ -594,7 +686,7 @@ export function sanitizeEncounterRecord(
     specialFightId: readOptionalString(d.specialFightId),
     phase2TimeSpeedPercent: readExactNumber(d.phase2TimeSpeedPercent),
     shopItemIds: shopItemIds && shopItemIds.length > 0 ? shopItemIds : undefined,
-    shopGreeting: readOptionalString(d.shopGreeting),
+    shopGreeting: readSanitizedText(d.shopGreeting),
     imageRef: sanitizeAssetRef(resolved.imageUrl || d.imageUrl),
     emoji: readOptionalString(resolved.emoji || d.emoji),
   } as ExportEncounterRecord & Record<string, unknown>);
@@ -620,7 +712,7 @@ export function sanitizeStoryRecord(entry: RawDocumentEntry): ExportStoryRecord 
       id: typeof s.id === 'string' ? s.id : `scene_${idx + 1}`,
       speakerName: readOptionalString(s.speakerName),
       speakerSpriteRef: sanitizeAssetRef(s.speakerSprite),
-      text: typeof s.text === 'string' ? s.text : '',
+      text: typeof s.text === 'string' ? sanitizeMarkdownImages(s.text, true).text : '',
       backgroundRef: sanitizeAssetRef(s.backgroundUrl),
       musicRef: sanitizeAssetRef(s.musicUrl),
       videoRef: sanitizeAssetRef(s.videoUrl),

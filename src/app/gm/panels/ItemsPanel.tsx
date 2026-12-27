@@ -414,13 +414,13 @@ export function ItemsPanel() {
               <div className="grid grid-cols-2 gap-4 bg-red-50 dark:bg-red-900/20 p-4 rounded-xl border border-red-100 dark:border-red-900/50">
                  <div>
                    <label className="text-[10px] font-bold text-red-800 dark:text-red-300 uppercase">Global Multiplier (k)</label>
-                   <input type="number" step="0.01" className="input text-xs dark:bg-gray-800" placeholder="x1.0" value={dmgMult} onChange={(e:any) => setDmgMult(e.target.value)} />
-                   <p className="text-[9px] text-gray-700 dark:text-gray-300 mt-1">Multiplies FINAL damage.</p>
+                   <input type="number" step="0.01" className="input text-xs dark:bg-gray-800" placeholder="e.g. 0.2" value={dmgMult} onChange={(e:any) => setDmgMult(e.target.value)} />
+                   <p className="text-[9px] text-gray-700 dark:text-gray-300 mt-1">Added to k (1 + value) in combat. Legacy format — verify before changing existing items.</p>
                  </div>
                  <div>
-                   <label className="text-[10px] font-bold text-red-800 dark:text-red-300 uppercase">Difficulty Bonus (x)</label>
+                   <label className="text-[10px] font-bold text-red-800 dark:text-red-300 uppercase">Difficulty / Damage Bonus (x)</label>
                    <input type="number" className="input text-xs dark:bg-gray-800" placeholder="+0" value={valX} onChange={(e:any) => setValX(e.target.value)} />
-                   <p className="text-[9px] text-gray-700 dark:text-gray-300 mt-1">Adds to difficulty &apos;x&apos; before calc.</p>
+                   <p className="text-[9px] text-gray-700 dark:text-gray-300 mt-1">Adds to damage variable &apos;x&apos; only (does not change Question Time).</p>
                  </div>
               </div>
     
@@ -431,8 +431,9 @@ export function ItemsPanel() {
                   <div className="text-xs font-bold text-green-800 dark:text-green-300 uppercase mb-2">Max HP</div>
                   <div className="flex gap-2">
                     <input type="number" className="input text-xs dark:bg-gray-800 dark:border-green-900/50" placeholder="Flat" value={maxHpFlat} onChange={(e: any) => setMaxHpFlat(e.target.value)} />
-                    <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-green-900/50" placeholder="Mult" value={maxHpMult} onChange={(e: any) => setMaxHpMult(e.target.value)} />
+                    <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-green-900/50" placeholder="Factor (1.05)" value={maxHpMult} onChange={(e: any) => setMaxHpMult(e.target.value)} />
                   </div>
+                  <p className="text-[8px] text-gray-700 dark:text-gray-300 mt-1">Factor: 1.05 = +5% (not 0.05). Bonuses add together.</p>
                 </div>
     
                 {/* 🟢 HEALING BOX */}
@@ -440,18 +441,19 @@ export function ItemsPanel() {
                   <div className="text-xs font-bold text-pink-800 dark:text-pink-300 uppercase mb-2">Heal Power</div>
                   <div className="flex gap-2">
                     <input type="number" className="input text-xs dark:bg-gray-800 dark:border-pink-900/50" placeholder="Flat" value={healFlat} onChange={(e: any) => setHealFlat(e.target.value)} />
-                    <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-pink-900/50" placeholder="% (0.5)" value={healMult} onChange={(e: any) => setHealMult(e.target.value)} />
+                    <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-pink-900/50" placeholder="Ratio (0.25)" value={healMult} onChange={(e: any) => setHealMult(e.target.value)} />
                   </div>
-                  <p className="text-[8px] text-gray-700 dark:text-gray-300 mt-1">Use 0.5 for 50% Max HP</p>
+                  <p className="text-[8px] text-gray-700 dark:text-gray-300 mt-1">Fraction: 0.1 = 10%, 0.25 = 25% of effective Max HP.</p>
                 </div>
     
                 {/* 🟢 TIME BOX */}
                 <div className="p-3 bg-purple-50 dark:bg-purple-900/20 rounded-xl border border-purple-100 dark:border-purple-900/50">
-                  <div className="text-xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-2">Time Bonus</div>
+                  <div className="text-xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-2">Question Time</div>
                   <div className="flex gap-2">
                      <input type="number" className="input text-xs dark:bg-gray-800 dark:border-purple-900/50" placeholder="Flat (+s)" value={timeFlat} onChange={(e: any) => setTimeFlat(e.target.value)} />
-                     <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-purple-900/50" placeholder="Mult (x)" value={timeMult} onChange={(e: any) => setTimeMult(e.target.value)} />
+                     <input type="number" step="0.01" className="input text-xs dark:bg-gray-800 dark:border-purple-900/50" placeholder="Factor (1.1)" value={timeMult} onChange={(e: any) => setTimeMult(e.target.value)} />
                   </div>
+                  <p className="text-[8px] text-gray-700 dark:text-gray-300 mt-1">Factor: 1.1 = +10% Question Time (not 0.1). Independent of damage x.</p>
                 </div>
     
               </div>
