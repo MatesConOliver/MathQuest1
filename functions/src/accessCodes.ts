@@ -715,6 +715,57 @@ export async function createInitialCharacterIfMissingCore(params: {
   });
 }
 
+export interface UpdateCharacterNameCoreResult {
+  ok: boolean;
+  status: 'updated' | 'invalid-name' | 'missing-character' | 'stale-run';
+}
+
+/**
+ * Atomically updates `characters/{uid}.name` only if the character still exists
+ * and matches `expectedRunId`. Rejects omitted `expectedRunId` against versioned
+ * characters carrying a server-managed `runId`, while keeping legacy compatibility
+ * when both character and request have no `runId`.
+ */
+export async function updateCharacterNameCore(params: {
+  store: AccessCodeStoreAdapter;
+  uid: string;
+  name: unknown;
+  expectedRunId?: unknown;
+}): Promise<UpdateCharacterNameCoreResult> {
+  const { store, uid, name } = params;
+  if (!name || typeof name !== 'string' || name.trim().length === 0 || name.length > 50) {
+    return { ok: false, status: 'invalid-name' };
+  }
+
+  const trimmedName = name.trim();
+  const hasExpectedRunId = params.expectedRunId !== undefined;
+  const expectedRunId = hasExpectedRunId ? normalizeRunId(params.expectedRunId) : undefined;
+  const charRef = store.doc(`characters/${uid}`);
+
+  return store.runTransaction(async (tx) => {
+    const charSnap = await tx.get(charRef);
+    if (!charSnap.exists) {
+      return { ok: false, status: 'missing-character' } as const;
+    }
+
+    const charRunId = normalizeRunId(charSnap.data()?.runId);
+    if (hasExpectedRunId) {
+      if (charRunId !== expectedRunId) {
+        return { ok: false, status: 'stale-run' } as const;
+      }
+    } else if (charRunId !== null) {
+      return { ok: false, status: 'stale-run' } as const;
+    }
+
+    tx.update(charRef, {
+      name: trimmedName,
+      updatedAt: store.serverTimestamp(),
+    });
+
+    return { ok: true, status: 'updated' } as const;
+  });
+}
+
 export interface CleanupStaleRunOptions {
   /**
    * The exact runId replaced by this New Game transition (`null` for legacy -> versioned).

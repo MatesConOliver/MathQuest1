@@ -27,6 +27,7 @@ import {
   withTimeout,
 } from '@/lib/characterRun';
 import { isEncounterReachable } from '@/lib/unlock';
+import { hasPendingProgression, isSameStoryOrigin, StoryOrigin } from '@/lib/progression';
 
 export function useGameData(user: User | null) {
   const [character, setCharacter] = useState<Character | null>(null);
@@ -36,6 +37,7 @@ export function useGameData(user: User | null) {
   const [subAreas, setSubAreas] = useState<Record<string, SubArea>>({});
   const [locations, setLocations] = useState<Record<string, GameLocation>>({});
   const [activeStory, setActiveStory] = useState<StoryEvent | null>(null);
+  const [activeStoryOrigin, setActiveStoryOrigin] = useState<StoryOrigin | null>(null);
   const [msg, setMsg] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -44,9 +46,10 @@ export function useGameData(user: User | null) {
   const router = useRouter();
 
   const generationRef = useRef(0);
+  const storySessionGenRef = useRef(0);
   const activeUidRef = useRef<string | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
-  const activeStoryOriginRef = useRef<{ uid: string; runId: string | null } | null>(null);
+  const activeStoryOriginRef = useRef<StoryOrigin | null>(null);
 
   useEffect(() => {
     activeRunIdRef.current = normalizeRunId(character?.runId);
@@ -59,11 +62,13 @@ export function useGameData(user: User | null) {
   useEffect(() => {
     if (!user) {
       generationRef.current += 1;
+      storySessionGenRef.current += 1;
       activeUidRef.current = null;
       activeRunIdRef.current = null;
       activeStoryOriginRef.current = null;
       setCharacter(null);
       setActiveStory(null);
+      setActiveStoryOrigin(null);
       return;
     }
 
@@ -81,7 +86,9 @@ export function useGameData(user: User | null) {
       setIsLoading(true);
       setLoadError(false);
       setAccessGrantsUnavailable(false);
+      storySessionGenRef.current += 1;
       setActiveStory(null);
+      setActiveStoryOrigin(null);
       activeStoryOriginRef.current = null;
       setMsg('');
 
@@ -116,6 +123,14 @@ export function useGameData(user: User | null) {
           setCharacter(null);
           activeRunIdRef.current = null;
           router.replace('/login');
+          return;
+        }
+
+        // Enforce mandatory progression stories before allowing direct /play battles.
+        if (hasPendingProgression(charData)) {
+          setCharacter(null);
+          setEncounters([]);
+          router.replace('/map');
           return;
         }
 
@@ -209,7 +224,10 @@ export function useGameData(user: User | null) {
           .then((storyEvent) => {
             if (!isStillCurrent() || activeRunIdRef.current !== loadedRunId) return;
             if (storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
-              activeStoryOriginRef.current = { uid: user.uid, runId: loadedRunId };
+              const origin: StoryOrigin = { uid: user.uid, runId: loadedRunId };
+              storySessionGenRef.current += 1;
+              activeStoryOriginRef.current = origin;
+              setActiveStoryOrigin(origin);
               setActiveStory(storyEvent);
             }
           })
@@ -246,38 +264,42 @@ export function useGameData(user: User | null) {
     if (!user || !activeStory) return;
     const storyId = activeStory.id;
     const origin = activeStoryOriginRef.current;
-    const expectedUid = origin?.uid ?? user.uid;
-    const expectedRunId = origin ? origin.runId : normalizeRunId(character?.runId);
+    const sessionGen = storySessionGenRef.current;
 
-    if (expectedUid !== user.uid) {
-      setActiveStory(null);
-      activeStoryOriginRef.current = null;
+    if (!origin || !isSameStoryOrigin(origin, user.uid, activeRunIdRef.current)) {
+      if (storySessionGenRef.current === sessionGen) {
+        setActiveStory(null);
+        setActiveStoryOrigin(null);
+        activeStoryOriginRef.current = null;
+      }
       return;
     }
 
     try {
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
+      await updateCharacterIfRunMatches(user.uid, origin.runId, {
         completedStoryEvents: arrayUnion(storyId),
       });
-      if (activeUidRef.current === user.uid && activeRunIdRef.current === expectedRunId) {
+      if (
+        storySessionGenRef.current === sessionGen &&
+        isSameStoryOrigin(origin, activeUidRef.current, activeRunIdRef.current)
+      ) {
         setCharacter((prev) => {
-          if (!prev || normalizeRunId(prev.runId) !== expectedRunId) return prev;
+          if (!prev || normalizeRunId(prev.runId) !== origin.runId) return prev;
           const prevEvents = prev.completedStoryEvents || [];
           if (prevEvents.includes(storyId)) return prev;
           return { ...prev, completedStoryEvents: [...prevEvents, storyId] };
         });
       }
-      setActiveStory(null);
-      activeStoryOriginRef.current = null;
     } catch (error) {
-      if (isStaleRunError(error)) {
-        setActiveStory(null);
-        activeStoryOriginRef.current = null;
-        return;
+      if (!isStaleRunError(error)) {
+        console.error("Failed to update completed stories: ", error);
       }
-      console.error("Failed to update completed stories: ", error);
-      setActiveStory(null);
-      activeStoryOriginRef.current = null;
+    } finally {
+      if (storySessionGenRef.current === sessionGen) {
+        setActiveStory(null);
+        setActiveStoryOrigin(null);
+        activeStoryOriginRef.current = null;
+      }
     }
   };
 
@@ -290,6 +312,7 @@ export function useGameData(user: User | null) {
     subAreas,
     locations,
     activeStory,
+    activeStoryOrigin,
     msg,
     setMsg,
     isLoading,

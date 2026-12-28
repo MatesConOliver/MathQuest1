@@ -20,6 +20,7 @@ import {
   redeemAccessCodeCore,
   resetCharacterRunCore,
   setAccessCodeStatusCore,
+  updateCharacterNameCore,
 } from "./accessCodes";
 
 // Initialize Firebase Admin SDK
@@ -609,7 +610,7 @@ export const newGame = https.onRequest((req, res) => {
   });
 });
 
-// Updates a character's name
+// Updates a character's name atomically scoped to the originating runId
 export const updateCharacterName = https.onRequest((req, res) => {
   corsHandler(req, res, () => {
     if (req.method === 'OPTIONS') {
@@ -617,20 +618,33 @@ export const updateCharacterName = https.onRequest((req, res) => {
       return;
     }
     authenticate(req, res, async () => {
-      const uid = (req as any).user.uid;
-      const { name } = req.body;
-
-      if (!name || typeof name !== 'string' || name.trim().length === 0 || name.length > 50) {
-        res.status(400).send({ error: "Invalid name provided." });
-        return;
-      }
+      const uid = (req as any).user.uid as string;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
 
       try {
-        await db.collection("characters").doc(uid).update({
-          name: name,
-          updatedAt: FieldValue.serverTimestamp()
+        const result = await updateCharacterNameCore({
+          store: firestoreAccessCodeStore,
+          uid,
+          name: body.name,
+          ...(Object.prototype.hasOwnProperty.call(body, 'expectedRunId')
+            ? { expectedRunId: body.expectedRunId }
+            : {}),
         });
-        res.status(200).send({ success: true });
+
+        if (result.status === 'invalid-name') {
+          res.status(400).send({ error: "Invalid name provided.", status: result.status });
+          return;
+        }
+        if (result.status === 'missing-character') {
+          res.status(404).send({ error: "Character not found.", status: result.status });
+          return;
+        }
+        if (result.status === 'stale-run') {
+          res.status(409).send({ error: "Your adventure has changed.", status: result.status });
+          return;
+        }
+
+        res.status(200).send({ success: true, status: result.status });
       } catch (error) {
         console.error("Error updating character name:", error);
         res.status(500).send({ error: "An error occurred." });

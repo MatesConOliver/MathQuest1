@@ -28,6 +28,7 @@ import {
   parseAccessGrantDoc,
 } from "@/lib/accessCodes";
 import { isEncounterReachable, isValidShopEncounter } from "@/lib/unlock";
+import { hasPendingProgression } from "@/lib/progression";
 import {
   applyItemRepairToInstance,
   createInventoryItemInstance,
@@ -172,6 +173,11 @@ function ShopContent() {
       if (!loadedChar) {
         setShopStatus('denied');
         setLoading(false);
+        return;
+      }
+      // Enforce mandatory progression stories before allowing direct /shop entry.
+      if (hasPendingProgression(loadedChar)) {
+        router.replace('/map');
         return;
       }
       if (

@@ -26,6 +26,7 @@ export default function PlayClient() {
     foes,
     subAreas,
     activeStory,
+    activeStoryOrigin,
     msg: gameDataMsg,
     setMsg,
     isLoading: isGameDataLoading,
@@ -35,6 +36,7 @@ export default function PlayClient() {
     getSubArea,
     getLocation,
     completeStory,
+    setActiveStory,
   } = useGameData(user);
 
   const battle = useBattle({
@@ -82,7 +84,17 @@ export default function PlayClient() {
   }
 
   if (activeStory && battle.mode === 'lobby') {
-    return <StoryPlayer story={activeStory} onComplete={completeStory} />;
+    return (
+      <StoryPlayer
+        story={activeStory}
+        origin={activeStoryOrigin}
+        onComplete={completeStory}
+        onStaleRun={() => {
+          setActiveStory(null);
+          retryLoad();
+        }}
+      />
+    );
   }
   
   const currentSubArea = battle.currentEncounter ? getSubArea(battle.currentEncounter.subAreaId) : null;

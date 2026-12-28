@@ -62,7 +62,6 @@ export const callApi = async <T>(
     throw new Error("Authentication required to call API.");
   }
 
-  const token = await getIdToken(user);
   const url = `https://${getFirebaseRegion()}-${getProjectId()}.cloudfunctions.net/${functionName}`;
 
   const controller = new AbortController();
@@ -81,6 +80,26 @@ export const callApi = async <T>(
     }
   }
 
+  let abortReject: ((err: unknown) => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    abortReject = reject;
+  });
+
+  const onInternalAbort = () => {
+    if (abortReject) {
+      abortReject(
+        timedOut
+          ? new TimeoutError(`API ${functionName}`, options?.timeoutMs ?? 0)
+          : controller.signal.reason || new DOMException('The operation was aborted.', 'AbortError')
+      );
+    }
+  };
+  if (controller.signal.aborted) {
+    onInternalAbort();
+  } else {
+    controller.signal.addEventListener('abort', onInternalAbort, { once: true });
+  }
+
   if (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0) {
     timeoutId = setTimeout(() => {
       timedOut = true;
@@ -89,6 +108,9 @@ export const callApi = async <T>(
   }
 
   try {
+    // Bound token retrieval under the exact same timeout/abort signal as the HTTP request.
+    const token = await Promise.race([getIdToken(user), abortPromise]);
+
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -101,7 +123,11 @@ export const callApi = async <T>(
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`API call to ${functionName} failed with status ${response.status}: ${errorText}`);
+      const err = new Error(
+        `API call to ${functionName} failed with status ${response.status}: ${errorText}`
+      ) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
     }
 
     // Handle functions that might return no content (e.g., on a successful deletion)
@@ -119,6 +145,7 @@ export const callApi = async <T>(
     if (timeoutId !== null) {
       clearTimeout(timeoutId);
     }
+    controller.signal.removeEventListener('abort', onInternalAbort);
     if (options?.signal) {
       options.signal.removeEventListener('abort', onExternalAbort);
     }

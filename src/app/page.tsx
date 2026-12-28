@@ -18,6 +18,12 @@ import { LoadingScreen } from "@/components/LoadingScreen";
 import { GameIcon } from "@/components/GameIcon";
 import { Character, StoryEvent } from "@/types/game";
 import { recalculateAllPkmCodes, ensureAchievementLogItem, isValidPkmId, getMissingLevelMilestoneAchievements } from "@/lib/pkm";
+import {
+  hasPendingProgression,
+  isSameStoryOrigin,
+  shouldInvalidateStoryOrigin,
+  StoryOrigin,
+} from "@/lib/progression";
 
 export default function HomePage() {
   const router = useRouter();
@@ -27,6 +33,7 @@ export default function HomePage() {
   const [isStoryBootstrapping, setIsStoryBootstrapping] = useState(false);
   const [mapStoryError, setMapStoryError] = useState("");
   const [storyToPlay, setStoryToPlay] = useState<StoryEvent | null>(null);
+  const [activeStoryOrigin, setActiveStoryOrigin] = useState<StoryOrigin | null>(null);
   const [isGM, setIsGM] = useState(false);
   const [isCreatingNewGame, setIsCreatingNewGame] = useState(false);
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
@@ -47,14 +54,26 @@ export default function HomePage() {
   const charUnsub = useRef<Unsubscribe | null>(null);
   const storyToPlayRef = useRef(storyToPlay);
   storyToPlayRef.current = storyToPlay;
-  // Firestore can emit a burst of snapshot updates around character creation/new-game resets.
-  // Keep a generation token so stale async story fetches cannot overwrite the active boot flow.
+  // Monotonic generation tokens prevent stale async story fetches or finally blocks
+  // from closing/overwriting a story belonging to a newer run or user.
   const storyBootstrapGenerationRef = useRef(0);
+  const storySessionGenRef = useRef(0);
   const storyBootstrapInFlightRef = useRef(false);
-  const activeRunIdRef = useRef<string | null>(null);
-  const activeStoryRunIdRef = useRef<string | null>(null);
+  const activeCharOriginRef = useRef<StoryOrigin | null>(null);
+  const activeStoryOriginRef = useRef<StoryOrigin | null>(null);
 
-  const bootInitialStory = useCallback(async (charData: Character) => {
+  const clearActiveStory = useCallback(() => {
+    storyBootstrapGenerationRef.current += 1;
+    storySessionGenRef.current += 1;
+    storyBootstrapInFlightRef.current = false;
+    storyToPlayRef.current = null;
+    activeStoryOriginRef.current = null;
+    setIsStoryBootstrapping(false);
+    setStoryToPlay(null);
+    setActiveStoryOrigin(null);
+  }, []);
+
+  const bootInitialStory = useCallback(async (charData: Character, origin: StoryOrigin) => {
     const needsLoginStory = !charData.completedStoryEvents || charData.completedStoryEvents.length === 0;
 
     if (!needsLoginStory || storyToPlayRef.current || storyBootstrapInFlightRef.current) {
@@ -65,7 +84,6 @@ export default function HomePage() {
       return;
     }
 
-    const originRunId = normalizeRunId(charData.runId);
     const generation = ++storyBootstrapGenerationRef.current;
     storyBootstrapInFlightRef.current = true;
     setIsStoryBootstrapping(true);
@@ -79,14 +97,16 @@ export default function HomePage() {
       );
       if (
         generation !== storyBootstrapGenerationRef.current ||
-        activeRunIdRef.current !== originRunId
+        !isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
       ) {
         return;
       }
 
       if (loginStory && !storyToPlayRef.current) {
-        activeStoryRunIdRef.current = originRunId;
+        storySessionGenRef.current += 1;
+        activeStoryOriginRef.current = origin;
         storyToPlayRef.current = loginStory;
+        setActiveStoryOrigin(origin);
         setStoryToPlay(loginStory);
       }
     } catch (error) {
@@ -103,18 +123,18 @@ export default function HomePage() {
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (u) => {
       if (!u) {
+        activeCharOriginRef.current = null;
+        clearActiveStory();
+        setUser(null);
+        setCharacter(null);
         router.push("/login");
         return;
       }
       setUser(u);
       setIsGM(u.email === "oliveru1996@gmail.com");
       setLoading(true);
-      setStoryToPlay(null);
-      storyToPlayRef.current = null;
-      activeRunIdRef.current = null;
-      activeStoryRunIdRef.current = null;
-      storyBootstrapGenerationRef.current += 1;
-      storyBootstrapInFlightRef.current = false;
+      activeCharOriginRef.current = null;
+      clearActiveStory();
 
       if (charUnsub.current) {
         charUnsub.current();
@@ -122,6 +142,11 @@ export default function HomePage() {
 
       charUnsub.current = onSnapshot(doc(db, "characters", u.uid), async (charSnap) => {
         if (!charSnap.exists()) {
+          if (activeCharOriginRef.current !== null) {
+            activeCharOriginRef.current = null;
+            clearActiveStory();
+          }
+          setCharacter(null);
           console.log("Waiting for character creation...");
           if (!storyToPlayRef.current) {
             setLoading(true);
@@ -131,16 +156,15 @@ export default function HomePage() {
 
         const charData = charSnap.data() as Character;
         const nextRunId = normalizeRunId(charData.runId);
-        if (activeRunIdRef.current !== null && activeRunIdRef.current !== nextRunId) {
-          storyBootstrapGenerationRef.current += 1;
-          storyBootstrapInFlightRef.current = false;
-          storyToPlayRef.current = null;
-          activeStoryRunIdRef.current = null;
-          setStoryToPlay(null);
+        const nextOrigin: StoryOrigin = { uid: u.uid, runId: nextRunId };
+
+        // Detect ALL transitions including legacy (null) -> B, A -> B, B -> legacy (null), and user switch.
+        if (shouldInvalidateStoryOrigin(activeCharOriginRef.current, u.uid, nextRunId)) {
+          clearActiveStory();
         }
-        activeRunIdRef.current = nextRunId;
+        activeCharOriginRef.current = nextOrigin;
         setCharacter(charData);
-        void bootInitialStory(charData);
+        void bootInitialStory(charData, nextOrigin);
       }, (error) => {
         console.error("Error listening to character data:", error);
         setLoading(false);
@@ -153,46 +177,52 @@ export default function HomePage() {
         charUnsub.current();
       }
     };
-  }, [bootInitialStory, router]);
+  }, [bootInitialStory, clearActiveStory, router]);
 
   const handleStoryComplete = useCallback(async () => {
     if (!user || !storyToPlay) return;
-    const expectedRunId =
-      activeStoryRunIdRef.current !== null
-        ? activeStoryRunIdRef.current
-        : activeRunIdRef.current;
+    const origin = activeStoryOriginRef.current;
+    const storyId = storyToPlay.id;
+    const sessionGen = storySessionGenRef.current;
+
+    // Never fall back to activeCharOriginRef: an unknown origin must never write,
+    // and a legacy story (runId: null) must NEVER write into a versioned run B.
+    if (!origin || !isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+      return;
+    }
 
     try {
-        await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-            completedStoryEvents: arrayUnion(storyToPlay.id)
-        });
-        // After the name story, go to the map
-        if (storyToPlay.id === 'name' && activeRunIdRef.current === expectedRunId) {
-            router.push('/map');
-        }
-    } catch(e) {
-        if (!isStaleRunError(e)) {
-          console.error("Error updating completed stories", e);
-        }
+      await updateCharacterIfRunMatches(user.uid, origin.runId, {
+        completedStoryEvents: arrayUnion(storyId)
+      });
+      if (
+        storySessionGenRef.current === sessionGen &&
+        storyId === 'name' &&
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+      ) {
+        router.push('/map');
+      }
+    } catch (e) {
+      if (!isStaleRunError(e)) {
+        console.error("Error updating completed stories", e);
+      }
     } finally {
-        storyBootstrapGenerationRef.current += 1;
-        storyBootstrapInFlightRef.current = false;
-        storyToPlayRef.current = null;
-        activeStoryRunIdRef.current = null;
-        setIsStoryBootstrapping(false);
-        setStoryToPlay(null);
+      // Only clear if this exact story session is still active (never close a newer run's story).
+      if (storySessionGenRef.current === sessionGen) {
+        clearActiveStory();
+      }
     }
-  }, [user, storyToPlay, router]);
+  }, [user, storyToPlay, router, clearActiveStory]);
 
   const handleMapClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault();
     if (character?.name === "Nameless") {
-        if (storyBootstrapInFlightRef.current) return;
+        if (storyBootstrapInFlightRef.current || !activeCharOriginRef.current) return;
+        const origin = activeCharOriginRef.current;
         const generation = ++storyBootstrapGenerationRef.current;
         storyBootstrapInFlightRef.current = true;
         setMapStoryError("");
         setIsStoryBootstrapping(true);
-        const originRunId = activeRunIdRef.current;
         try {
             const nameStory = await callApi<StoryEvent | null>(
               'getStoryForTrigger',
@@ -201,18 +231,21 @@ export default function HomePage() {
             );
             if (
               generation !== storyBootstrapGenerationRef.current ||
-              activeRunIdRef.current !== originRunId
+              !isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
             ) {
               return;
             }
             if (nameStory) {
-              activeStoryRunIdRef.current = originRunId;
+              storySessionGenRef.current += 1;
+              activeStoryOriginRef.current = origin;
               storyToPlayRef.current = nameStory;
+              setActiveStoryOrigin(origin);
               setStoryToPlay(nameStory);
             } else {
               router.push('/map');
             }
         } catch (error) {
+            if (generation !== storyBootstrapGenerationRef.current) return;
             console.error("Error loading first map story:", error);
             setMapStoryError("Could not load the starting story. Check your connection and try again.");
         } finally {
@@ -227,6 +260,8 @@ export default function HomePage() {
   };
 
   const handleLogout = async () => {
+    clearActiveStory();
+    activeCharOriginRef.current = null;
     await signOut(auth);
     router.push("/login");
   };
@@ -236,12 +271,9 @@ export default function HomePage() {
 
     if (window.confirm("Are you sure you want to start a new game? Your current progress will be lost.")) {
         setIsCreatingNewGame(true);
+        clearActiveStory();
         setIsStoryBootstrapping(true);
         setLoading(true);
-        storyBootstrapGenerationRef.current += 1;
-        storyBootstrapInFlightRef.current = false;
-        storyToPlayRef.current = null;
-        setStoryToPlay(null);
         try {
             await callApi('newGame', {});
         } catch (error) {
@@ -409,11 +441,19 @@ export default function HomePage() {
   };
 
   const needsToName = character?.name === "Nameless";
+  const pendingStoryWaiting = !needsToName && hasPendingProgression(character);
 
   if (loading || isStoryBootstrapping) return <LoadingScreen />;
 
   if (storyToPlay) {
-    return <StoryPlayer story={storyToPlay} onComplete={handleStoryComplete} />
+    return (
+      <StoryPlayer
+        story={storyToPlay}
+        origin={activeStoryOrigin}
+        onComplete={handleStoryComplete}
+        onStaleRun={clearActiveStory}
+      />
+    );
   }
 
   return (
@@ -433,6 +473,12 @@ export default function HomePage() {
             <p role="alert" className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm font-medium text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
               {mapStoryError}
             </p>
+          )}
+
+          {pendingStoryWaiting && (
+            <div role="status" className="rounded-xl border border-amber-400/50 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200">
+              Your next story event is waiting. Visit the World Map to continue your adventure.
+            </div>
           )}
 
           <Link
