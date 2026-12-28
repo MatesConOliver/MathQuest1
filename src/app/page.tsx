@@ -1,9 +1,15 @@
 'use client';
 
 import { useEffect, useState, useRef, useCallback } from "react";
-import { auth, db, callApi } from "@/lib/firebase";
+import { auth, db, callApi, updateCharacterIfRunMatches } from "@/lib/firebase";
+import {
+  isStaleRunError,
+  LOAD_TIMEOUTS,
+  normalizeRunId,
+  STALE_RUN_ACTION_MSG,
+} from "@/lib/characterRun";
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
-import { doc, getDoc, updateDoc, arrayUnion, onSnapshot, Unsubscribe } from "firebase/firestore";
+import { doc, arrayUnion, onSnapshot, Unsubscribe } from "firebase/firestore";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Settings, Moon, Sun, Lock, Unlock, Check, ShieldAlert } from "lucide-react";
@@ -45,6 +51,8 @@ export default function HomePage() {
   // Keep a generation token so stale async story fetches cannot overwrite the active boot flow.
   const storyBootstrapGenerationRef = useRef(0);
   const storyBootstrapInFlightRef = useRef(false);
+  const activeRunIdRef = useRef<string | null>(null);
+  const activeStoryRunIdRef = useRef<string | null>(null);
 
   const bootInitialStory = useCallback(async (charData: Character) => {
     const needsLoginStory = !charData.completedStoryEvents || charData.completedStoryEvents.length === 0;
@@ -57,18 +65,27 @@ export default function HomePage() {
       return;
     }
 
+    const originRunId = normalizeRunId(charData.runId);
     const generation = ++storyBootstrapGenerationRef.current;
     storyBootstrapInFlightRef.current = true;
     setIsStoryBootstrapping(true);
     setLoading(true);
 
     try {
-      const loginStory = await callApi<StoryEvent>('getStoryForTrigger', { trigger: 'ON_LOGIN' });
-      if (generation !== storyBootstrapGenerationRef.current) {
+      const loginStory = await callApi<StoryEvent>(
+        'getStoryForTrigger',
+        { trigger: 'ON_LOGIN' },
+        { timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+      );
+      if (
+        generation !== storyBootstrapGenerationRef.current ||
+        activeRunIdRef.current !== originRunId
+      ) {
         return;
       }
 
       if (loginStory && !storyToPlayRef.current) {
+        activeStoryRunIdRef.current = originRunId;
         storyToPlayRef.current = loginStory;
         setStoryToPlay(loginStory);
       }
@@ -94,6 +111,8 @@ export default function HomePage() {
       setLoading(true);
       setStoryToPlay(null);
       storyToPlayRef.current = null;
+      activeRunIdRef.current = null;
+      activeStoryRunIdRef.current = null;
       storyBootstrapGenerationRef.current += 1;
       storyBootstrapInFlightRef.current = false;
 
@@ -111,6 +130,15 @@ export default function HomePage() {
         }
 
         const charData = charSnap.data() as Character;
+        const nextRunId = normalizeRunId(charData.runId);
+        if (activeRunIdRef.current !== null && activeRunIdRef.current !== nextRunId) {
+          storyBootstrapGenerationRef.current += 1;
+          storyBootstrapInFlightRef.current = false;
+          storyToPlayRef.current = null;
+          activeStoryRunIdRef.current = null;
+          setStoryToPlay(null);
+        }
+        activeRunIdRef.current = nextRunId;
         setCharacter(charData);
         void bootInitialStory(charData);
       }, (error) => {
@@ -129,21 +157,28 @@ export default function HomePage() {
 
   const handleStoryComplete = useCallback(async () => {
     if (!user || !storyToPlay) return;
+    const expectedRunId =
+      activeStoryRunIdRef.current !== null
+        ? activeStoryRunIdRef.current
+        : activeRunIdRef.current;
 
     try {
-        await updateDoc(doc(db, "characters", user.uid), {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, {
             completedStoryEvents: arrayUnion(storyToPlay.id)
         });
         // After the name story, go to the map
-        if (storyToPlay.id === 'name') {
+        if (storyToPlay.id === 'name' && activeRunIdRef.current === expectedRunId) {
             router.push('/map');
         }
     } catch(e) {
-        console.error("Error updating completed stories", e);
+        if (!isStaleRunError(e)) {
+          console.error("Error updating completed stories", e);
+        }
     } finally {
         storyBootstrapGenerationRef.current += 1;
         storyBootstrapInFlightRef.current = false;
         storyToPlayRef.current = null;
+        activeStoryRunIdRef.current = null;
         setIsStoryBootstrapping(false);
         setStoryToPlay(null);
     }
@@ -157,10 +192,21 @@ export default function HomePage() {
         storyBootstrapInFlightRef.current = true;
         setMapStoryError("");
         setIsStoryBootstrapping(true);
+        const originRunId = activeRunIdRef.current;
         try {
-            const nameStory = await callApi<StoryEvent | null>('getStoryForTrigger', { trigger: 'ON_FIRST_MAP_ENTER' });
-            if (generation !== storyBootstrapGenerationRef.current) return;
+            const nameStory = await callApi<StoryEvent | null>(
+              'getStoryForTrigger',
+              { trigger: 'ON_FIRST_MAP_ENTER' },
+              { timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+            );
+            if (
+              generation !== storyBootstrapGenerationRef.current ||
+              activeRunIdRef.current !== originRunId
+            ) {
+              return;
+            }
             if (nameStory) {
+              activeStoryRunIdRef.current = originRunId;
               storyToPlayRef.current = nameStory;
               setStoryToPlay(nameStory);
             } else {
@@ -254,16 +300,20 @@ export default function HomePage() {
     setIsSavingCharName(true);
     setCharNameErrorMsg("");
     setCharNameSuccessMsg("");
+    const expectedRunId = normalizeRunId(character.runId);
     try {
-      const charRef = doc(db, "characters", user.uid);
-      await updateDoc(charRef, {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
         name: cleanName,
         updatedAt: Date.now()
       });
-      setCharacter(prev => prev ? { ...prev, name: cleanName } : null);
+      setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, name: cleanName } : prev);
       setCharNameSuccessMsg("Character name saved successfully!");
       setTimeout(() => setCharNameSuccessMsg(""), 3000);
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setCharNameErrorMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error("Error updating character name:", error);
       setCharNameErrorMsg("Failed to update character name. Please try again.");
     } finally {
@@ -333,7 +383,8 @@ export default function HomePage() {
       };
       const updatedInventory = ensureAchievementLogItem(character.inventory || []);
 
-      await updateDoc(doc(db, "characters", user.uid), {
+      const expectedRunId = normalizeRunId(character.runId);
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
         pkmStudentId: cleanId,
         pkmAchievements: updatedAchievements,
         inventory: updatedInventory,
@@ -346,6 +397,10 @@ export default function HomePage() {
         setPinInput("");
       }, 3000);
     } catch (err: any) {
+      if (isStaleRunError(err)) {
+        setSettingsMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error("Error saving PKM ID:", err);
       setSettingsMsg("❌ Failed to save. Please try again.");
     } finally {

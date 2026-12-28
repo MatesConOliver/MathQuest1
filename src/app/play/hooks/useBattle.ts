@@ -10,7 +10,8 @@ import {
   GameItem,
   InventoryItem,
 } from '@/types/game';
-import { getDoc, getDocServer, updateDoc, db } from '@/lib/firebase';
+import { getDoc, getDocServer, updateCharacterIfRunMatches, db } from '@/lib/firebase';
+import { normalizeRunId } from '@/lib/characterRun';
 import { arrayUnion, collection, getDocs as getFirebaseDocs, query, where, orderBy, increment } from 'firebase/firestore';
 import { useAudio } from '@/context/AudioContext';
 import { getEncounterWaveConfigs } from '@/lib/encounterDisplay';
@@ -115,7 +116,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const audio = useAudio();
   const playSfx = useCallback((s: string) => audio?.playSfx(s), [audio]);
 
-  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error' | 'sync_error'>('lobby');
+  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error' | 'sync_error' | 'stale_run'>('lobby');
   const [currentEncounter, setCurrentEncounter] = useState<EncounterDoc | null>(null);
   const [waves, setWaves] = useState<ResolvedBattleWave[]>([]);
   const [currentWaveIndex, setCurrentWaveIndex] = useState(0);
@@ -190,6 +191,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [syncCharacterFailed, setSyncCharacterFailed] = useState(false);
   const [postWriteLossReason, setPostWriteLossReason] = useState('');
   const [postWriteEscapeSessionId, setPostWriteEscapeSessionId] = useState<number | null>(null);
+  const [postWriteExpectedRunId, setPostWriteExpectedRunId] = useState<string | null>(null);
   const [selectedChoice, setSelectedChoice] = useState<number | null>(null);
   const [levelUpData, setLevelUpData] = useState<{
     oldLvl: number;
@@ -476,6 +478,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setSyncCharacterFailed(false);
       setPostWriteLossReason('');
       setPostWriteEscapeSessionId(null);
+      setPostWriteExpectedRunId(null);
       clearPendingSpecialFightTimer();
       resetBattleConsumedState();
       setIsResolvingBattle(false);
@@ -507,6 +510,25 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     [clearPendingSpecialFightTimer, resetBattleConsumedState, router, buildReturnMapUrl]
   );
 
+  const enterStaleRunMode = useCallback(() => {
+    pendingResolutionRef.current = null;
+    setPendingSaveOutcome(null);
+    setSaveRetryFailed(false);
+    setIsRetryingSave(false);
+    setPostWriteSyncOutcome(null);
+    setIsSyncingCharacter(false);
+    setSyncCharacterFailed(false);
+    setPostWriteExpectedRunId(null);
+    clearPendingSpecialFightTimer();
+    resetBattleConsumedState();
+    setIsResolvingBattle(false);
+    setResolvingOutcome(null);
+    setIsBattleOver(true);
+    clearEscapeConfirm();
+    setShowInventory(false);
+    setMode('stale_run');
+  }, [clearPendingSpecialFightTimer, resetBattleConsumedState, clearEscapeConfirm]);
+
   const recoverCharacterAfterCommittedWrite = useCallback(
     async (
       outcome: 'win' | 'loss' | 'escape',
@@ -514,8 +536,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         winPayload?: WinPersistencePayload;
         lossReason?: string;
         escapeSessionId?: number;
+        expectedRunId?: string | null;
       }
     ) => {
+      const expectedRunId =
+        options?.expectedRunId !== undefined
+          ? options.expectedRunId
+          : normalizeRunId(character?.runId);
+
       pendingResolutionRef.current = null;
       setPendingSaveOutcome(null);
       setSaveRetryFailed(false);
@@ -551,12 +579,17 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           fetchCharacterFromServer: () => getDocServer<Character>('characters', user.uid),
           applyCharacter: (fresh) => setCharacter(fresh),
           inFlightRef: postWriteSyncInFlightRef,
+          expectedRunId,
         });
         if (syncResult.synced) {
           completePostWriteTransition(outcome, {
             lossReason: options?.lossReason,
             escapeSessionId: options?.escapeSessionId,
           });
+          return;
+        }
+        if (syncResult.reason === 'stale_run') {
+          enterStaleRunMode();
           return;
         }
         if (syncResult.reason === 'already_syncing') {
@@ -567,17 +600,20 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setPostWriteSyncOutcome(outcome);
       setPostWriteLossReason(options?.lossReason ?? '');
       setPostWriteEscapeSessionId(options?.escapeSessionId ?? null);
+      setPostWriteExpectedRunId(expectedRunId);
       setSyncCharacterFailed(false);
       setIsSyncingCharacter(false);
       setMode('sync_error');
     },
     [
       user,
+      character?.runId,
       setCharacter,
       clearPendingSpecialFightTimer,
       resetBattleConsumedState,
       clearEscapeConfirm,
       completePostWriteTransition,
+      enterStaleRunMode,
     ]
   );
 
@@ -590,6 +626,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       fetchCharacterFromServer: () => getDocServer<Character>('characters', user.uid),
       applyCharacter: (fresh) => setCharacter(fresh),
       inFlightRef: postWriteSyncInFlightRef,
+      expectedRunId: postWriteExpectedRunId,
     });
 
     if (syncResult.synced) {
@@ -598,6 +635,11 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         escapeSessionId: postWriteEscapeSessionId,
         immediateEscapeRedirect: true,
       });
+      return;
+    }
+
+    if (syncResult.reason === 'stale_run') {
+      enterStaleRunMode();
       return;
     }
 
@@ -610,8 +652,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     postWriteSyncOutcome,
     postWriteLossReason,
     postWriteEscapeSessionId,
+    postWriteExpectedRunId,
     setCharacter,
     completePostWriteTransition,
+    enterStaleRunMode,
   ]);
 
   const handleWin = useCallback(async () => {
@@ -638,7 +682,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       buildIncrement: (v) => increment(v),
       buildArrayUnion: (v) => arrayUnion(v),
       preservePendingOnFailure: true,
-      persist: (updates) => updateDoc('characters', user.uid, updates),
+      persist: async (updates, expectedRunId) => {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
+      },
       onBeforePersist: (payload) => {
         setIsResolvingBattle(true);
         setResolvingOutcome('win');
@@ -664,9 +710,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setShowInventory(false);
         setMode('save_error');
       },
+      onStaleRun: () => {
+        enterStaleRunMode();
+      },
       onLocalError: (error, payload) => {
         console.error('Post-write local error on win:', error);
-        void recoverCharacterAfterCommittedWrite('win', { winPayload: payload });
+        void recoverCharacterAfterCommittedWrite('win', {
+          winPayload: payload,
+          expectedRunId: normalizeRunId(character.runId),
+        });
       },
     });
   }, [
@@ -681,6 +733,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     battleInventory,
     finalizeCommittedWin,
     clearEscapeConfirm,
+    enterStaleRunMode,
     recoverCharacterAfterCommittedWrite,
   ]);
 
@@ -743,7 +796,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         reason,
         buildIncrement: (v) => increment(v),
         preservePendingOnFailure: true,
-        persist: (updates) => updateDoc('characters', user.uid, updates),
+        persist: async (updates, expectedRunId) => {
+          await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
+        },
         onBeforePersist: () => {
           setIsResolvingBattle(true);
           setResolvingOutcome('loss');
@@ -763,9 +818,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setShowInventory(false);
           setMode('save_error');
         },
+        onStaleRun: () => {
+          enterStaleRunMode();
+        },
         onLocalError: (error, payload) => {
           console.error('Post-write local error on loss:', error);
-          void recoverCharacterAfterCommittedWrite('loss', { lossReason: payload.finalReason });
+          void recoverCharacterAfterCommittedWrite('loss', {
+            lossReason: payload.finalReason,
+            expectedRunId: normalizeRunId(character.runId),
+          });
         },
       });
     },
@@ -777,6 +838,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       battleInventory,
       finalizeCommittedLoss,
       clearEscapeConfirm,
+      enterStaleRunMode,
       recoverCharacterAfterCommittedWrite,
     ]
   );
@@ -788,7 +850,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     await retryPendingResolution({
       pending,
       guard: resolutionGuardRef.current,
-      persist: (updates) => updateDoc('characters', user.uid, updates),
+      persist: async (updates, expectedRunId) => {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
+      },
       onBeforePersist: () => {
         setIsRetryingSave(true);
         setSaveRetryFailed(false);
@@ -813,20 +877,25 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setIsResolvingBattle(false);
         setResolvingOutcome(null);
       },
+      onStaleRun: () => {
+        enterStaleRunMode();
+      },
       onLocalError: (error, committedPending) => {
         console.error('Post-write local error during retry:', error);
         if (committedPending.outcome === 'win') {
           void recoverCharacterAfterCommittedWrite('win', {
             winPayload: committedPending.payload,
+            expectedRunId: committedPending.expectedRunId,
           });
         } else {
           void recoverCharacterAfterCommittedWrite('loss', {
             lossReason: committedPending.payload.finalReason,
+            expectedRunId: committedPending.expectedRunId,
           });
         }
       },
     });
-  }, [user, finalizeCommittedWin, finalizeCommittedLoss, recoverCharacterAfterCommittedWrite]);
+  }, [user, finalizeCommittedWin, finalizeCommittedLoss, enterStaleRunMode, recoverCharacterAfterCommittedWrite]);
 
   // Draws a new random question from the eligible starter pool for the target wave.
   // If it belongs to a group, fetches and queues up the rest of that group's parts in order.
@@ -1548,7 +1617,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const skipQuestion = () => handleAnswer(-2);
 
   const handleFightAgain = () => {
-    if (mode === 'sync_error' || mode === 'save_error') return;
+    if (mode === 'sync_error' || mode === 'save_error' || mode === 'stale_run') return;
     if (currentEncounter) {
       handleStartEncounter(currentEncounter);
     }
@@ -1590,7 +1659,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         mode,
         isBattleOver,
       },
-      persist: (updates) => updateDoc('characters', user.uid, updates),
+      persist: async (updates, expectedRunId) => {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
+      },
       onBeforePersist: (_payload, validation) => {
         const paused = pauseQuestionTimer(
           validation ? validation.timerState : timerStateRef.current,
@@ -1645,9 +1716,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         }
         setIsPaused(false);
       },
+      onStaleRun: () => {
+        enterStaleRunMode();
+      },
       onLocalError: (error, _payload, sessionId) => {
         console.error('Post-write local error during escape:', error);
-        void recoverCharacterAfterCommittedWrite('escape', { escapeSessionId: sessionId });
+        void recoverCharacterAfterCommittedWrite('escape', {
+          escapeSessionId: sessionId,
+          expectedRunId: normalizeRunId(character.runId),
+        });
       },
     });
 

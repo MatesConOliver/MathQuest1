@@ -19,6 +19,7 @@ import {
   getTimerDisplaySeconds,
   syncQuestionTimer,
 } from './combatTimer';
+import { isStaleRunError, normalizeRunId, runIdsMatch } from './characterRun';
 
 export const ESCAPE_SAVE_ERROR_MSG =
   "We couldn't save your escape. Please check your connection and try again.";
@@ -167,7 +168,7 @@ export interface WinPkmReward {
 export interface WinResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'error';
+  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'stale_run' | 'error';
   sessionId: number;
   encounterId: string;
   xpGain: number;
@@ -213,6 +214,7 @@ export type PendingTerminalResolution =
   | {
       outcome: 'win';
       sessionId: number;
+      expectedRunId: string | null;
       encounterId: string;
       storyFlag?: string;
       payload: WinPersistencePayload;
@@ -222,6 +224,7 @@ export type PendingTerminalResolution =
   | {
       outcome: 'loss';
       sessionId: number;
+      expectedRunId: string | null;
       payload: LossPersistencePayload;
       persisted: boolean;
       localApplied: boolean;
@@ -238,12 +241,13 @@ export interface RunWinResolutionParams {
   playerHp: number;
   buildIncrement: (value: number) => unknown;
   buildArrayUnion: (value: string) => unknown;
-  persist: (updates: Record<string, unknown>) => Promise<void>;
+  persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
   preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: WinPersistencePayload) => void;
   onCommitted?: (payload: WinPersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
   onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onStaleRun?: (error: unknown, sessionId: number) => void;
   onLocalError?: (error: unknown, payload: WinPersistencePayload, sessionId: number) => void;
 }
 
@@ -271,9 +275,11 @@ export async function runTerminalWinResolution(
     onCommitted,
     onError,
     onSaveFailed,
+    onStaleRun,
     onLocalError,
   } = params;
 
+  const expectedRunId = normalizeRunId(character.runId);
   const encounterId = encounter.id;
   const attempt = guard.tryAcquire('win');
   if (!attempt.acquired) {
@@ -431,13 +437,44 @@ export async function runTerminalWinResolution(
   onBeforePersist?.(payload);
 
   try {
-    await persist(updates);
+    await persist(updates, expectedRunId);
   } catch (error) {
+    if (isStaleRunError(error)) {
+      const marked = guard.markResolved(sessionId);
+      if (marked) {
+        onStaleRun?.(error, sessionId);
+      }
+      return {
+        executed: true,
+        committed: false,
+        reason: marked ? 'stale_run' : 'stale_session',
+        sessionId,
+        encounterId,
+        xpGain,
+        goldGain,
+        skillsGained,
+        lootDrops,
+        oldLevel,
+        newLevel,
+        newXp,
+        hpGain,
+        pointsGain,
+        resolvedNewHp,
+        updatedInventory,
+        encounterAchievementEntry,
+        missingLevelMilestones,
+        newlyEarnedPkmReward,
+        newlyEarnedLevelPkmRewards,
+        error,
+      };
+    }
+
     if (preservePendingOnFailure) {
       const marked = guard.markSaveFailed(sessionId);
       const pendingResolution: PendingTerminalResolution = {
         outcome: 'win',
         sessionId,
+        expectedRunId,
         encounterId,
         storyFlag: encounter.winRewardStoryFlag,
         payload,
@@ -612,7 +649,7 @@ export interface LossPersistencePayload {
 export interface LossResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'error';
+  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'stale_run' | 'error';
   sessionId: number;
   goldLoss: number;
   pendingResolution?: PendingTerminalResolution;
@@ -628,12 +665,13 @@ export interface RunLossResolutionParams {
   restoredHp: number;
   reason: string;
   buildIncrement: (value: number) => unknown;
-  persist: (updates: Record<string, unknown>) => Promise<void>;
+  persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
   preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: LossPersistencePayload) => void;
   onCommitted?: (payload: LossPersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
   onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onStaleRun?: (error: unknown, sessionId: number) => void;
   onLocalError?: (error: unknown, payload: LossPersistencePayload, sessionId: number) => void;
 }
 
@@ -657,8 +695,11 @@ export async function runTerminalLossResolution(
     onCommitted,
     onError,
     onSaveFailed,
+    onStaleRun,
     onLocalError,
   } = params;
+
+  const expectedRunId = normalizeRunId(character.runId);
 
   const attempt = guard.tryAcquire('loss');
   if (!attempt.acquired) {
@@ -695,13 +736,29 @@ export async function runTerminalLossResolution(
   onBeforePersist?.(payload);
 
   try {
-    await persist(updates);
+    await persist(updates, expectedRunId);
   } catch (error) {
+    if (isStaleRunError(error)) {
+      const marked = guard.markResolved(sessionId);
+      if (marked) {
+        onStaleRun?.(error, sessionId);
+      }
+      return {
+        executed: true,
+        committed: false,
+        reason: marked ? 'stale_run' : 'stale_session',
+        sessionId,
+        goldLoss,
+        error,
+      };
+    }
+
     if (preservePendingOnFailure) {
       const marked = guard.markSaveFailed(sessionId);
       const pendingResolution: PendingTerminalResolution = {
         outcome: 'loss',
         sessionId,
+        expectedRunId,
         payload,
         persisted: false,
         localApplied: false,
@@ -765,10 +822,11 @@ export async function runTerminalLossResolution(
 export interface RetryPendingResolutionParams {
   pending: PendingTerminalResolution;
   guard: BattleResolutionGuard;
-  persist: (updates: Record<string, unknown>) => Promise<void>;
+  persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
   onBeforePersist?: (pending: PendingTerminalResolution) => void;
   onCommitted?: (pending: PendingTerminalResolution) => void;
   onError?: (error: unknown, pending: PendingTerminalResolution) => void;
+  onStaleRun?: (error: unknown, pending: PendingTerminalResolution) => void;
   onLocalError?: (error: unknown, pending: PendingTerminalResolution) => void;
 }
 
@@ -780,6 +838,7 @@ export interface RetryPendingResolutionResult {
     | 'already_pending'
     | 'already_resolved'
     | 'stale_session'
+    | 'stale_run'
     | 'error';
   pending: PendingTerminalResolution;
   error?: unknown;
@@ -790,14 +849,16 @@ export interface RetryPendingResolutionResult {
  * Retries persistence of an already-frozen terminal resolution (win or loss) without
  * recalculating rewards, loot instanceIds, durability wear, penalties, or PKM codes.
  *
+ * - Always uses `pending.expectedRunId` captured when the battle resolved (NEVER the latest character runId).
  * - Strictly refuses concurrent retries while a write is pending.
+ * - Rejects stale-run writes permanently without offering indefinite Retry Save.
  * - Never releases the lock or retries persistence if onCommitted throws after a
  *   confirmed write completion.
  */
 export async function retryPendingResolution(
   params: RetryPendingResolutionParams
 ): Promise<RetryPendingResolutionResult> {
-  const { pending, guard, persist, onBeforePersist, onCommitted, onError, onLocalError } = params;
+  const { pending, guard, persist, onBeforePersist, onCommitted, onError, onStaleRun, onLocalError } = params;
 
   if (pending.persisted) {
     return {
@@ -830,8 +891,22 @@ export async function retryPendingResolution(
   onBeforePersist?.(pending);
 
   try {
-    await persist(pending.payload.updates);
+    await persist(pending.payload.updates, pending.expectedRunId);
   } catch (error) {
+    if (isStaleRunError(error)) {
+      const marked = guard.markResolved(pending.sessionId);
+      if (marked) {
+        onStaleRun?.(error, pending);
+      }
+      return {
+        executed: true,
+        committed: false,
+        reason: marked ? 'stale_run' : 'stale_session',
+        pending,
+        error,
+      };
+    }
+
     const marked = guard.markSaveFailed(pending.sessionId);
     if (marked) {
       onError?.(error, pending);
@@ -1061,7 +1136,7 @@ export interface EscapePersistencePayload {
 export interface EscapeResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: EscapeValidationRejectionReason | 'error';
+  reason?: EscapeValidationRejectionReason | 'stale_run' | 'error';
   sessionId: number;
   validation?: EscapeValidationResult;
   error?: unknown;
@@ -1075,13 +1150,14 @@ export interface RunEscapeResolutionParams {
   consumedPotionInstanceIds: string[];
   playerHp: number;
   validation?: EscapeValidationParams;
-  persist: (updates: Record<string, unknown>) => Promise<void>;
+  persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
   onBeforePersist?: (
     payload: EscapePersistencePayload,
     validation?: EscapeValidationResult
   ) => void;
   onCommitted?: (payload: EscapePersistencePayload, sessionId: number) => void;
   onError?: (error: unknown, sessionId: number) => void;
+  onStaleRun?: (error: unknown, sessionId: number) => void;
   onLocalError?: (error: unknown, payload: EscapePersistencePayload, sessionId: number) => void;
 }
 
@@ -1104,8 +1180,11 @@ export async function runTerminalEscapeResolution(
     onBeforePersist,
     onCommitted,
     onError,
+    onStaleRun,
     onLocalError,
   } = params;
+
+  const expectedRunId = normalizeRunId(character.runId);
 
   let validationResult: EscapeValidationResult | undefined;
   if (validation) {
@@ -1151,8 +1230,23 @@ export async function runTerminalEscapeResolution(
   onBeforePersist?.(payload, validationResult);
 
   try {
-    await persist(updates);
+    await persist(updates, expectedRunId);
   } catch (error) {
+    if (isStaleRunError(error)) {
+      const marked = guard.markResolved(sessionId);
+      if (marked) {
+        onStaleRun?.(error, sessionId);
+      }
+      return {
+        executed: true,
+        committed: false,
+        reason: marked ? 'stale_run' : 'stale_session',
+        sessionId,
+        validation: validationResult,
+        error,
+      };
+    }
+
     const released = guard.releaseOnFailure(sessionId);
     if (released) {
       onError?.(error, sessionId);
@@ -1212,19 +1306,25 @@ export function shouldShowAnswerReview(params: {
 
 export type PostWriteSyncResult =
   | { synced: true; character: Character }
-  | { synced: false; reason: 'already_syncing' | 'missing_document' | 'error'; error?: unknown };
+  | {
+      synced: false;
+      reason: 'already_syncing' | 'missing_document' | 'stale_run' | 'error';
+      error?: unknown;
+    };
 
 /**
  * Re-reads and applies the authoritative server character document strictly after a
  * battle write has ALREADY been confirmed and local state update failed.
  *
  * - Never writes to Firestore and never recalculates rewards, penalties, or loot.
+ * - Never overwrites local state if the server character belongs to a different `runId`.
  * - Prevents concurrent recovery reads via `inFlightRef`.
  */
 export async function syncCharacterAfterCommittedWrite(params: {
   fetchCharacterFromServer: () => Promise<Character | null>;
   applyCharacter: (fresh: Character) => void;
   inFlightRef: { current: boolean };
+  expectedRunId?: string | null;
 }): Promise<PostWriteSyncResult> {
   if (params.inFlightRef.current) {
     return { synced: false, reason: 'already_syncing' };
@@ -1234,6 +1334,13 @@ export async function syncCharacterAfterCommittedWrite(params: {
     const fresh = await params.fetchCharacterFromServer();
     if (!fresh) {
       return { synced: false, reason: 'missing_document' };
+    }
+    if (params.expectedRunId !== undefined) {
+      const actualRunId = normalizeRunId(fresh.runId);
+      const expected = params.expectedRunId === null ? null : normalizeRunId(params.expectedRunId);
+      if (!runIdsMatch(expected, actualRunId)) {
+        return { synced: false, reason: 'stale_run' };
+      }
     }
     params.applyCharacter(fresh);
     return { synced: true, character: fresh };

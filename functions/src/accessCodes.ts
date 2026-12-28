@@ -77,6 +77,14 @@ export interface AccessCodeStoreAdapter {
     collectionPath: string,
     predicate: (docSnap: DocSnapLike) => boolean
   ): Promise<number>;
+  /**
+   * Conditional batch delete that MUST re-verify `predicate` (or document updateTime precondition)
+   * so a document replaced with a newer runId between query and delete is NEVER removed.
+   */
+  deleteMatchingDocsSafely?(
+    collectionPath: string,
+    predicate: (docSnap: DocSnapLike) => boolean
+  ): Promise<number>;
   deleteDoc?(ref: DocRefLike): Promise<void>;
   runTransaction<T>(fn: (tx: TransactionLike) => Promise<T>): Promise<T>;
   serverTimestamp(): unknown;
@@ -511,7 +519,13 @@ export async function redeemAccessCodeCore(params: {
     }
 
     const charRunId = normalizeRunId(charSnap.data()?.runId);
-    if (hasExpectedRunId && charRunId !== expectedRunId) {
+    // Reject stale redemptions when expectedRunId mismatches OR when an older client
+    // omits expectedRunId entirely against a versioned character that carries a runId.
+    if (hasExpectedRunId) {
+      if (charRunId !== expectedRunId) {
+        return { status: 'stale-run' } as const;
+      }
+    } else if (charRunId !== null) {
       return { status: 'stale-run' } as const;
     }
 
@@ -656,15 +670,80 @@ export async function resetCharacterRunCore(params: {
 }
 
 /**
- * Post-commit cleanup that deletes ONLY stale accessGrants and unlockedSubAreas docs
- * whose `runId` does NOT match the character's CURRENT live `runId`.
- * Safe even if invoked late or after a second concurrent `newGame` reset.
+ * Idempotent initial character creation (used by login provisioning).
+ * Atomically creates `characters/{uid}` with a fresh `runId` ONLY when no character
+ * document exists yet. Never overwrites or resets an existing character.
+ */
+export async function createInitialCharacterIfMissingCore(params: {
+  store: AccessCodeStoreAdapter;
+  uid: string;
+  newRunId: string;
+  buildNewCharacter: (runId: string) => Record<string, unknown>;
+}): Promise<{
+  ok: true;
+  created: boolean;
+  runId: string | null;
+  character: Record<string, unknown>;
+}> {
+  const { store, uid, newRunId, buildNewCharacter } = params;
+  const charRef = store.doc(`characters/${uid}`);
+
+  return store.runTransaction(async (tx) => {
+    const existingSnap = await tx.get(charRef);
+    if (existingSnap.exists) {
+      const existingData = existingSnap.data() || {};
+      return {
+        ok: true,
+        created: false,
+        runId: normalizeRunId(existingData.runId),
+        character: existingData,
+      } as const;
+    }
+
+    const freshChar = {
+      ...buildNewCharacter(newRunId),
+      runId: newRunId,
+    };
+    tx.set(charRef, freshChar);
+
+    return {
+      ok: true,
+      created: true,
+      runId: newRunId,
+      character: freshChar,
+    } as const;
+  });
+}
+
+export interface CleanupStaleRunOptions {
+  /**
+   * The exact runId replaced by this New Game transition (`null` for legacy -> versioned).
+   * When provided, cleanup deletes ONLY documents carrying this exact runId (never docs
+   * belonging to a newer/unknown run such as C during a suspended B cleanup).
+   */
+  previousRunId?: string | null;
+  targetRunId?: string | null;
+}
+
+/**
+ * Post-commit cleanup for `accessGrants` and `unlockedSubAreas`.
+ *
+ * Race-safe design:
+ * - When `options.previousRunId` is provided (always done by `newGame`), ONLY docs whose
+ *   `runId` strictly equals `previousRunId` (and never equals the live `runId`) are eligible.
+ *   Documents belonging to any subsequent run (e.g. C created while B's cleanup is suspended)
+ *   are NEVER deleted.
+ * - Uses conditional delete (`deleteMatchingDocsSafely` with Firestore `lastUpdateTime`
+ *   preconditions or transactional re-read fallback) so a doc replaced at the exact same ID
+ *   between list and delete is NEVER removed.
  */
 export async function cleanupStaleRunSubcollections(
   store: AccessCodeStoreAdapter,
-  uid: string
+  uid: string,
+  options?: CleanupStaleRunOptions
 ): Promise<{ liveRunId: string | null; deletedGrants: number; deletedUnlockedSubAreas: number }> {
-  const charSnap = await store.getDoc(store.doc(`characters/${uid}`));
+  const charRef = store.doc(`characters/${uid}`);
+  const charSnap = await store.getDoc(charRef);
   if (!charSnap.exists) {
     return { liveRunId: null, deletedGrants: 0, deletedUnlockedSubAreas: 0 };
   }
@@ -674,40 +753,69 @@ export async function cleanupStaleRunSubcollections(
     return { liveRunId: null, deletedGrants: 0, deletedUnlockedSubAreas: 0 };
   }
 
+  const hasExplicitPrevious =
+    options !== undefined && Object.prototype.hasOwnProperty.call(options, 'previousRunId');
+  const explicitPreviousRunId = hasExplicitPrevious ? normalizeRunId(options?.previousRunId) : undefined;
+
+  if (hasExplicitPrevious && explicitPreviousRunId !== null && explicitPreviousRunId === liveRunId) {
+    // Safety net: never delete documents belonging to the live run.
+    return { liveRunId, deletedGrants: 0, deletedUnlockedSubAreas: 0 };
+  }
+
   const isStale = (docSnap: DocSnapLike) => {
     const docRunId = normalizeRunId(docSnap.data()?.runId);
+    if (hasExplicitPrevious) {
+      // Strictly target ONLY the exact replaced run (or legacy null -> versioned transition).
+      return docRunId === explicitPreviousRunId && docRunId !== liveRunId;
+    }
+    // Legacy 2-argument fallback: only target docs that don't match liveRunId.
     return docRunId !== liveRunId;
   };
 
-  if (store.deleteMatchingDocs) {
+  if (store.deleteMatchingDocsSafely) {
     const [deletedGrants, deletedUnlockedSubAreas] = await Promise.all([
-      store.deleteMatchingDocs(`characters/${uid}/accessGrants`, isStale),
-      store.deleteMatchingDocs(`characters/${uid}/unlockedSubAreas`, isStale),
+      store.deleteMatchingDocsSafely(`characters/${uid}/accessGrants`, isStale),
+      store.deleteMatchingDocsSafely(`characters/${uid}/unlockedSubAreas`, isStale),
     ]);
     return { liveRunId, deletedGrants, deletedUnlockedSubAreas };
   }
 
-  // Fallback for adapters without deleteMatchingDocs: list and delete individually.
-  const [grantDocs, unlockedDocs] = await Promise.all([
-    store.listCollection(`characters/${uid}/accessGrants`),
-    store.listCollection(`characters/${uid}/unlockedSubAreas`),
+  // Fallback for generic/in-memory adapters without deleteMatchingDocsSafely:
+  // list candidates, then re-verify BOTH live character runId and candidate doc runId
+  // inside a transaction before deleting each doc (prevents B->C and same-ID replacement races).
+  const safeDeleteCollection = async (collectionPath: string): Promise<number> => {
+    const docs = await store.listCollection(collectionPath);
+    let deleted = 0;
+    for (const d of docs) {
+      if (!isStale(d)) continue;
+      const docRef = store.doc(`${collectionPath}/${d.id}`);
+      const didDelete = await store.runTransaction(async (tx) => {
+        const latestChar = await tx.get(charRef);
+        if (!latestChar.exists) return false;
+        const latestLiveRunId = normalizeRunId(latestChar.data()?.runId);
+        if (!latestLiveRunId) return false;
+        const latestDoc = await tx.get(docRef);
+        if (!latestDoc.exists) return false;
+        const latestDocRunId = normalizeRunId(latestDoc.data()?.runId);
+        if (hasExplicitPrevious) {
+          if (latestDocRunId !== explicitPreviousRunId || latestDocRunId === latestLiveRunId) {
+            return false;
+          }
+        } else if (latestDocRunId === latestLiveRunId) {
+          return false;
+        }
+        tx.delete(docRef);
+        return true;
+      });
+      if (didDelete) deleted += 1;
+    }
+    return deleted;
+  };
+
+  const [deletedGrants, deletedUnlockedSubAreas] = await Promise.all([
+    safeDeleteCollection(`characters/${uid}/accessGrants`),
+    safeDeleteCollection(`characters/${uid}/unlockedSubAreas`),
   ]);
-  let deletedGrants = 0;
-  let deletedUnlockedSubAreas = 0;
-  if (store.deleteDoc) {
-    for (const d of grantDocs) {
-      if (isStale(d)) {
-        await store.deleteDoc(store.doc(`characters/${uid}/accessGrants/${d.id}`));
-        deletedGrants += 1;
-      }
-    }
-    for (const d of unlockedDocs) {
-      if (isStale(d)) {
-        await store.deleteDoc(store.doc(`characters/${uid}/unlockedSubAreas/${d.id}`));
-        deletedUnlockedSubAreas += 1;
-      }
-    }
-  }
   return { liveRunId, deletedGrants, deletedUnlockedSubAreas };
 }
 

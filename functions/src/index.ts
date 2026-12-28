@@ -9,6 +9,7 @@ import {
   AccessCodeStoreAdapter,
   cleanupStaleRunSubcollections,
   createAccessCodeCore,
+  createInitialCharacterIfMissingCore,
   deleteAccessCodeCore,
   deleteUserAccountCore,
   DocRefLike,
@@ -60,8 +61,80 @@ async function deleteMatchingDocsInBatches(
   return deleted;
 }
 
-async function deleteSubmissionsByOwner(uid: string): Promise<number> {
+async function deleteMatchingDocsSafelyInBatches(
+  collectionPath: string,
+  predicate: (docSnap: DocSnapLike) => boolean
+): Promise<number> {
+  const snap = await db.collection(collectionPath).get();
+  if (snap.empty) return 0;
+  const targets = snap.docs.filter((d) => predicate(d));
+  let deleted = 0;
+
+  for (let i = 0; i < targets.length; i += 400) {
+    const chunk = targets.slice(i, i + 400);
+    const batch = db.batch();
+    chunk.forEach((docSnap) => {
+      batch.delete(docSnap.ref, { lastUpdateTime: docSnap.updateTime });
+    });
+    try {
+      await batch.commit();
+      deleted += chunk.length;
+    } catch {
+      // A document in this chunk may have been replaced concurrently (precondition mismatch).
+      // Re-verify each candidate individually inside a transaction so newer-run docs survive.
+      for (const docSnap of chunk) {
+        const didDelete = await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(docSnap.ref);
+          if (!fresh.exists || !predicate(fresh)) return false;
+          tx.delete(docSnap.ref);
+          return true;
+        });
+        if (didDelete) deleted += 1;
+      }
+    }
+  }
+
+  return deleted;
+}
+
+function extractCreatedAtMs(value: unknown): number | null {
+  if (!value) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof (value as { toMillis?: unknown }).toMillis === "function") {
+    const ms = (value as { toMillis: () => number }).toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+async function deleteSubmissionsByOwner(
+  uid: string,
+  options?: { createdBeforeMs?: number }
+): Promise<number> {
   const colRef = db.collection("submissions");
+  const createdBeforeMs = options?.createdBeforeMs;
+
+  if (typeof createdBeforeMs === "number") {
+    const snap = await colRef.where("ownerUid", "==", uid).get();
+    if (snap.empty) return 0;
+    const targets = snap.docs.filter((d) => {
+      const ms = extractCreatedAtMs(d.data()?.createdAt);
+      // Preserve reports created at/after reset start or without a verifiable timestamp.
+      return ms !== null && ms < createdBeforeMs;
+    });
+    let deleted = 0;
+    for (let i = 0; i < targets.length; i += 400) {
+      const chunk = targets.slice(i, i + 400);
+      const batch = db.batch();
+      chunk.forEach((docSnap) => {
+        batch.delete(docSnap.ref, { lastUpdateTime: docSnap.updateTime });
+      });
+      await batch.commit();
+      deleted += chunk.length;
+    }
+    return deleted;
+  }
+
   let deleted = 0;
   while (true) {
     const snap = await colRef.where("ownerUid", "==", uid).limit(400).get();
@@ -85,6 +158,7 @@ const firestoreAccessCodeStore: AccessCodeStoreAdapter = {
   },
   deleteCollectionDocs: deleteCollectionInBatches,
   deleteMatchingDocs: deleteMatchingDocsInBatches,
+  deleteMatchingDocsSafely: deleteMatchingDocsSafelyInBatches,
   deleteDoc: async (ref: DocRefLike) => {
     await db.doc(ref.path).delete();
   },
@@ -482,21 +556,42 @@ export const newGame = https.onRequest((req, res) => {
     }
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
+      const onlyIfMissing = req.body?.onlyIfMissing === true;
       try {
-        // Atomically replace character with a new server-managed runId before deleting any subcollection docs.
         const newRunId = randomUUID();
-        await resetCharacterRunCore({
+
+        if (onlyIfMissing) {
+          // Idempotent initial provisioning: never overwrites or resets an existing character.
+          await createInitialCharacterIfMissingCore({
+            store: firestoreAccessCodeStore,
+            uid,
+            newRunId,
+            buildNewCharacter: (runId) => createNewCharacter("Nameless", uid, runId),
+          });
+          const liveCharDoc = await db.collection("characters").doc(uid).get();
+          res.status(200).send(liveCharDoc.data() || null);
+          return;
+        }
+
+        // Capture timestamp before commit so cleanup never deletes submissions filed in a newer run.
+        const resetStartedAtMs = Date.now();
+
+        // Atomically replace character with a new server-managed runId before deleting any subcollection docs.
+        const resetResult = await resetCharacterRunCore({
           store: firestoreAccessCodeStore,
           uid,
           newRunId,
           buildNewCharacter: (runId) => createNewCharacter("Nameless", uid, runId),
         });
 
-        // Best-effort post-commit cleanup of stale run docs (never touches live runId docs).
+        // Best-effort post-commit cleanup strictly scoped to the replaced runId.
         try {
           await Promise.all([
-            cleanupStaleRunSubcollections(firestoreAccessCodeStore, uid),
-            deleteSubmissionsByOwner(uid),
+            cleanupStaleRunSubcollections(firestoreAccessCodeStore, uid, {
+              previousRunId: resetResult.previousRunId,
+              targetRunId: resetResult.runId,
+            }),
+            deleteSubmissionsByOwner(uid, { createdBeforeMs: resetStartedAtMs }),
           ]);
         } catch (cleanupErr) {
           console.error("Post-reset cleanup deferred:", cleanupErr);

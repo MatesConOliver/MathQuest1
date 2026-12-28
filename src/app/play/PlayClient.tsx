@@ -81,7 +81,7 @@ export default function PlayClient() {
     return <LoadingScreen />;
   }
 
-  if (activeStory) {
+  if (activeStory && battle.mode === 'lobby') {
     return <StoryPlayer story={activeStory} onComplete={completeStory} />;
   }
   
@@ -189,6 +189,17 @@ export default function PlayClient() {
           isRetrying={battle.isSyncingCharacter}
           retryFailed={battle.syncCharacterFailed}
           onRetry={battle.handleRetryCharacterSync}
+        />
+      );
+    case 'stale_run':
+      return (
+        <SaveRecoveryScreen
+          variant="stale_run"
+          outcome={battle.pendingSaveOutcome || battle.postWriteSyncOutcome || 'win'}
+          isRetrying={false}
+          retryFailed={false}
+          onRetry={battle.handleReturnToMap}
+          onReturnToMap={battle.handleReturnToMap}
         />
       );
     default:

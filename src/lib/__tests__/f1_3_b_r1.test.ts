@@ -142,6 +142,9 @@ function createR1Store(seed: Record<string, Record<string, unknown>> = {}) {
       }
       return targets.length;
     },
+    async deleteMatchingDocsSafely(col: string, predicate: (d: DocSnapLike) => boolean): Promise<number> {
+      return this.deleteMatchingDocs ? this.deleteMatchingDocs(col, predicate) : 0;
+    },
     async deleteDoc(ref: DocRefLike): Promise<void> {
       docs.delete(ref.path);
       writes += 1;
@@ -451,14 +454,15 @@ test('R1-03', 'S5-S8, S18: Ordinary play/map/shop remain usable during isolated 
   );
 });
 
-test('R1-04', 'S12-S14: useGameData & PlayClient isolate accessGrants, avoid infinite spinner, and preserve /character/new only on confirmed missing doc', () => {
+test('R1-04', 'S12-S14: useGameData & PlayClient isolate accessGrants, avoid infinite spinner, and redirect confirmed missing doc to /login', () => {
   // accessGrants must NOT be inside the core Promise.all with characters/encounters/items.
-  const promiseAllBlock = useGameDataSrc.match(/Promise\.all\(\[[\s\S]*?\]\);/);
+  const promiseAllBlock = useGameDataSrc.match(/Promise\.all\(\[[\s\S]*?\]\)/);
   assert.ok(promiseAllBlock);
   assert.equal(promiseAllBlock![0].includes('accessGrants'), false);
   assert.ok(useGameDataSrc.includes('loadOptionalAccessGrants('));
   assert.ok(useGameDataSrc.includes('setLoadError(true)'));
-  assert.ok(useGameDataSrc.includes("router.push('/character/new')"));
+  assert.ok(useGameDataSrc.includes("router.replace('/login')"));
+  assert.equal(useGameDataSrc.includes('/character/new'), false);
 
   // PlayClient renders explicit recovery screen before LoadingScreen fallback.
   assert.ok(playClientSrc.includes('loadError && !character'));

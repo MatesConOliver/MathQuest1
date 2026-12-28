@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { callApi } from '@/lib/firebase';
+import { isTimeoutError, LOAD_TIMEOUTS } from '@/lib/characterRun';
 import { isValidLocationDoc } from '@/lib/export/sanitize';
 import {
   ACCESS_CODE_SERVICE_UNAVAILABLE_GM_MSG,
@@ -51,7 +52,14 @@ export function AccessCodesPanel() {
   const [manualCopyCode, setManualCopyCode] = useState<string | null>(null);
   const [confirmDeleteCode, setConfirmDeleteCode] = useState<AccessCodeDoc | null>(null);
 
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
   const loadData = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
     setLoading(true);
     setLoadError('');
     try {
@@ -59,7 +67,15 @@ export function AccessCodesPanel() {
         codes: AccessCodeDoc[];
         locations?: Array<Record<string, unknown> & { id: string }>;
         subAreas?: SubArea[];
-      }>('listAccessCodes', { includeCatalog: true });
+      }>(
+        'listAccessCodes',
+        { includeCatalog: true },
+        { signal: controller.signal, timeoutMs: LOAD_TIMEOUTS.GM_PANEL_MS }
+      );
+
+      if (controller.signal.aborted || !mountedRef.current || loadAbortRef.current !== controller) {
+        return;
+      }
 
       const rawLocations = Array.isArray(listResp?.locations) ? listResp.locations : [];
       const rawSubAreas = Array.isArray(listResp?.subAreas) ? listResp.subAreas : [];
@@ -81,19 +97,30 @@ export function AccessCodesPanel() {
         prev && validLocations.some((l) => l.id === prev) ? prev : validLocations[0]?.id || ''
       );
     } catch (error) {
+      if (!mountedRef.current || loadAbortRef.current !== controller) return;
+      if (controller.signal.aborted && !isTimeoutError(error)) return;
       console.error('Failed to load access codes panel.');
       setLoadError(
-        isAccessCodeServiceUnavailableError(error)
+        isTimeoutError(error)
+          ? 'Loading access codes timed out. Please try again.'
+          : isAccessCodeServiceUnavailableError(error)
           ? ACCESS_CODE_SERVICE_UNAVAILABLE_GM_MSG
           : 'Could not load access codes. Please try again.'
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadData();
+    return () => {
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+    };
   }, [loadData]);
 
   const filteredSubAreasForForm = useMemo(

@@ -2,9 +2,16 @@
 
 import { useEffect, useRef, useState, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { auth, db } from "@/lib/firebase";
+import { auth, db, updateCharacterIfRunMatches } from "@/lib/firebase";
+import {
+  isStaleRunError,
+  normalizeRunId,
+  runIdsMatch,
+  STALE_RUN_ACTION_MSG,
+  StaleRunError,
+} from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { doc, onSnapshot, updateDoc, collection, getDocs, increment, runTransaction } from "firebase/firestore";
+import { doc, onSnapshot, collection, getDocs, increment, runTransaction } from "firebase/firestore";
 import { GameItem, InventoryItem, Character } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { BlockMath } from 'react-katex';
@@ -638,7 +645,12 @@ export default function CharacterPage() {
                   syncUpdates[`pkmAchievements.${actId}`] = entry;
                 }
               }
-              updateDoc(doc(db, "characters", u.uid), syncUpdates).catch(console.error);
+              const syncRunId = normalizeRunId(charData.runId);
+              updateCharacterIfRunMatches(u.uid, syncRunId, syncUpdates).catch((syncErr) => {
+                if (!isStaleRunError(syncErr)) {
+                  console.error(syncErr);
+                }
+              });
             }
           }
           setChar(charData);
@@ -745,10 +757,9 @@ export default function CharacterPage() {
     }
 
     setIsSaving(true); // Disable the button immediately
+    const expectedRunId = normalizeRunId(char.runId);
     try {
-      const charRef = doc(db, "characters", user.uid);
-      
-      await updateDoc(charRef, {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
           "stats.a": increment(a),
           "stats.b": increment(b),
           "stats.c": increment(c),
@@ -761,6 +772,11 @@ export default function CharacterPage() {
       playSfx("/upgrade-sfx.mp3");
 
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setMsg(STALE_RUN_ACTION_MSG);
+        setPendingUpgrades({ a:0, b:0, c:0, d:0 });
+        return;
+      }
       console.error("Error upgrading stats:", error);
       setMsg("Error saving stats.");
       setPendingUpgrades({ a:0, b:0, c:0, d:0 });
@@ -819,15 +835,17 @@ export default function CharacterPage() {
     const newHp = resolveHpAfterEquipmentChange(newEquipment);
     if (newHp === null) return;
 
-    setChar({ ...char, equipment: newEquipment, hp: newHp });
-
+    const expectedRunId = normalizeRunId(char.runId);
     try {
-        await updateDoc(doc(db, "characters", user.uid), {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, {
             [`equipment.${slot}`]: item.instanceId,
             hp: newHp
         });
+        setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: newEquipment, hp: newHp } : prev);
         setMsg(`⚔️ Equipped ${def.name}!`);
-    } catch (e) { setMsg("Error equipping item."); }
+    } catch (e) {
+        setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error equipping item.");
+    }
   };
 
   const handleUnequip = async (slot: string) => {
@@ -837,9 +855,14 @@ export default function CharacterPage() {
     const newHp = resolveHpAfterEquipmentChange(newEquipment);
     if (newHp === null) return;
 
-    setChar({ ...char, equipment: newEquipment, hp: newHp });
-    await updateDoc(doc(db, "characters", user.uid), { [`equipment.${slot}`]: null, hp: newHp });
-    setMsg(`Un-equipped item from ${slot}.`);
+    const expectedRunId = normalizeRunId(char.runId);
+    try {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, { [`equipment.${slot}`]: null, hp: newHp });
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: newEquipment, hp: newHp } : prev);
+      setMsg(`Un-equipped item from ${slot}.`);
+    } catch (e) {
+      setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error unequipping item.");
+    }
   };
 
   const handleSell = async (item: InventoryItem) => {
@@ -862,17 +885,21 @@ export default function CharacterPage() {
 
     const newInventory = char.inventory.filter(i => i.instanceId !== item.instanceId);
     const newGold = (char.gold || 0) + sellPrice;
-    
-    setChar({ ...char, inventory: newInventory, gold: newGold });
+    const expectedRunId = normalizeRunId(char.runId);
 
-    await updateDoc(doc(db, "characters", user.uid), {
-        inventory: newInventory,
-        gold: newGold
-    });
-
-    playSfx("/item-sold.mp3");
-    setMsg(`💰 Sold ${def.name}${isBroken ? ' (Broken)' : ''} for ${sellPrice} G!`);
-    setTimeout(() => setMsg(""), 2500);
+    try {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
+          inventory: newInventory,
+          gold: newGold
+      });
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: newInventory, gold: newGold } : prev);
+      playSfx("/item-sold.mp3");
+      setMsg(`💰 Sold ${def.name}${isBroken ? ' (Broken)' : ''} for ${sellPrice} G!`);
+      setTimeout(() => setMsg(""), 2500);
+    } catch (e) {
+      setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error selling item.");
+      setTimeout(() => setMsg(""), 2500);
+    }
   };
 
   const handleCopyCode = async (activityId: string, code: string) => {
@@ -898,22 +925,28 @@ export default function CharacterPage() {
     // Gold Bounty Pouch / GM Message Consumable
     if (item.itemId === 'gift_gold_bounty' || item.itemId === 'gift_gm_note' || item.customData?.goldAmount !== undefined || def?.goldValue) {
         const goldAmt = item.customData?.goldAmount ?? (def?.goldValue ?? 0);
+        const expectedRunId = normalizeRunId(char.runId);
         const newGold = (char.gold || 0) + goldAmt;
         const newInventory = char.inventory.filter(i => (i.instanceId ? i.instanceId !== item.instanceId : i.itemId !== item.itemId));
 
-        setChar({ ...char, gold: newGold, inventory: newInventory });
-        await updateDoc(doc(db, "characters", user.uid), {
-            ...(goldAmt > 0 ? { gold: increment(goldAmt) } : {}),
-            inventory: newInventory
-        });
-        playSfx("/item-sold.mp3");
-        const gmNote = item.customData?.reason ? ` • "${item.customData.reason}"` : "";
-        if (goldAmt > 0) {
-          setMsg(`💰 Opened ${item.customData?.title || def?.name || "Gold Bounty Pouch"}! Claimed +${goldAmt} Gold!${gmNote}`);
-        } else {
-          setMsg(`📜 Read ${item.customData?.title || "GM Message Scroll"}!${gmNote}`);
+        try {
+          await updateCharacterIfRunMatches(user.uid, expectedRunId, {
+              ...(goldAmt > 0 ? { gold: increment(goldAmt) } : {}),
+              inventory: newInventory
+          });
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, gold: newGold, inventory: newInventory } : prev);
+          playSfx("/item-sold.mp3");
+          const gmNote = item.customData?.reason ? ` • "${item.customData.reason}"` : "";
+          if (goldAmt > 0) {
+            setMsg(`💰 Opened ${item.customData?.title || def?.name || "Gold Bounty Pouch"}! Claimed +${goldAmt} Gold!${gmNote}`);
+          } else {
+            setMsg(`📜 Read ${item.customData?.title || "GM Message Scroll"}!${gmNote}`);
+          }
+          setTimeout(() => setMsg(""), 6000);
+        } catch (err) {
+          setMsg(isStaleRunError(err) ? STALE_RUN_ACTION_MSG : "Could not open item. Please try again.");
+          setTimeout(() => setMsg(""), 4000);
         }
-        setTimeout(() => setMsg(""), 6000);
         return;
     }
 
@@ -928,6 +961,7 @@ export default function CharacterPage() {
           return;
         }
 
+        const expectedRunId = normalizeRunId(char.runId);
         rareCandyInFlightRef.current.add(item.instanceId);
         try {
           const charRef = doc(db, "characters", user.uid);
@@ -937,6 +971,10 @@ export default function CharacterPage() {
               return null;
             }
             const currentData = snap.data() as Character;
+            const actualRunId = normalizeRunId(currentData.runId);
+            if (!runIdsMatch(expectedRunId, actualRunId)) {
+              throw new StaleRunError('stale_run', expectedRunId, actualRunId);
+            }
             const currentInv = Array.isArray(currentData.inventory) ? currentData.inventory : [];
             if (!currentInv.some(i => i.instanceId === item.instanceId)) {
               return null;
@@ -1024,6 +1062,11 @@ export default function CharacterPage() {
           );
           setTimeout(() => setMsg(""), committed.hasNewMilestone ? 4500 : 3000);
         } catch (error) {
+          if (isStaleRunError(error)) {
+            setMsg(STALE_RUN_ACTION_MSG);
+            setTimeout(() => setMsg(""), 4000);
+            return;
+          }
           console.error("Error using Rare Candy:", error);
           setMsg("Could not use Rare Candy. Please try again.");
           setTimeout(() => setMsg(""), 3000);
@@ -1056,15 +1099,21 @@ export default function CharacterPage() {
         const healAmt = calculatePotionHealAmount(def, derivedStats.maxHp);
         const newHp = Math.min(derivedStats.maxHp, currentHp + healAmt);
 
+        const expectedRunId = normalizeRunId(char.runId);
         const newInventory = char.inventory.filter(i => (i.instanceId ? i.instanceId !== item.instanceId : i.itemId !== item.itemId));
-        setChar({ ...char, inventory: newInventory, hp: newHp });
-        await updateDoc(doc(db, "characters", user.uid), {
-            hp: newHp,
-            inventory: newInventory
-        });
-        playSfx("/potion-drink.mp3");
-        setMsg(`🧪 Drank ${def.name}! Restored health to ${newHp}/${derivedStats.maxHp} HP`);
-        setTimeout(() => setMsg(""), 3000);
+        try {
+          await updateCharacterIfRunMatches(user.uid, expectedRunId, {
+              hp: newHp,
+              inventory: newInventory
+          });
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: newInventory, hp: newHp } : prev);
+          playSfx("/potion-drink.mp3");
+          setMsg(`🧪 Drank ${def.name}! Restored health to ${newHp}/${derivedStats.maxHp} HP`);
+          setTimeout(() => setMsg(""), 3000);
+        } catch (err) {
+          setMsg(isStaleRunError(err) ? STALE_RUN_ACTION_MSG : "Could not use potion. Please try again.");
+          setTimeout(() => setMsg(""), 3000);
+        }
         return;
     }
 
@@ -1092,27 +1141,27 @@ export default function CharacterPage() {
 
     const currentVal = char.stats?.[key] || 0;
     const newStats = { ...(char.stats || {}), [key]: currentVal + 1 };
-    
-    setChar({ 
-        ...char, 
-        stats: newStats as any, 
-        unspentPoints: points - 1 
-    });
+    const expectedRunId = normalizeRunId(char.runId);
 
     try {
-        await updateDoc(doc(db, "characters", user.uid), {
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, {
             [`stats.${key}`]: increment(1),
             unspentPoints: increment(-1)
         });
+        setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { 
+            ...prev, 
+            stats: newStats as any, 
+            unspentPoints: points - 1 
+        } : prev);
         playSfx("/upgrade-sfx.mp3");
         setMsg(`Upgraded Stat ${key.toUpperCase()}!`);
     } catch (e) {
-        setMsg("Error saving stats.");
+        setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error saving stats.");
     }
   };
 
   if (loading) return <div className="p-10 text-center">Loading Character...</div>;
-  if (!char) return <div className="p-10 text-center">No character found. <Link href="/create" className="underline">Create one?</Link></div>;
+  if (!char) return <div className="p-10 text-center">No character found. <Link href="/login" className="underline">Return to login</Link></div>;
 
   return (
     <main className="min-h-screen p-6 max-w-4xl mx-auto space-y-8">

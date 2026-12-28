@@ -2,9 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { auth, callApi, db } from "@/lib/firebase";
+import { auth, callApi, db, updateCharacterIfRunMatches } from "@/lib/firebase";
+import {
+  isStaleRunError,
+  LOAD_TIMEOUTS,
+  normalizeRunId,
+  STALE_RUN_ACTION_MSG,
+} from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { arrayRemove, arrayUnion, collection, getDocs, orderBy, query, doc, getDoc, where, updateDoc, onSnapshot } from "firebase/firestore";
+import { arrayRemove, arrayUnion, collection, getDocs, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
 import Link from "next/link";
 import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
@@ -188,6 +194,8 @@ function MapContent() {
   const [unlockedSubAreas, setUnlockedSubAreas] = useState<{ [key: string]: UnlockedSubArea }>({});
   const [accessGrants, setAccessGrants] = useState<AccessGrant[]>([]);
   const [accessGrantsUnavailable, setAccessGrantsUnavailable] = useState(false);
+  const [accessGrantsRetryNonce, setAccessGrantsRetryNonce] = useState(0);
+  const [isRetryingAccessGrants, setIsRetryingAccessGrants] = useState(false);
   
   const [panelSubAreas, setPanelSubAreas] = useState<SubArea[]>([]);
   const [panelEncounters, setPanelEncounters] = useState<EncounterDoc[]>([]);
@@ -207,35 +215,59 @@ function MapContent() {
 
   const [animatingOutLocationIds, setAnimatingOutLocationIds] = useState<Set<string>>(new Set());
   const processingFlagRef = useRef<string | null>(null);
+  const processingRunIdRef = useRef<string | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const progressionGenRef = useRef(0);
+  const storyAbortRef = useRef<AbortController | null>(null);
   const redeemingRef = useRef(false);
   const restoredSubAreaParamRef = useRef<string | null>(null);
   const hasExplicitlyClosedLocationRef = useRef(false);
   
   const selectedLocationMeta = selectedLocation ? getMapMetaForLocation(selectedLocation.id) : null;
 
-  const finalizeProgression = useCallback(async (flag: string, storyId?: string) => {
-    if (!user) return;
+  const finalizeProgression = useCallback(
+    async (flag: string, storyId?: string, expectedRunIdOverride?: string | null) => {
+      if (!user) return;
+      const expectedRunId =
+        expectedRunIdOverride !== undefined
+          ? expectedRunIdOverride
+          : activeRunIdRef.current;
 
-    const updates: { [key: string]: any } = {
-      pendingProgressionFlags: arrayRemove(flag),
-    };
-    if (storyId) updates.completedStoryEvents = arrayUnion(storyId);
+      const updates: { [key: string]: any } = {
+        pendingProgressionFlags: arrayRemove(flag),
+      };
+      if (storyId) updates.completedStoryEvents = arrayUnion(storyId);
 
-    await updateDoc(doc(db, "characters", user.uid), updates);
-    setCharacter(prev => applyFinalizedProgressionToCharacter(prev, flag, storyId));
-    setAnimatingOutLocationIds(prev => {
-      const next = new Set(prev);
-      locations
-        .filter(location => location.unlockRequirements?.storyFlags?.includes(flag))
-        .forEach(location => next.delete(location.id));
-      return next;
-    });
-    if (sessionStorage.getItem("pendingStoryFlag") === flag) {
-      sessionStorage.removeItem("pendingStoryFlag");
-    }
-    processingFlagRef.current = null;
-    setActiveStory(null);
-  }, [user, locations]);
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
+
+      // Ignore local state updates if the live character switched to another run while awaiting.
+      if (activeRunIdRef.current !== expectedRunId) return;
+
+      setCharacter(prev => {
+        if (!prev || normalizeRunId(prev.runId) !== expectedRunId) return prev;
+        return applyFinalizedProgressionToCharacter(prev, flag, storyId);
+      });
+      setAnimatingOutLocationIds(prev => {
+        const next = new Set(prev);
+        locations
+          .filter(location => location.unlockRequirements?.storyFlags?.includes(flag))
+          .forEach(location => next.delete(location.id));
+        return next;
+      });
+      if (sessionStorage.getItem("pendingStoryFlag") === flag) {
+        sessionStorage.removeItem("pendingStoryFlag");
+      }
+      processingFlagRef.current = null;
+      processingRunIdRef.current = null;
+      setActiveStory(null);
+    },
+    [user, locations]
+  );
+
+  const handleRetryAccessGrants = useCallback(() => {
+    setIsRetryingAccessGrants(true);
+    setAccessGrantsRetryNonce((n) => n + 1);
+  }, []);
 
   const handleCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -253,13 +285,16 @@ function MapContent() {
     setCodeMessage("");
     setCodeMessageSuccess(false);
 
+    const requestRunId = activeRunIdRef.current;
+
     try {
       const response = await callApi<RedeemAccessCodeResponse>('redeemAccessCode', {
         code: validated.displayCode,
-        expectedRunId: character?.runId ?? null,
+        expectedRunId: requestRunId,
       });
 
-      if (response.grant) {
+      // Ignore grant merge if a New Game started while the redemption request was in flight.
+      if (response.grant && activeRunIdRef.current === requestRunId) {
         setAccessGrants((prev) => mergeAccessGrant(prev, response.grant));
       }
 
@@ -308,7 +343,7 @@ function MapContent() {
     return () => unsubscribe();
   }, []);
 
-  // Real-time synchronization for Character, Locations, Unlocked Sub-Areas, and Exceptional Access Grants
+  // Real-time synchronization for Character, Locations, and Unlocked Sub-Areas
   useEffect(() => {
     if (!user) return;
 
@@ -316,7 +351,20 @@ function MapContent() {
 
     const unsubChar = onSnapshot(doc(db, "characters", user.uid), (docSnap) => {
       if (docSnap.exists()) {
-        setCharacter(docSnap.data() as Character);
+        const nextChar = docSnap.data() as Character;
+        const nextRunId = normalizeRunId(nextChar.runId);
+        if (activeRunIdRef.current !== nextRunId) {
+          // Run changed (e.g., New Game in another tab): invalidate in-flight progression & stories.
+          activeRunIdRef.current = nextRunId;
+          progressionGenRef.current += 1;
+          storyAbortRef.current?.abort();
+          storyAbortRef.current = null;
+          processingFlagRef.current = null;
+          processingRunIdRef.current = null;
+          setActiveStory(null);
+          setAnimatingOutLocationIds(new Set());
+        }
+        setCharacter(nextChar);
       }
       setLoading(false);
     }, (err) => {
@@ -338,7 +386,23 @@ function MapContent() {
       console.error("Error subscribing to unlocked sub-areas:", err);
     });
 
+    return () => {
+      storyAbortRef.current?.abort();
+      storyAbortRef.current = null;
+      unsubChar();
+      unsubLocs();
+      unsubUnlocked();
+    };
+  }, [user]);
+
+  // Isolated subscription for exceptional Access Grants with explicit retry support
+  // (after a terminal Firestore listener error, Firestore stops emitting until re-subscribed).
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+
     const unsubGrants = onSnapshot(collection(db, `characters/${user.uid}/accessGrants`), (snap) => {
+      if (!active) return;
       const grants: AccessGrant[] = [];
       snap.forEach(d => {
         const parsed = parseAccessGrantDoc(d.id, d.data() as Record<string, unknown>);
@@ -346,20 +410,21 @@ function MapContent() {
       });
       setAccessGrants(grants);
       setAccessGrantsUnavailable(false);
+      setIsRetryingAccessGrants(false);
     }, (err) => {
+      if (!active) return;
       console.error("Error subscribing to access grants:", err);
       // Keep ordinary map progression fully usable; do not erase persisted grants in Firestore.
       setAccessGrants([]);
       setAccessGrantsUnavailable(true);
+      setIsRetryingAccessGrants(false);
     });
 
     return () => {
-      unsubChar();
-      unsubLocs();
-      unsubUnlocked();
+      active = false;
       unsubGrants();
     };
-  }, [user]);
+  }, [user, accessGrantsRetryNonce]);
 
   // If GM updates requirements of the currently viewed location making it locked, auto-return to World Map
   useEffect(() => {
@@ -482,10 +547,18 @@ function MapContent() {
     if (!user || !character || locations.length === 0 || activeStory) return;
 
     const pendingFlag = getNextPendingProgressionFlag(character);
-    if (!pendingFlag || processingFlagRef.current === pendingFlag) return;
+    const originRunId = normalizeRunId(character.runId);
+    if (!pendingFlag || (processingFlagRef.current === pendingFlag && processingRunIdRef.current === originRunId)) {
+      return;
+    }
+
+    const gen = ++progressionGenRef.current;
     processingFlagRef.current = pendingFlag;
+    processingRunIdRef.current = originRunId;
 
     const unlockedLocations = getLocationsUnlockedByPendingFlag(locations, character, pendingFlag);
+    const isStale = () =>
+      gen !== progressionGenRef.current || activeRunIdRef.current !== originRunId;
 
     const runProgression = async () => {
       try {
@@ -494,26 +567,58 @@ function MapContent() {
           locations,
           onUnlockAnimation: async (newlyUnlocked) => {
             await new Promise(resolve => window.setTimeout(resolve, 1000));
+            if (isStale()) return;
             setAnimatingOutLocationIds(prev => new Set([...prev, ...newlyUnlocked.map(location => location.id)]));
             await new Promise(resolve => window.setTimeout(resolve, 3500));
           },
           persistStoryFlag: async (flag) => {
-            await updateDoc(doc(db, "characters", user.uid), {
+            if (isStale()) return;
+            await updateCharacterIfRunMatches(user.uid, originRunId, {
               storyFlags: arrayUnion(flag),
             });
-            setCharacter(prev => applyPendingFlagToCharacter(prev, flag));
+            if (isStale()) return;
+            setCharacter(prev => {
+              if (!prev || normalizeRunId(prev.runId) !== originRunId) return prev;
+              return applyPendingFlagToCharacter(prev, flag);
+            });
           },
-          fetchStoryForFlag: (flag) =>
-            callApi<StoryEvent | null>("getStoryForTrigger", {
-              trigger: "ON_OBJECT_CONDITIONS",
-              triggerCondition: flag,
-            }),
-          finalizeFlag: (flag, storyId) => finalizeProgression(flag, storyId),
+          fetchStoryForFlag: async (flag) => {
+            if (isStale()) return null;
+            const controller = new AbortController();
+            storyAbortRef.current?.abort();
+            storyAbortRef.current = controller;
+            try {
+              const story = await callApi<StoryEvent | null>(
+                "getStoryForTrigger",
+                {
+                  trigger: "ON_OBJECT_CONDITIONS",
+                  triggerCondition: flag,
+                },
+                { signal: controller.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+              );
+              return isStale() ? null : story;
+            } catch (storyErr) {
+              console.error("Story trigger lookup failed or timed out:", storyErr);
+              return null;
+            } finally {
+              if (storyAbortRef.current === controller) {
+                storyAbortRef.current = null;
+              }
+            }
+          },
+          finalizeFlag: async (flag, storyId) => {
+            if (isStale()) return;
+            await finalizeProgression(flag, storyId, originRunId);
+          },
           onStoryReady: (story) => {
+            if (isStale()) return;
             setActiveStory(story as StoryEvent);
           },
         });
       } catch (error) {
+        if (isStale() || isStaleRunError(error)) {
+          return;
+        }
         console.error("Could not finish encounter progression:", error);
         setAnimatingOutLocationIds(prev => {
           const next = new Set(prev);
@@ -521,6 +626,7 @@ function MapContent() {
           return next;
         });
         processingFlagRef.current = null;
+        processingRunIdRef.current = null;
         setCodeMessage("Progress could not be saved. Refresh the map to retry.");
       }
     };
@@ -530,10 +636,19 @@ function MapContent() {
 
   const handleStoryComplete = useCallback(async () => {
     const flag = processingFlagRef.current;
+    const expectedRunId = processingRunIdRef.current;
     if (!flag || !activeStory) return;
     try {
-      await finalizeProgression(flag, activeStory.id);
+      await finalizeProgression(flag, activeStory.id, expectedRunId);
     } catch (error) {
+      if (isStaleRunError(error)) {
+        processingFlagRef.current = null;
+        processingRunIdRef.current = null;
+        setActiveStory(null);
+        setCodeMessageSuccess(false);
+        setCodeMessage(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error("Could not save story completion:", error);
       processingFlagRef.current = flag;
       setActiveStory(null);
@@ -701,13 +816,21 @@ function MapContent() {
                   <Link href="/" className={topActionClass}><GameIcon name="home" fallback="🏠" size="md" className="mr-1.5" />Home</Link>
                 </div>
                 {accessGrantsUnavailable && !codeMessage && (
-                  <p
+                  <div
                     role="status"
                     aria-live="polite"
-                    className="text-xs font-medium text-amber-200/90"
+                    className="flex flex-wrap items-center gap-2 text-xs font-medium text-amber-200/90"
                   >
-                    {ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE}
-                  </p>
+                    <span>{ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE}</span>
+                    <button
+                      type="button"
+                      onClick={handleRetryAccessGrants}
+                      disabled={isRetryingAccessGrants}
+                      className="underline font-semibold text-amber-100 hover:text-white disabled:opacity-60"
+                    >
+                      {isRetryingAccessGrants ? "Retrying..." : "Try again"}
+                    </button>
+                  </div>
                 )}
                 {codeMessage && (
                   <p

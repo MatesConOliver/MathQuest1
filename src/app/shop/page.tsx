@@ -1,11 +1,18 @@
 "use client";
 
 import { useEffect, useState, Suspense, useMemo } from "react";
-import { auth, db } from "@/lib/firebase";
+import { auth, db, updateCharacterIfRunMatches } from "@/lib/firebase";
+import {
+  isStaleRunError,
+  LOAD_TIMEOUTS,
+  normalizeRunId,
+  STALE_RUN_ACTION_MSG,
+  withTimeout,
+} from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
 import { 
   doc, getDoc, getDocs, collection, 
-  updateDoc, increment, arrayUnion 
+  increment, arrayUnion 
 } from "firebase/firestore";
 import { AccessGrant, Character, GameItem, GameLocation, EncounterDoc, InventoryItem, SubArea, UnlockedSubArea } from "@/types/game";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -110,6 +117,7 @@ function ShopContent() {
     }
 
     let cancelled = false;
+    const cancelPendingReads: Array<() => void> = [];
     // Immediately clear previous encounter state so stale products or permissions can never leak.
     setLoading(true);
     setShopStatus('loading');
@@ -117,6 +125,12 @@ function ShopContent() {
     setItems([]);
     setSelectedBuyItem(null);
     setAccessGrantsUnavailable(false);
+
+    const runBounded = <T,>(fn: () => Promise<T>, timeoutMs: number, label: string): Promise<T> => {
+      const handle = withTimeout(() => fn(), timeoutMs, label);
+      cancelPendingReads.push(handle.cancel);
+      return handle.promise;
+    };
 
     const unsub = onAuthStateChanged(auth, async (u) => {
       if (cancelled) return;
@@ -129,10 +143,15 @@ function ShopContent() {
       let loadedChar: Character | null = null;
       let activeEncounter: EncounterDoc | null = null;
       try {
-        const [charSnap, encSnap] = await Promise.all([
-          getDoc(doc(db, "characters", u.uid)),
-          getDoc(doc(db, "encounters", encounterId)),
-        ]);
+        const [charSnap, encSnap] = await runBounded(
+          () =>
+            Promise.all([
+              getDoc(doc(db, "characters", u.uid)),
+              getDoc(doc(db, "encounters", encounterId)),
+            ]),
+          LOAD_TIMEOUTS.ESSENTIAL_MS,
+          'Shop encounter load'
+        );
         if (cancelled) return;
         if (charSnap.exists()) {
           loadedChar = charSnap.data() as Character;
@@ -168,11 +187,16 @@ function ShopContent() {
       }
 
       try {
-        const [locSnap, subSnap, unlockedSnap] = await Promise.all([
-          getDoc(doc(db, "locations", activeEncounter.locationId)),
-          getDoc(doc(db, "subAreas", activeEncounter.subAreaId)),
-          getDocs(collection(db, `characters/${u.uid}/unlockedSubAreas`)),
-        ]);
+        const [locSnap, subSnap, unlockedSnap] = await runBounded(
+          () =>
+            Promise.all([
+              getDoc(doc(db, "locations", activeEncounter.locationId)),
+              getDoc(doc(db, "subAreas", activeEncounter.subAreaId)),
+              getDocs(collection(db, `characters/${u.uid}/unlockedSubAreas`)),
+            ]),
+          LOAD_TIMEOUTS.ESSENTIAL_MS,
+          'Shop location load'
+        );
         if (cancelled) return;
 
         const locDoc = locSnap.exists()
@@ -214,15 +238,23 @@ function ShopContent() {
         let authorized = ordinarilyReachable;
 
         if (!ordinarilyReachable) {
-          const grantsResult = await loadOptionalAccessGrants(async () => {
-            const grantsSnap = await getDocs(collection(db, `characters/${u.uid}/accessGrants`));
-            const parsed: AccessGrant[] = [];
-            grantsSnap.forEach((d) => {
-              const grant = parseAccessGrantDoc(d.id, d.data() as Record<string, unknown>);
-              if (grant) parsed.push(grant);
-            });
-            return parsed;
-          }, loadedChar);
+          const grantsResult = await loadOptionalAccessGrants(
+            () =>
+              runBounded(
+                async () => {
+                  const grantsSnap = await getDocs(collection(db, `characters/${u.uid}/accessGrants`));
+                  const parsed: AccessGrant[] = [];
+                  grantsSnap.forEach((d) => {
+                    const grant = parseAccessGrantDoc(d.id, d.data() as Record<string, unknown>);
+                    if (grant) parsed.push(grant);
+                  });
+                  return parsed;
+                },
+                LOAD_TIMEOUTS.ACCESS_GRANTS_MS,
+                'Shop access grants load'
+              ),
+            loadedChar
+          );
           if (cancelled) return;
           grantsUnavailable = grantsResult.unavailable;
 
@@ -261,7 +293,11 @@ function ShopContent() {
       }
 
       try {
-        const itemsSnap = await getDocs(collection(db, "items"));
+        const itemsSnap = await runBounded(
+          () => getDocs(collection(db, "items")),
+          LOAD_TIMEOUTS.ESSENTIAL_MS,
+          'Shop catalog load'
+        );
         if (cancelled) return;
         const map: Record<string, GameItem> = {};
         const shopItems: GameItem[] = [];
@@ -299,6 +335,7 @@ function ShopContent() {
     });
     return () => {
       cancelled = true;
+      cancelPendingReads.forEach((cancel) => cancel());
       unsub();
     };
   }, [router, encounterId, reloadNonce]);
@@ -411,25 +448,29 @@ function ShopContent() {
     }
 
     setMsg("Purchasing...");
+    const expectedRunId = normalizeRunId(character.runId);
     try {
-      const charRef = doc(db, "characters", user.uid);
       const newItem = createInventoryItemInstance(item.id, item);
 
-      await updateDoc(charRef, {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
         gold: increment(-item.price),
         inventory: arrayUnion(newItem)
       });
 
-      setCharacter(prev => prev ? ({
+      setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
         gold: prev.gold - item.price,
         inventory: [...(prev.inventory || []), newItem]
-      }) : null);
+      }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
       setMsg(`Acquired ${item.name}!`);
       setTimeout(() => setMsg(""), 2200);
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error(error);
       setMsg("Purchase failed");
       setTimeout(() => setMsg(""), 2200);
@@ -453,27 +494,31 @@ function ShopContent() {
     const broken = isBroken(invItem, def);
 
     setMsg(`Selling ${itemName}...`);
+    const expectedRunId = normalizeRunId(character.runId);
     try {
-      const charRef = doc(db, "characters", user.uid);
       const updatedInventory = (character.inventory || []).filter(
         i => i.instanceId !== invItem.instanceId
       );
 
-      await updateDoc(charRef, {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
         gold: increment(sellPrice),
         inventory: updatedInventory,
       });
 
-      setCharacter(prev => prev ? ({
+      setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
         gold: prev.gold + sellPrice,
         inventory: updatedInventory,
-      }) : null);
+      }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
       setMsg(`Sold ${itemName}${broken ? ' (Scrap)' : ''} for +${sellPrice} Gold`);
       setTimeout(() => setMsg(""), 2500);
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error(error);
       setMsg("Failed to sell item");
       setTimeout(() => setMsg(""), 2200);
@@ -524,27 +569,31 @@ function ShopContent() {
     }
 
     setMsg("Smithing & repairing weapon...");
+    const expectedRunId = normalizeRunId(character.runId);
     try {
-      const charRef = doc(db, "characters", user.uid);
       const updatedInventory = (character.inventory || []).map(i =>
         i.instanceId === invItem.instanceId ? repairedInstance : i
       );
 
-      await updateDoc(charRef, {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
         gold: increment(-repairCost),
         inventory: updatedInventory
       });
 
-      setCharacter(prev => prev ? ({
+      setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
         gold: prev.gold - repairCost,
         inventory: updatedInventory
-      }) : null);
+      }) : prev);
 
       if (playSfx) playSfx("/upgrade-sfx.mp3");
       setMsg(`Repaired ${def?.name || "weapon"} back to pristine condition!`);
       setTimeout(() => setMsg(""), 2500);
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
       console.error(error);
       setMsg("Failed to repair item");
       setTimeout(() => setMsg(""), 2200);

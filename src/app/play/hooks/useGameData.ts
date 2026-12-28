@@ -1,15 +1,31 @@
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { User } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
-import { collection, getDocs } from 'firebase/firestore';
-import { Character, EncounterDoc, FoeDoc, GameItem, GameLocation, StoryEvent, SubArea, UnlockedSubArea } from '@/types/game';
-import { getAllDocs, getDoc, callApi, updateDoc, db } from '@/lib/firebase';
+import { arrayUnion, collection, getDocs } from 'firebase/firestore';
+import {
+  AccessGrant,
+  Character,
+  EncounterDoc,
+  FoeDoc,
+  GameItem,
+  GameLocation,
+  StoryEvent,
+  SubArea,
+  UnlockedSubArea,
+} from '@/types/game';
+import { getAllDocs, getDoc, callApi, updateCharacterIfRunMatches, db } from '@/lib/firebase';
 import {
   ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
   loadOptionalAccessGrants,
   parseAccessGrantDoc,
 } from '@/lib/accessCodes';
+import {
+  isStaleRunError,
+  LOAD_TIMEOUTS,
+  normalizeRunId,
+  withTimeout,
+} from '@/lib/characterRun';
 import { isEncounterReachable } from '@/lib/unlock';
 
 export function useGameData(user: User | null) {
@@ -27,41 +43,84 @@ export function useGameData(user: User | null) {
   const [reloadNonce, setReloadNonce] = useState(0);
   const router = useRouter();
 
+  const generationRef = useRef(0);
+  const activeUidRef = useRef<string | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const activeStoryOriginRef = useRef<{ uid: string; runId: string | null } | null>(null);
+
+  useEffect(() => {
+    activeRunIdRef.current = normalizeRunId(character?.runId);
+  }, [character?.runId]);
+
   const retryLoad = useCallback(() => {
     setReloadNonce((n) => n + 1);
   }, []);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      generationRef.current += 1;
+      activeUidRef.current = null;
+      activeRunIdRef.current = null;
+      activeStoryOriginRef.current = null;
+      setCharacter(null);
+      setActiveStory(null);
+      return;
+    }
+
+    const gen = ++generationRef.current;
+    activeUidRef.current = user.uid;
     let cancelled = false;
+    let cancelEssential: (() => void) | null = null;
+    let cancelGrants: (() => void) | null = null;
+    const storyAbortController = new AbortController();
+
+    const isStillCurrent = () =>
+      !cancelled && generationRef.current === gen && activeUidRef.current === user.uid;
 
     const fetchGameData = async () => {
       setIsLoading(true);
       setLoadError(false);
       setAccessGrantsUnavailable(false);
+      setActiveStory(null);
+      activeStoryOriginRef.current = null;
       setMsg('');
 
       try {
-        // Core game data MUST succeed together; optional accessGrants is isolated below
-        // so missing/legacy rules or transient errors never block ordinary play.
-        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap] = await Promise.all([
-          getDoc<Character>('characters', user.uid),
-          getAllDocs<EncounterDoc>('encounters'),
-          getAllDocs<GameItem>('items'),
-          getAllDocs<FoeDoc>('foes'),
-          getAllDocs<SubArea>('subAreas'),
-          getAllDocs<GameLocation>('locations'),
-          getDocs(collection(db, `characters/${user.uid}/unlockedSubAreas`)),
-        ]);
+        // Core game data MUST succeed together within the centralized timeout;
+        // optional accessGrants is isolated below so missing/legacy rules,
+        // transient errors, or hanging requests never block ordinary play.
+        const essentialHandle = withTimeout(
+          () =>
+            Promise.all([
+              getDoc<Character>('characters', user.uid),
+              getAllDocs<EncounterDoc>('encounters'),
+              getAllDocs<GameItem>('items'),
+              getAllDocs<FoeDoc>('foes'),
+              getAllDocs<SubArea>('subAreas'),
+              getAllDocs<GameLocation>('locations'),
+              getDocs(collection(db, `characters/${user.uid}/unlockedSubAreas`)),
+            ]),
+          LOAD_TIMEOUTS.ESSENTIAL_MS,
+          'Game data load'
+        );
+        cancelEssential = essentialHandle.cancel;
 
-        if (cancelled) return;
+        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap] =
+          await essentialHandle.promise;
+        cancelEssential = null;
 
-        // Only redirect to character creation when a SUCCESSFUL read confirms doc does not exist.
+        if (!isStillCurrent()) return;
+
+        // Only redirect to /login when a SUCCESSFUL non-timed-out read confirms doc does not exist.
         if (!charData) {
           setCharacter(null);
-          router.push('/character/new');
+          activeRunIdRef.current = null;
+          router.replace('/login');
           return;
         }
+
+        const loadedRunId = normalizeRunId(charData.runId);
+        activeRunIdRef.current = loadedRunId;
 
         const itemsMap = items.reduce<Record<string, GameItem>>(
           (acc, item) => ({ ...acc, [item.id]: item }),
@@ -88,18 +147,30 @@ export function useGameData(user: User | null) {
           unlockedSubAreas[docSnap.id] = docSnap.data() as UnlockedSubArea;
         });
 
-        // Isolated optional load of exceptional Access Grants.
+        // Isolated optional load of exceptional Access Grants with a bounded timeout.
         const grantsResult = await loadOptionalAccessGrants(async () => {
-          const grantsSnap = await getDocs(collection(db, `characters/${user.uid}/accessGrants`));
-          const parsed = [];
-          for (const docSnap of grantsSnap.docs) {
-            const grant = parseAccessGrantDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
-            if (grant) parsed.push(grant);
+          const grantsHandle = withTimeout(
+            async () => {
+              const grantsSnap = await getDocs(collection(db, `characters/${user.uid}/accessGrants`));
+              const parsed: AccessGrant[] = [];
+              for (const docSnap of grantsSnap.docs) {
+                const grant = parseAccessGrantDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
+                if (grant) parsed.push(grant);
+              }
+              return parsed;
+            },
+            LOAD_TIMEOUTS.ACCESS_GRANTS_MS,
+            'Access grants load'
+          );
+          cancelGrants = grantsHandle.cancel;
+          try {
+            return await grantsHandle.promise;
+          } finally {
+            cancelGrants = null;
           }
-          return parsed;
         }, charData);
 
-        if (cancelled) return;
+        if (!isStillCurrent() || activeRunIdRef.current !== loadedRunId) return;
 
         setCharacter(charData);
         setGameItems(itemsMap);
@@ -125,22 +196,34 @@ export function useGameData(user: User | null) {
         );
         setEncounters(reachableEncounters);
 
-        // Non-blocking story trigger lookup (must never break an already-loaded game).
-        try {
-          const storyEvent = await callApi<StoryEvent | null>('getStoryForTrigger', { trigger: 'LOGIN' });
-          if (!cancelled && storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
-            setActiveStory(storyEvent);
-          }
-        } catch (storyError) {
-          console.error('Error fetching login story trigger:', storyError);
-        }
+        // Exit loading immediately once essential data (and bounded optional grants) are ready.
+        setIsLoading(false);
+
+        // Non-blocking story trigger lookup with abort + timeout (never blocks isLoading
+        // and never applies if the user, generation, or runId changed while in flight).
+        void callApi<StoryEvent | null>(
+          'getStoryForTrigger',
+          { trigger: 'LOGIN' },
+          { signal: storyAbortController.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+        )
+          .then((storyEvent) => {
+            if (!isStillCurrent() || activeRunIdRef.current !== loadedRunId) return;
+            if (storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
+              activeStoryOriginRef.current = { uid: user.uid, runId: loadedRunId };
+              setActiveStory(storyEvent);
+            }
+          })
+          .catch((storyError) => {
+            if (!isStillCurrent() || storyAbortController.signal.aborted) return;
+            console.error('Error fetching login story trigger:', storyError);
+          });
       } catch (error) {
-        if (cancelled) return;
+        if (!isStillCurrent()) return;
         console.error('Error fetching game data:', error);
         setLoadError(true);
         setMsg("We couldn't load your adventure. Please check your internet connection and try again.");
       } finally {
-        if (!cancelled) {
+        if (isStillCurrent()) {
           setIsLoading(false);
         }
       }
@@ -149,6 +232,9 @@ export function useGameData(user: User | null) {
     void fetchGameData();
     return () => {
       cancelled = true;
+      cancelEssential?.();
+      cancelGrants?.();
+      storyAbortController.abort();
     };
   }, [user, router, reloadNonce]);
 
@@ -158,14 +244,40 @@ export function useGameData(user: User | null) {
 
   const completeStory = async () => {
     if (!user || !activeStory) return;
-    try {
-      await updateDoc('characters', user.uid, {
-        completedStoryEvents: [...(character?.completedStoryEvents || []), activeStory.id],
-      });
+    const storyId = activeStory.id;
+    const origin = activeStoryOriginRef.current;
+    const expectedUid = origin?.uid ?? user.uid;
+    const expectedRunId = origin ? origin.runId : normalizeRunId(character?.runId);
+
+    if (expectedUid !== user.uid) {
       setActiveStory(null);
+      activeStoryOriginRef.current = null;
+      return;
+    }
+
+    try {
+      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
+        completedStoryEvents: arrayUnion(storyId),
+      });
+      if (activeUidRef.current === user.uid && activeRunIdRef.current === expectedRunId) {
+        setCharacter((prev) => {
+          if (!prev || normalizeRunId(prev.runId) !== expectedRunId) return prev;
+          const prevEvents = prev.completedStoryEvents || [];
+          if (prevEvents.includes(storyId)) return prev;
+          return { ...prev, completedStoryEvents: [...prevEvents, storyId] };
+        });
+      }
+      setActiveStory(null);
+      activeStoryOriginRef.current = null;
     } catch (error) {
+      if (isStaleRunError(error)) {
+        setActiveStory(null);
+        activeStoryOriginRef.current = null;
+        return;
+      }
       console.error("Failed to update completed stories: ", error);
       setActiveStory(null);
+      activeStoryOriginRef.current = null;
     }
   };
 

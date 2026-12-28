@@ -1,8 +1,22 @@
 // Import the functions you need from the SDKs you need
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, getIdToken } from "firebase/auth";
-import { getFirestore, collection, getDocs, doc, getDoc as getDocFirestore, getDocFromServer, updateDoc as updateDocFirestore, DocumentData } from "firebase/firestore";
+import {
+  getFirestore,
+  collection,
+  getDocs,
+  doc,
+  getDoc as getDocFirestore,
+  getDocFromServer,
+  updateDoc as updateDocFirestore,
+  runTransaction as runTransactionFirestore,
+  DocumentData,
+} from "firebase/firestore";
 import { getStorage } from "firebase/storage";
+import {
+  TimeoutError,
+  updateCharacterIfRunMatchesCore,
+} from "./characterRun";
 
 // Your web app's Firebase configuration
 const firebaseConfig = {
@@ -25,14 +39,24 @@ export const storage = getStorage(app);
 const getFirebaseRegion = () => 'us-central1';
 const getProjectId = () => 'mathquest1-b6223'; // Make sure this matches your project ID
 
+export interface CallApiOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /**
  * A helper function to call HTTP onRequest Cloud Functions.
  * It automatically handles authentication by sending the user's ID token.
  * @param functionName The name of the Cloud Function to call.
  * @param data Optional data to send in the request body.
+ * @param options Optional abort signal and request timeout for read/query endpoints.
  * @returns The JSON response from the function.
  */
-export const callApi = async <T>(functionName: string, data?: object): Promise<T> => {
+export const callApi = async <T>(
+  functionName: string,
+  data?: object,
+  options?: CallApiOptions
+): Promise<T> => {
   const user = auth.currentUser;
   if (!user) {
     throw new Error("Authentication required to call API.");
@@ -41,26 +65,64 @@ export const callApi = async <T>(functionName: string, data?: object): Promise<T
   const token = await getIdToken(user);
   const url = `https://${getFirebaseRegion()}-${getProjectId()}.cloudfunctions.net/${functionName}`;
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    },
-    body: data ? JSON.stringify(data) : undefined,
-  });
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`API call to ${functionName} failed with status ${response.status}: ${errorText}`);
+  const onExternalAbort = () => {
+    controller.abort(options?.signal?.reason);
+  };
+
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      controller.abort(options.signal.reason);
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
   }
-  
-  // Handle functions that might return no content (e.g., on a successful deletion)
-  if (response.status === 204 || response.headers.get("content-length") === "0") {
+
+  if (typeof options?.timeoutMs === 'number' && options.timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new TimeoutError(`API ${functionName}`, options.timeoutMs!));
+    }, options.timeoutMs);
+  }
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: data ? JSON.stringify(data) : undefined,
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`API call to ${functionName} failed with status ${response.status}: ${errorText}`);
+    }
+
+    // Handle functions that might return no content (e.g., on a successful deletion)
+    if (response.status === 204 || response.headers.get("content-length") === "0") {
       return null as T;
-  }
+    }
 
-  return response.json() as Promise<T>;
+    return response.json() as Promise<T>;
+  } catch (err) {
+    if (timedOut) {
+      throw new TimeoutError(`API ${functionName}`, options?.timeoutMs ?? 0);
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+    if (options?.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 };
 
 
@@ -97,4 +159,38 @@ export const getDocServer = async <T extends DocumentData>(collectionName: strin
 export const updateDoc = async (collectionName: string, docId: string, data: any) => {
   const docRef = doc(db, collectionName, docId);
   return await updateDocFirestore(docRef, data);
+};
+
+// Atomic run-guarded character update (verifies live runId === expectedRunId inside transaction)
+export const updateCharacterIfRunMatches = async <TResult = void>(
+  uid: string,
+  expectedRunId: string | null,
+  updates:
+    | Record<string, unknown>
+    | ((currentData: Record<string, unknown>) => {
+        data: Record<string, unknown>;
+        result?: TResult;
+      } | null)
+) => {
+  const charRef = doc(db, "characters", uid);
+  return updateCharacterIfRunMatchesCore({
+    charRef,
+    expectedRunId,
+    runTransaction: (fn) =>
+      runTransactionFirestore(db, async (tx) =>
+        fn({
+          get: async (ref) => {
+            const snap = await tx.get(ref);
+            return {
+              exists: () => snap.exists(),
+              data: () => snap.data() as Record<string, unknown> | undefined,
+            };
+          },
+          update: (ref, data) => {
+            tx.update(ref, data);
+          },
+        })
+      ),
+    updates,
+  });
 };

@@ -9,6 +9,7 @@ import {
 } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore"; 
 import { auth, db, callApi } from "@/lib/firebase";
+import { LOAD_TIMEOUTS } from "@/lib/characterRun";
 import { useAudio } from "@/context/AudioContext";
 
 export default function LoginPage() {
@@ -27,33 +28,84 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const provisioningUidRef = useRef<string | null>(null);
   const characterUnsubscribeRef = useRef<(() => void) | null>(null);
+  const snapshotTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authGenRef = useRef(0);
+  const activeUidRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const clearSnapshotTimeout = () => {
+      if (snapshotTimeoutRef.current !== null) {
+        clearTimeout(snapshotTimeoutRef.current);
+        snapshotTimeoutRef.current = null;
+      }
+    };
+
     const unsubAuth = onAuthStateChanged(auth, (user) => {
+      const gen = ++authGenRef.current;
+      clearSnapshotTimeout();
       characterUnsubscribeRef.current?.();
       characterUnsubscribeRef.current = null;
       provisioningUidRef.current = null;
 
-      if (user) {
-        characterUnsubscribeRef.current = onSnapshot(doc(db, "characters", user.uid), (charDoc) => {
+      if (!user) {
+        activeUidRef.current = null;
+        return;
+      }
+
+      activeUidRef.current = user.uid;
+
+      snapshotTimeoutRef.current = setTimeout(() => {
+        if (authGenRef.current !== gen || activeUidRef.current !== user.uid) return;
+        characterUnsubscribeRef.current?.();
+        characterUnsubscribeRef.current = null;
+        setError("We couldn't verify your character right now. Please check your connection and try again.");
+      }, LOAD_TIMEOUTS.ESSENTIAL_MS);
+
+      characterUnsubscribeRef.current = onSnapshot(
+        doc(db, "characters", user.uid),
+        (charDoc) => {
+          if (authGenRef.current !== gen || activeUidRef.current !== user.uid) return;
+
           if (charDoc.exists()) {
-            router.push("/");
+            clearSnapshotTimeout();
+            router.replace("/");
             return;
           }
 
+          // Ignore empty cache snapshots while waiting for the authoritative server response.
+          if (charDoc.metadata?.fromCache) {
+            return;
+          }
+
+          clearSnapshotTimeout();
           if (provisioningUidRef.current === user.uid) return;
           provisioningUidRef.current = user.uid;
-          callApi('newGame', {}).catch(err => {
+
+          callApi('newGame', { onlyIfMissing: true }).catch((err) => {
+            if (authGenRef.current !== gen || activeUidRef.current !== user.uid) return;
+            provisioningUidRef.current = null;
             console.error("Error creating character data for logged in user:", err);
             setError("There was a problem setting up your character. Please log out and try again.");
-            auth.signOut();
+            void auth.signOut();
           });
-        });
-      }
+        },
+        (snapErr) => {
+          if (authGenRef.current !== gen || activeUidRef.current !== user.uid) return;
+          clearSnapshotTimeout();
+          characterUnsubscribeRef.current?.();
+          characterUnsubscribeRef.current = null;
+          console.error("Error checking character document:", snapErr);
+          // Never call newGame on read/permission/network errors.
+          setError("We couldn't verify your character right now. Please check your connection and try again.");
+        }
+      );
     });
     return () => {
+      authGenRef.current += 1;
+      clearSnapshotTimeout();
       unsubAuth();
       characterUnsubscribeRef.current?.();
+      characterUnsubscribeRef.current = null;
     };
   }, [router]);
 
