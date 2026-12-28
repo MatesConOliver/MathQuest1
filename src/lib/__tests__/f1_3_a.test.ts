@@ -666,7 +666,7 @@ test('A13', 'Multiple queued pendingProgressionFlags are processed one at a time
     persistStoryFlag: async (flag) => {
       serverDoc = applyPendingFlagToCharacter(serverDoc, flag)!;
     },
-    fetchStoryForFlag: async () => ({ id: 'story_library_exit', scenes: [{ text: 'Escape!' }] }),
+    fetchStoryForFlag: async () => ({ id: 'story_library_exit', scenes: [{ id: 'scene_1', text: 'Escape!' }] }),
     finalizeFlag: async (flag, storyId) => {
       serverDoc = applyFinalizedProgressionToCharacter(serverDoc, flag, storyId)!;
     },
@@ -731,7 +731,8 @@ test('A15', 'Repeated victories against a story-flag encounter increment encount
   });
 
   assert.equal(serverDoc.encounterWins?.enc_librarian_echo, 2);
-  assert.deepEqual(serverDoc.pendingProgressionFlags, ['library_exit']);
+  // F1.3-B-R4 (R2): repeat victories must NOT redundantly re-queue an already-resolved flag.
+  assert.deepEqual(serverDoc.pendingProgressionFlags, []);
   serverDoc = applyPendingFlagToCharacter(serverDoc, 'library_exit')!;
   assert.deepEqual(serverDoc.storyFlags, ['library_exit']);
 });

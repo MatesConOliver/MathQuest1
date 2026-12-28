@@ -33,6 +33,7 @@ import {
 import {
   applyFinalizedProgressionToCharacter,
   applyPendingFlagToCharacter,
+  executeStoryRecoveryRetry,
   fetchMandatoryProgressionStory,
   getLocationsUnlockedByPendingFlag,
   getNextPendingProgressionFlag,
@@ -41,6 +42,7 @@ import {
   processNextPendingMapProgression,
   shouldInvalidateStoryOrigin,
   StoryOrigin,
+  StoryRecoveryState,
 } from "@/lib/progression";
 
 // --- HELPER FUNCTIONS ---
@@ -214,14 +216,7 @@ function MapContent() {
   const [isRedeeming, setIsRedeeming] = useState(false);
   const [activeStory, setActiveStory] = useState<StoryEvent | null>(null);
   const [activeStoryOrigin, setActiveStoryOrigin] = useState<StoryOrigin | null>(null);
-  const [storyRecovery, setStoryRecovery] = useState<{
-    kind: 'load_error' | 'save_error';
-    flag: string;
-    storyId?: string;
-    origin: StoryOrigin;
-    isRetrying: boolean;
-    retryFailed: boolean;
-  } | null>(null);
+  const [storyRecovery, setStoryRecovery] = useState<StoryRecoveryState | null>(null);
   
   // State 1 (Macro) vs State 2 (Micro Area Expedition)
   const [selectedLocation, setSelectedLocation] = useState<GameLocation | null>(null);
@@ -664,7 +659,11 @@ function MapContent() {
                       trigger: 'ON_OBJECT_CONDITIONS',
                       triggerCondition: flag,
                     },
-                    { signal: controller.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+                    {
+                      signal: controller.signal,
+                      timeoutMs: LOAD_TIMEOUTS.STORY_MS,
+                      rejectEmptyResponse: true,
+                    }
                   ).finally(() => {
                     signal.removeEventListener('abort', onOuterAbort);
                   });
@@ -695,8 +694,32 @@ function MapContent() {
               return next;
             });
             setStoryRecovery({
-              kind: 'load_error',
+              kind: 'load_story_error',
               flag,
+              origin,
+              isRetrying: false,
+              retryFailed: false,
+            });
+          },
+          onProgressionError: (stage, flag, error, storyId) => {
+            if (isStale()) return;
+            if (stage === 'load_story_error') return;
+            if (isStaleRunError(error)) {
+              invalidateNarrativeState();
+              setCodeMessageSuccess(false);
+              setCodeMessage(STALE_RUN_ACTION_MSG);
+              return;
+            }
+            console.error(`Could not complete progression stage (${stage}):`, error);
+            setAnimatingOutLocationIds(prev => {
+              const next = new Set(prev);
+              unlockedLocations.forEach(location => next.delete(location.id));
+              return next;
+            });
+            setStoryRecovery({
+              kind: stage,
+              flag,
+              ...(storyId ? { storyId } : {}),
               origin,
               isRetrying: false,
               retryFailed: false,
@@ -707,14 +730,15 @@ function MapContent() {
         if (isStale() || isStaleRunError(error)) {
           return;
         }
-        console.error("Could not finish encounter progression:", error);
+        console.error("Unexpected progression error:", error);
         setAnimatingOutLocationIds(prev => {
           const next = new Set(prev);
           unlockedLocations.forEach(location => next.delete(location.id));
           return next;
         });
+        const alreadyApplied = (character.storyFlags || []).includes(pendingFlag);
         setStoryRecovery({
-          kind: 'save_error',
+          kind: alreadyApplied ? 'load_story_error' : 'apply_flag_error',
           flag: pendingFlag,
           origin,
           isRetrying: false,
@@ -724,10 +748,10 @@ function MapContent() {
     };
 
     void runProgression();
-  }, [user, character, locations, activeStory, storyRecovery, finalizeProgression]);
+  }, [user, character, locations, activeStory, storyRecovery, finalizeProgression, invalidateNarrativeState]);
 
   const handleRetryStoryRecovery = useCallback(async () => {
-    if (!storyRecovery || !user || storyRetryInFlightRef.current) return;
+    if (!storyRecovery || !user || !character || storyRetryInFlightRef.current) return;
     const target = storyRecovery;
 
     // Verify user/run identity and that the flag is still pending before retrying.
@@ -735,7 +759,7 @@ function MapContent() {
       invalidateNarrativeState();
       return;
     }
-    const stillPending = (character?.pendingProgressionFlags || []).includes(target.flag);
+    const stillPending = (character.pendingProgressionFlags || []).includes(target.flag);
     if (!stillPending) {
       setStoryRecovery(null);
       processingFlagRef.current = null;
@@ -754,68 +778,103 @@ function MapContent() {
       !isSameStoryOrigin(activeCharOriginRef.current, target.origin.uid, target.origin.runId);
 
     try {
-      if (target.kind === 'save_error') {
-        await finalizeProgression(target.flag, target.storyId, target.origin);
-        return;
-      }
-
-      const controller = new AbortController();
-      storyAbortRef.current?.abort();
-      storyAbortRef.current = controller;
-      let lookup;
-      try {
-        lookup = await fetchMandatoryProgressionStory<StoryEvent>({
-          timeoutMs: LOAD_TIMEOUTS.STORY_MS,
-          label: 'Progression story retry',
-          isStale,
-          fetchStory: (signal) => {
-            const onOuterAbort = () => controller.abort(signal.reason);
-            if (signal.aborted) {
-              controller.abort(signal.reason);
-            } else {
-              signal.addEventListener('abort', onOuterAbort, { once: true });
-            }
-            return callApi<StoryEvent | null>(
-              'getStoryForTrigger',
-              {
-                trigger: 'ON_OBJECT_CONDITIONS',
-                triggerCondition: target.flag,
+      const result = await executeStoryRecoveryRetry({
+        recovery: target,
+        character,
+        locations,
+        isStale,
+        skipUnlockAnimation:
+          target.kind === 'load_story_error' || animatedFlagsRef.current.has(target.flag),
+        onUnlockAnimation: async (newlyUnlocked) => {
+          animatedFlagsRef.current.add(target.flag);
+          await new Promise(resolve => window.setTimeout(resolve, 1000));
+          if (isStale()) return;
+          setAnimatingOutLocationIds(prev => new Set([...prev, ...newlyUnlocked.map(location => location.id)]));
+          await new Promise(resolve => window.setTimeout(resolve, 3500));
+        },
+        persistStoryFlag: async (flag) => {
+          if (isStale()) return;
+          await updateCharacterIfRunMatches(user.uid, target.origin.runId, {
+            storyFlags: arrayUnion(flag),
+          });
+          if (isStale()) return;
+          setCharacter(prev => {
+            if (!prev || normalizeRunId(prev.runId) !== target.origin.runId) return prev;
+            return applyPendingFlagToCharacter(prev, flag);
+          });
+        },
+        fetchStoryForFlag: async (flag) => {
+          const controller = new AbortController();
+          storyAbortRef.current?.abort();
+          storyAbortRef.current = controller;
+          try {
+            return await fetchMandatoryProgressionStory<StoryEvent>({
+              timeoutMs: LOAD_TIMEOUTS.STORY_MS,
+              label: 'Progression story retry',
+              isStale,
+              fetchStory: (signal) => {
+                const onOuterAbort = () => controller.abort(signal.reason);
+                if (signal.aborted) {
+                  controller.abort(signal.reason);
+                } else {
+                  signal.addEventListener('abort', onOuterAbort, { once: true });
+                }
+                return callApi<StoryEvent | null>(
+                  'getStoryForTrigger',
+                  {
+                    trigger: 'ON_OBJECT_CONDITIONS',
+                    triggerCondition: flag,
+                  },
+                  {
+                    signal: controller.signal,
+                    timeoutMs: LOAD_TIMEOUTS.STORY_MS,
+                    rejectEmptyResponse: true,
+                  }
+                ).finally(() => {
+                  signal.removeEventListener('abort', onOuterAbort);
+                });
               },
-              { signal: controller.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS }
-            ).finally(() => {
-              signal.removeEventListener('abort', onOuterAbort);
             });
-          },
-        });
-      } finally {
-        if (storyAbortRef.current === controller) {
-          storyAbortRef.current = null;
-        }
-      }
-
-      if (isStale() || lookup.status === 'stale') {
-        return;
-      }
-
-      if (lookup.status === 'found') {
-        storyOriginRef.current = target.origin;
-        setActiveStoryOrigin(target.origin);
-        setActiveStory(lookup.story);
-        setStoryRecovery(null);
-        return;
-      }
-
-      if (lookup.status === 'none') {
-        await finalizeProgression(target.flag, undefined, target.origin);
-        return;
-      }
-
-      // Error or invalid story payload: keep pending flag intact and let student retry.
-      setStoryRecovery({
-        ...target,
-        isRetrying: false,
-        retryFailed: true,
+          } finally {
+            if (storyAbortRef.current === controller) {
+              storyAbortRef.current = null;
+            }
+          }
+        },
+        finalizeFlag: async (flag, storyId) => {
+          if (isStale()) return;
+          await finalizeProgression(flag, storyId, target.origin);
+        },
+        onStoryReady: (story) => {
+          if (isStale()) return;
+          storyOriginRef.current = target.origin;
+          setActiveStoryOrigin(target.origin);
+          setActiveStory(story as StoryEvent);
+          setStoryRecovery(null);
+        },
+        onProgressionError: (stage, flag, error, storyId) => {
+          if (isStale()) return;
+          if (isStaleRunError(error)) {
+            invalidateNarrativeState();
+            setCodeMessageSuccess(false);
+            setCodeMessage(STALE_RUN_ACTION_MSG);
+            return;
+          }
+          console.error(`Story recovery retry failed (${stage}):`, error);
+          setStoryRecovery({
+            kind: stage,
+            flag,
+            ...(storyId ? { storyId } : {}),
+            origin: target.origin,
+            isRetrying: false,
+            retryFailed: true,
+          });
+        },
       });
+
+      if (result.status === 'stale') {
+        return;
+      }
     } catch (error) {
       if (isStale()) return;
       if (isStaleRunError(error)) {
@@ -835,7 +894,7 @@ function MapContent() {
         storyRetryInFlightRef.current = false;
       }
     }
-  }, [storyRecovery, user, character, finalizeProgression, invalidateNarrativeState]);
+  }, [storyRecovery, user, character, locations, finalizeProgression, invalidateNarrativeState]);
 
   const handleStoryComplete = useCallback(async () => {
     const flag = processingFlagRef.current;
@@ -863,7 +922,7 @@ function MapContent() {
       setActiveStory(null);
       setActiveStoryOrigin(null);
       setStoryRecovery({
-        kind: 'save_error',
+        kind: 'finalize_story_error',
         flag,
         storyId: story.id,
         origin,
@@ -872,6 +931,25 @@ function MapContent() {
       });
     }
   }, [activeStory, finalizeProgression, invalidateNarrativeState]);
+
+  const handleInvalidStory = useCallback(() => {
+    const flag = processingFlagRef.current;
+    const origin = storyOriginRef.current;
+    if (!flag || !origin) return;
+    if (!isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+      invalidateNarrativeState();
+      return;
+    }
+    setActiveStory(null);
+    setActiveStoryOrigin(null);
+    setStoryRecovery({
+      kind: 'load_story_error',
+      flag,
+      origin,
+      isRetrying: false,
+      retryFailed: false,
+    });
+  }, [invalidateNarrativeState]);
 
   const handleStaleStoryRun = useCallback(() => {
     invalidateNarrativeState();
@@ -979,6 +1057,7 @@ function MapContent() {
     return (
       <StoryRecoveryModal
         kind={storyRecovery.kind}
+        hasStoryId={Boolean(storyRecovery.storyId)}
         isRetrying={storyRecovery.isRetrying}
         retryFailed={storyRecovery.retryFailed}
         hasVictoryContext
@@ -996,6 +1075,7 @@ function MapContent() {
         origin={activeStoryOrigin}
         onComplete={handleStoryComplete}
         onStaleRun={handleStaleStoryRun}
+        onInvalidStory={handleInvalidStory}
       />
     );
   }

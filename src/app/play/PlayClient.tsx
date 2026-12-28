@@ -180,6 +180,7 @@ export default function PlayClient() {
           skillGains={battle.skillGains}
           earnedPkmReward={battle.earnedPkmReward}
           levelUpPkmRewards={battle.levelUpPkmRewards}
+          fightAgainDisabled={battle.fightAgainBlocked}
         />
       );
     case 'lose':

@@ -675,8 +675,10 @@ test('R3-03', 'S36-S40: shop/page.tsx cancels stale loads on encounterId change,
     /if \(!user \|\| !character \|\| shopStatus !== 'ready' \|\| !encounter \|\| encounter\.id !== encounterId\) return;/g
   );
   assert.equal(guardMatches?.length, 3);
-  // Pricing formulas preserved untouched.
-  assert.ok(shopPageSrc.includes('Math.floor(basePrice * 0.1)'));
+  // Pricing formulas preserved untouched inside shared shopTransactions helper.
+  const shopTxSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/lib/shopTransactions.ts'), 'utf8');
+  assert.ok(shopPageSrc.includes('getAuthoritativeSellPrice'));
+  assert.ok(shopTxSrc.includes('Math.floor(basePrice * 0.1)'));
 });
 
 /* -------------------------------------------------------------------------- */

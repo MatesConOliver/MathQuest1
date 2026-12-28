@@ -5,11 +5,18 @@ import { StoryEvent } from '@/types/game';
 import { TypewriterText } from './TypewriterText';
 import { callApi } from '@/lib/firebase';
 import {
+  collectStoryPreloadAssets,
   isStaleRunApiError,
+  preloadStoryAssetsWithTimeout,
+  STORY_PRELOAD_TIMEOUT_MS,
+  STORY_RECOVERY_RETRY_LABEL,
+  STORY_RECOVERY_TITLE,
   STORY_STALE_RUN_BUTTON,
   STORY_STALE_RUN_DESC,
   STORY_STALE_RUN_TITLE,
   StoryOrigin,
+  StoryPreloadAsset,
+  validateStoryEvent,
 } from '@/lib/progression';
 import { useAudio } from '@/context/AudioContext';
 
@@ -18,46 +25,104 @@ interface StoryPlayerProps {
   origin?: StoryOrigin | null;
   onComplete: () => void;
   onStaleRun?: () => void;
+  onInvalidStory?: () => void;
 }
 
-// --- Preloading Helpers ---
-const preloadImage = (src: string) => new Promise((resolve, reject) => {
-  const img = new Image();
-  img.src = src;
-  img.onload = resolve;
-  img.onerror = reject;
-});
-const preloadVideo = (src: string) => new Promise((resolve, reject) => {
-  const video = document.createElement('video');
-  video.src = src;
-  video.oncanplaythrough = resolve;
-  video.onerror = reject;
-});
-const preloadAudio = (src: string) => new Promise((resolve, reject) => {
-  const audio = new Audio();
-  audio.src = src;
-  audio.oncanplaythrough = resolve;
-  audio.onerror = reject;
-});
+// --- Preloading Helpers with AbortSignal & listener cleanup ---
+const loadMediaElementAsset = (asset: StoryPreloadAsset, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason || new Error('aborted'));
+      return;
+    }
 
-export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: StoryPlayerProps) {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      cleanup();
+      if (err !== undefined) reject(err);
+      else resolve();
+    };
+
+    let cleanup = () => {};
+    const onAbort = () => finish(signal.reason || new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    if (asset.kind === 'image') {
+      const img = new Image();
+      cleanup = () => {
+        img.onload = null;
+        img.onerror = null;
+      };
+      img.onload = () => finish();
+      img.onerror = (e) => finish(e);
+      img.src = asset.url;
+      return;
+    }
+
+    if (asset.kind === 'video') {
+      const video = document.createElement('video');
+      video.preload = 'auto';
+      cleanup = () => {
+        video.oncanplaythrough = null;
+        video.onerror = null;
+        video.removeAttribute('src');
+        video.load();
+      };
+      video.oncanplaythrough = () => finish();
+      video.onerror = (e) => finish(e);
+      video.src = asset.url;
+      return;
+    }
+
+    if (asset.kind === 'audio') {
+      const audioEl = new Audio();
+      audioEl.preload = 'auto';
+      cleanup = () => {
+        audioEl.oncanplaythrough = null;
+        audioEl.onerror = null;
+        audioEl.removeAttribute('src');
+        audioEl.load();
+      };
+      audioEl.oncanplaythrough = () => finish();
+      audioEl.onerror = (e) => finish(e);
+      audioEl.src = asset.url;
+      return;
+    }
+
+    finish();
+  });
+
+export function StoryPlayer({
+  story,
+  origin = null,
+  onComplete,
+  onStaleRun,
+  onInvalidStory,
+}: StoryPlayerProps) {
   const storyInstanceKey = `${story.id}:${origin?.uid ?? ''}:${origin ? (origin.runId ?? '__legacy__') : '__unknown__'}`;
+  const storyValidation = useMemo(() => validateStoryEvent(story), [story]);
+  const initialSceneId = storyValidation.valid ? story.scenes[0].id : '';
 
-  const [currentSceneId, setCurrentSceneId] = useState<string | 'END'>(
-    story.scenes[0]?.id || 'END'
-  );
+  const [currentSceneId, setCurrentSceneId] = useState<string>(initialSceneId);
   const [opacity, setOpacity] = useState(0);
   const [transitionDuration, setTransitionDuration] = useState(500);
   const [name, setName] = useState('');
   const [nameError, setNameError] = useState('');
   const [isStaleRun, setIsStaleRun] = useState(false);
+  const [invalidStoryError, setInvalidStoryError] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isPreloading, setIsPreloading] = useState(true);
+  const [essentialMediaFailed, setEssentialMediaFailed] = useState(false);
 
   const fadeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const instanceGenRef = useRef(0);
   const capturedOriginRef = useRef<StoryOrigin | null>(origin);
+  const legitimateEndRef = useRef(false);
+  const invalidNotifiedRef = useRef(false);
 
   const audio = useAudio();
   const originalMusicTrack = useRef<string | null>(null);
@@ -66,18 +131,22 @@ export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: St
   useEffect(() => {
     instanceGenRef.current += 1;
     capturedOriginRef.current = origin;
+    legitimateEndRef.current = false;
+    invalidNotifiedRef.current = false;
     if (fadeTimeoutRef.current) {
       clearTimeout(fadeTimeoutRef.current);
       fadeTimeoutRef.current = null;
     }
-    setCurrentSceneId(story.scenes[0]?.id || 'END');
+    setCurrentSceneId(storyValidation.valid ? story.scenes[0].id : '');
     setOpacity(0);
     setTransitionDuration(500);
     setName('');
     setNameError('');
     setIsStaleRun(false);
+    setInvalidStoryError(!storyValidation.valid);
     setIsSubmitting(false);
-    setIsPreloading(true);
+    setIsPreloading(storyValidation.valid);
+    setEssentialMediaFailed(false);
   }, [storyInstanceKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Track mount lifetime and clear pending transition timers on unmount.
@@ -108,44 +177,58 @@ export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: St
     };
   }, [audio?.playTrack, audio?.stopTrack]);
 
-  // --- Preloading Effect ---
+  // --- Preloading Effect with bounded timeout and stale cancellation ---
   useEffect(() => {
-    const gen = instanceGenRef.current;
-    const preloadAssets = async () => {
-      const urlsToPreload = story.scenes.flatMap(scene =>
-        [scene.videoUrl, scene.backgroundUrl, scene.speakerSprite, scene.musicUrl].filter(Boolean) as string[]
-      );
-      const uniqueUrls = [...new Set(urlsToPreload)];
-      const promises = uniqueUrls.map(url => {
-        if (url.match(/\.(jpeg|jpg|gif|png|svg)$/i)) return preloadImage(url);
-        if (url.match(/\.(mp4|webm|ogg)$/i)) return preloadVideo(url);
-        if (url.match(/\.(mp3|wav|ogg)$/i)) return preloadAudio(url);
-        return Promise.resolve();
-      });
-      await Promise.allSettled(promises);
-      if (mountedRef.current && instanceGenRef.current === gen) {
-        setIsPreloading(false);
-      }
-    };
-    if (story && story.scenes?.length > 0) {
-      void preloadAssets();
-    } else {
+    if (!storyValidation.valid) {
       setIsPreloading(false);
+      setInvalidStoryError(true);
+      return;
     }
-  }, [storyInstanceKey, story]);
+    const gen = instanceGenRef.current;
+    const abortController = new AbortController();
+    const assets = collectStoryPreloadAssets(story.scenes);
+
+    const runPreload = async () => {
+      const summary = await preloadStoryAssetsWithTimeout({
+        assets,
+        loadAsset: loadMediaElementAsset,
+        timeoutMs: STORY_PRELOAD_TIMEOUT_MS,
+        signal: abortController.signal,
+        isStale: () => !mountedRef.current || instanceGenRef.current !== gen,
+      });
+      if (!mountedRef.current || instanceGenRef.current !== gen || summary.stale) {
+        return;
+      }
+      if (summary.failedEssentialUrls.length > 0) {
+        setEssentialMediaFailed(true);
+      }
+      setIsPreloading(false);
+    };
+
+    void runPreload();
+    return () => {
+      abortController.abort();
+    };
+  }, [storyInstanceKey, story, storyValidation.valid]);
 
   const currentScene = useMemo(() => {
+    if (!currentSceneId) return undefined;
     return story.scenes.find((s) => s.id === currentSceneId);
   }, [currentSceneId, story.scenes]);
 
   // --- Main Scene Logic & Music Control ---
   useEffect(() => {
-    if (isPreloading || isStaleRun) return;
+    if (isPreloading || isStaleRun || invalidStoryError || essentialMediaFailed) return;
     const gen = instanceGenRef.current;
 
     if (!currentScene) {
-      if (mountedRef.current && instanceGenRef.current === gen) {
-        onComplete();
+      // Never auto-complete on missing/invalid scene references.
+      if (!legitimateEndRef.current && mountedRef.current && instanceGenRef.current === gen) {
+        setInvalidStoryError(true);
+        if (!invalidNotifiedRef.current) {
+          invalidNotifiedRef.current = true;
+          onInvalidStory?.();
+        }
       }
       return;
     }
@@ -165,15 +248,42 @@ export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: St
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [currentScene, onComplete, isPreloading, isStaleRun, audio?.playTrack, audio?.stopTrack]);
+  }, [
+    currentScene,
+    isPreloading,
+    isStaleRun,
+    invalidStoryError,
+    essentialMediaFailed,
+    onInvalidStory,
+    audio?.playTrack,
+    audio?.stopTrack,
+  ]);
+
+  // Notify parent once if validation failed before playing any scene.
+  useEffect(() => {
+    if (invalidStoryError && !invalidNotifiedRef.current && onInvalidStory) {
+      invalidNotifiedRef.current = true;
+      onInvalidStory();
+    }
+  }, [invalidStoryError, onInvalidStory]);
 
   // --- Transition and other handlers ---
   const transitionToScene = (nextId: string) => {
-    if (isStaleRun) return;
+    if (isStaleRun || invalidStoryError || essentialMediaFailed) return;
     const gen = instanceGenRef.current;
     const shouldFadeOut = currentScene?.fadeOut ?? true;
     if (fadeTimeoutRef.current) {
       clearTimeout(fadeTimeoutRef.current);
+    }
+
+    const trimmedNextId = nextId.trim();
+    if (trimmedNextId !== 'END' && !story.scenes.some((s) => s.id === trimmedNextId)) {
+      setInvalidStoryError(true);
+      if (!invalidNotifiedRef.current) {
+        invalidNotifiedRef.current = true;
+        onInvalidStory?.();
+      }
+      return;
     }
 
     setTransitionDuration(shouldFadeOut ? 500 : 0);
@@ -184,22 +294,23 @@ export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: St
       if (!mountedRef.current || instanceGenRef.current !== gen) {
         return;
       }
-      if (nextId === 'END') {
+      if (trimmedNextId === 'END') {
+        legitimateEndRef.current = true;
         onComplete();
         return;
       }
-      setCurrentSceneId(nextId);
+      setCurrentSceneId(trimmedNextId);
     }, shouldFadeOut ? 500 : 10);
   };
 
   const handleNext = () => {
-    if (isStaleRun) return;
+    if (isStaleRun || invalidStoryError || essentialMediaFailed) return;
     if (currentScene?.command === 'PROMPT_NAME' || (currentScene?.choices && currentScene.choices.length > 0)) return;
     transitionToScene(currentScene?.nextSceneId || 'END');
   };
 
   const handleChoice = (nextId: string) => {
-    if (isStaleRun) return;
+    if (isStaleRun || invalidStoryError || essentialMediaFailed) return;
     transitionToScene(nextId);
   };
 
@@ -282,6 +393,42 @@ export function StoryPlayer({ story, origin = null, onComplete, onStaleRun }: St
           >
             {STORY_STALE_RUN_BUTTON}
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (invalidStoryError || essentialMediaFailed) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-gray-950/90 p-4 backdrop-blur-sm"
+      >
+        <div className="w-full max-w-md space-y-4 rounded-2xl border border-amber-400/40 bg-white p-6 text-center shadow-2xl dark:border-amber-500/30 dark:bg-gray-900">
+          <div
+            aria-hidden="true"
+            className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-amber-400/40 bg-amber-100 text-2xl dark:border-amber-500/30 dark:bg-amber-500/10"
+          >
+            📜
+          </div>
+          <h1 className="text-xl font-bold text-gray-900 dark:text-white">
+            {STORY_RECOVERY_TITLE}
+          </h1>
+          <p role="alert" className="text-sm leading-relaxed text-gray-700 dark:text-gray-300">
+            {essentialMediaFailed
+              ? "We couldn't load the video needed for this scene. Please check your connection and try again."
+              : "This story couldn't be displayed properly right now. Your progress is safe — please try again later."}
+          </p>
+          {onInvalidStory && (
+            <button
+              type="button"
+              onClick={() => onInvalidStory()}
+              className="min-h-11 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-gray-950 transition-colors hover:bg-amber-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+            >
+              {STORY_RECOVERY_RETRY_LABEL}
+            </button>
+          )}
         </div>
       </div>
     );

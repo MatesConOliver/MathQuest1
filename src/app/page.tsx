@@ -93,7 +93,7 @@ export default function HomePage() {
       const loginStory = await callApi<StoryEvent>(
         'getStoryForTrigger',
         { trigger: 'ON_LOGIN' },
-        { timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+        { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
       );
       if (
         generation !== storyBootstrapGenerationRef.current ||
@@ -227,7 +227,7 @@ export default function HomePage() {
             const nameStory = await callApi<StoryEvent | null>(
               'getStoryForTrigger',
               { trigger: 'ON_FIRST_MAP_ENTER' },
-              { timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+              { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
             );
             if (
               generation !== storyBootstrapGenerationRef.current ||

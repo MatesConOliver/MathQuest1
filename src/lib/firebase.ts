@@ -42,6 +42,7 @@ const getProjectId = () => 'mathquest1-b6223'; // Make sure this matches your pr
 export interface CallApiOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  rejectEmptyResponse?: boolean;
 }
 
 /**
@@ -132,6 +133,13 @@ export const callApi = async <T>(
 
     // Handle functions that might return no content (e.g., on a successful deletion)
     if (response.status === 204 || response.headers.get("content-length") === "0") {
+      if (options?.rejectEmptyResponse) {
+        const emptyErr = new Error('Empty response received from server.') as Error & {
+          code?: string;
+        };
+        emptyErr.code = 'empty-response';
+        throw emptyErr;
+      }
       return null as T;
     }
 

@@ -245,7 +245,7 @@ test('A01', 'Pending flag with found story opens story and keeps flag pending un
       char = applyPendingFlagToCharacter(char, flag)!;
     },
     fetchStoryForFlag: async () =>
-      classifyStoryLookupResponse({ id: 'story-lib-1', scenes: [{ text: 'The doors swing open.' }] }),
+      classifyStoryLookupResponse({ id: 'story-lib-1', scenes: [{ id: 'scene_1', text: 'The doors swing open.' }] }),
     finalizeFlag: async (flag, storyId) => {
       finalized.push({ flag, storyId });
     },
@@ -406,11 +406,11 @@ test('A07', 'Undefined or malformed response is invalid_response, never no-story
   assert.deepEqual(classifyStoryLookupResponse(undefined), { status: 'error', reason: 'invalid_response' });
   assert.deepEqual(classifyStoryLookupResponse('oops'), { status: 'error', reason: 'invalid_response' });
   assert.deepEqual(classifyStoryLookupResponse([]), { status: 'error', reason: 'invalid_response' });
-  assert.deepEqual(classifyStoryLookupResponse({ scenes: [{ text: 'hi' }] }), {
+  assert.deepEqual(classifyStoryLookupResponse({ scenes: [{ id: 'scene_1', text: 'hi' }] }), {
     status: 'error',
     reason: 'invalid_response',
   });
-  assert.deepEqual(classifyStoryLookupResponse({ id: '   ', scenes: [{ text: 'hi' }] }), {
+  assert.deepEqual(classifyStoryLookupResponse({ id: '   ', scenes: [{ id: 'scene_1', text: 'hi' }] }), {
     status: 'error',
     reason: 'invalid_response',
   });
@@ -525,7 +525,7 @@ test('A12', 'Retry after failure loads story without replaying unlock animation 
       fetchStoryForFlag: async () => {
         attempt += 1;
         if (attempt === 1) return { status: 'error', reason: 'timeout' };
-        return { status: 'found', story: { id: 'story-1', scenes: [{ text: 'Finally!' }] } };
+        return { status: 'found', story: { id: 'story-1', scenes: [{ id: 'scene_1', text: 'Finally!' }] } };
       },
       finalizeFlag: async () => {},
     });
@@ -568,7 +568,7 @@ test('A13', 'Retry failing a second time keeps modal recovery active and flag pe
 });
 
 test('A14', '10 concurrent retry clicks trigger only 1 active fetch via single-flight guard', async () => {
-  const deferred = createDeferred<{ id: string; scenes: Array<{ text: string }> }>();
+  const deferred = createDeferred<{ id: string; scenes: Array<{ id: string; text: string }> }>();
   let inFlight = false;
   let fetchCalls = 0;
 
@@ -588,7 +588,7 @@ test('A14', '10 concurrent retry clicks trigger only 1 active fetch via single-f
   };
 
   const promises = Array.from({ length: 10 }, () => triggerRetry());
-  deferred.resolve({ id: 'story-retry', scenes: [{ text: 'Once!' }] });
+  deferred.resolve({ id: 'story-retry', scenes: [{ id: 'scene_1', text: 'Once!' }] });
   const outcomes = await Promise.all(promises);
 
   assert.equal(fetchCalls, 1);
@@ -597,7 +597,7 @@ test('A14', '10 concurrent retry clicks trigger only 1 active fetch via single-f
 });
 
 test('A15', 'Late response from failed/timed-out attempt is ignored as stale', async () => {
-  const slow = createDeferred<{ id: string; scenes: Array<{ text: string }> }>();
+  const slow = createDeferred<{ id: string; scenes: Array<{ id: string; text: string }> }>();
   let generation = 1;
 
   const firstPromise = fetchMandatoryProgressionStory({
@@ -608,7 +608,7 @@ test('A15', 'Late response from failed/timed-out attempt is ignored as stale', a
 
   // User triggered a newer retry / session generation incremented
   generation = 2;
-  slow.resolve({ id: 'old-story', scenes: [{ text: 'Stale!' }] });
+  slow.resolve({ id: 'old-story', scenes: [{ id: 'scene_1', text: 'Stale!' }] });
   const firstResult = await firstPromise;
 
   assert.equal(firstResult.status, 'stale');
@@ -632,7 +632,7 @@ test('A16', 'Reloading /map after timeout skips already-applied flag persistence
     persistStoryFlag: async () => {
       persistRuns += 1;
     },
-    fetchStoryForFlag: async () => ({ status: 'found', story: { id: 's-lib', scenes: [{ text: 'Welcome back.' }] } }),
+    fetchStoryForFlag: async () => ({ status: 'found', story: { id: 's-lib', scenes: [{ id: 'scene_1', text: 'Welcome back.' }] } }),
     finalizeFlag: async () => {},
   });
 
@@ -704,8 +704,8 @@ test('A20', 'Save failure after story completion preserves flag for retry withou
   const mapSource = readRepoFile('src/app/map/page.tsx');
   const modalSource = readRepoFile('src/components/StoryRecoveryModal.tsx');
 
-  // Verify production map handler keeps pending flag and sets save_error modal on save failure.
-  assert.match(mapSource, /kind:\s*'save_error'/);
+  // Verify production map handler keeps pending flag and sets finalize_story_error modal on save failure.
+  assert.match(mapSource, /kind:\s*'finalize_story_error'/);
   assert.match(modalSource, /STORY_SAVE_FAILED_MSG/);
 
   const finalize = async (flag: string, storyId: string) => {
@@ -1051,7 +1051,7 @@ test('C07', 'Null/unknown origin never matches any character (no fallback to lat
 });
 
 test('C08', 'Late story lookup response arriving after New Game returns stale and is ignored', async () => {
-  const late = createDeferred<{ id: string; scenes: Array<{ text: string }> }>();
+  const late = createDeferred<{ id: string; scenes: Array<{ id: string; text: string }> }>();
   let currentOrigin: StoryOrigin | null = { uid: 'u1', runId: 'run-A' };
   const requestOrigin: StoryOrigin = { uid: 'u1', runId: 'run-A' };
 
@@ -1062,7 +1062,7 @@ test('C08', 'Late story lookup response arriving after New Game returns stale an
   });
 
   currentOrigin = { uid: 'u1', runId: 'run-B' };
-  late.resolve({ id: 'old-run-story', scenes: [{ text: 'Should not appear!' }] });
+  late.resolve({ id: 'old-run-story', scenes: [{ id: 'scene_1', text: 'Should not appear!' }] });
 
   const result = await lookup;
   assert.equal(result.status, 'stale');

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, Suspense, useMemo } from "react";
+import { useEffect, useState, Suspense, useMemo, useRef } from "react";
 import { auth, db, updateCharacterIfRunMatches } from "@/lib/firebase";
 import {
   isStaleRunError,
@@ -10,17 +10,14 @@ import {
   withTimeout,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { 
-  doc, getDoc, getDocs, collection, 
-  increment, arrayUnion 
-} from "firebase/firestore";
+import { doc, getDoc, getDocs, collection } from "firebase/firestore";
 import { AccessGrant, Character, GameItem, GameLocation, EncounterDoc, InventoryItem, SubArea, UnlockedSubArea } from "@/types/game";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAudio } from "@/context/AudioContext";
 import Link from "next/link";
 import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
-import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
+import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield } from "lucide-react";
 import { canBuyItem, canRepairItem, canSellItem, getEquippedSlotForInstance, UNEQUIP_BEFORE_SELL_MSG } from "@/lib/itemPolicy";
 import {
   ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
@@ -30,13 +27,21 @@ import {
 import { isEncounterReachable, isValidShopEncounter } from "@/lib/unlock";
 import { hasPendingProgression } from "@/lib/progression";
 import {
-  applyItemRepairToInstance,
   createInventoryItemInstance,
   formatItemStatEntries,
   isBrokenWeaponInstance,
   isWeaponItem,
   resolveItemDurability,
 } from "@/lib/gameStats";
+import {
+  buildBuyItemTransaction,
+  buildRepairItemTransaction,
+  buildSellItemTransaction,
+  getAuthoritativeRepairCost,
+  getAuthoritativeSellPrice,
+  PENDING_PROGRESSION_SHOP_MSG,
+  type TxBuildOutcome,
+} from "@/lib/shopTransactions";
 
 type ShopTab = 'buy' | 'sell' | 'repair';
 type ShopAccessStatus = 'loading' | 'ready' | 'unavailable' | 'denied' | 'verification_error' | 'load_error';
@@ -105,6 +110,8 @@ function ShopContent() {
   const [selectedBuyItem, setSelectedBuyItem] = useState<GameItem | null>(null);
   const [selectedSellInstanceId, setSelectedSellInstanceId] = useState<string | null>(null);
   const [selectedRepairInstanceId, setSelectedRepairInstanceId] = useState<string | null>(null);
+  const [isActionBusy, setIsActionBusy] = useState(false);
+  const shopActionInFlightRef = useRef(false);
 
   const returnMapUrl = locationIdParam 
     ? `/map?locationId=${locationIdParam}`
@@ -362,22 +369,12 @@ function ShopContent() {
   const isWeapon = (def?: GameItem, inv?: InventoryItem) => isWeaponItem(def, inv);
   const isBroken = (inv: InventoryItem, def?: GameItem) => isBrokenWeaponInstance(inv, def);
 
-  // Pricing Formulas
-  // Normal sell: 50% original price
-  // Broken weapon sell: 10% original price (20% of 50% sell price)
-  const getSellPrice = (inv: InventoryItem, def?: GameItem): number => {
-    const basePrice = def?.price ?? def?.goldValue ?? 10;
-    if (isBroken(inv, def)) {
-      return Math.max(1, Math.floor(basePrice * 0.1));
-    }
-    return Math.max(1, Math.floor(basePrice * 0.5));
-  };
+  // Pricing Formulas (shared authoritative helpers)
+  const getSellPrice = (inv: InventoryItem, def?: GameItem): number =>
+    getAuthoritativeSellPrice(inv, def);
 
-  // Repair cost: 50% original price for weapons with >0 durability
-  const getRepairCost = (def?: GameItem): number => {
-    const basePrice = def?.price ?? def?.goldValue ?? 10;
-    return Math.max(1, Math.ceil(basePrice * 0.5));
-  };
+  const getRepairCost = (def?: GameItem): number =>
+    getAuthoritativeRepairCost(def);
 
   // Sellable list: all inventory items EXCEPT admin-protected items & Achievement Log
   const sellableList = useMemo(() => {
@@ -438,9 +435,11 @@ function ShopContent() {
       value: entry.value,
     }));
 
-  // BUY ACTION
+  // BUY ACTION (transactional, authoritative currentData, single-flight guarded)
   const handleBuy = async (item: GameItem) => {
     if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
+    if (shopActionInFlightRef.current) return;
+
     const buyPolicy = canBuyItem(item);
     if (!buyPolicy.allowed) {
       setMsg(buyPolicy.reason || "This item cannot be purchased.");
@@ -453,20 +452,38 @@ function ShopContent() {
       return;
     }
 
+    shopActionInFlightRef.current = true;
+    setIsActionBusy(true);
     setMsg("Purchasing...");
     const expectedRunId = normalizeRunId(character.runId);
-    try {
-      const newItem = createInventoryItemInstance(item.id, item);
+    // Pre-create item instance outside transaction callback so retries never mint duplicate instanceIds.
+    const newItem = createInventoryItemInstance(item.id, item);
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildBuyItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
 
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-        gold: increment(-item.price),
-        inventory: arrayUnion(newItem)
+    try {
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildBuyItemTransaction(currentData, { item, newItem });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
       });
 
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.reason === 'pending_progression') {
+          setMsg(PENDING_PROGRESSION_SHOP_MSG);
+          router.replace('/map');
+          return;
+        }
+        setMsg(rejected?.message || "Purchase failed");
+        setTimeout(() => setMsg(""), 2500);
+        return;
+      }
+
+      const committed = res.result;
       setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
-        gold: prev.gold - item.price,
-        inventory: [...(prev.inventory || []), newItem]
+        gold: committed.newGold,
+        inventory: committed.newInventory,
       }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
@@ -480,14 +497,18 @@ function ShopContent() {
       console.error(error);
       setMsg("Purchase failed");
       setTimeout(() => setMsg(""), 2200);
+    } finally {
+      shopActionInFlightRef.current = false;
+      setIsActionBusy(false);
     }
   };
 
-  // SELL ACTION (Any item can be sold at any store!)
+  // SELL ACTION (transactional, authoritative currentData, single-flight guarded)
   const handleSell = async (invItem: InventoryItem) => {
     if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
-    const def = allItemsMap[invItem.itemId];
+    if (shopActionInFlightRef.current) return;
 
+    const def = allItemsMap[invItem.itemId];
     const sellPolicy = canSellItem(invItem, def, character.equipment);
     if (!sellPolicy.allowed) {
       setMsg(sellPolicy.reason || UNEQUIP_BEFORE_SELL_MSG);
@@ -495,30 +516,45 @@ function ShopContent() {
       return;
     }
 
-    const sellPrice = getSellPrice(invItem, def);
     const itemName = def?.name || invItem.customData?.title || "Item";
-    const broken = isBroken(invItem, def);
-
+    shopActionInFlightRef.current = true;
+    setIsActionBusy(true);
     setMsg(`Selling ${itemName}...`);
     const expectedRunId = normalizeRunId(character.runId);
-    try {
-      const updatedInventory = (character.inventory || []).filter(
-        i => i.instanceId !== invItem.instanceId
-      );
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildSellItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
 
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-        gold: increment(sellPrice),
-        inventory: updatedInventory,
+    try {
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildSellItemTransaction(currentData, {
+          instanceId: invItem.instanceId,
+          gameItems: allItemsMap,
+          checkPendingProgression: true,
+        });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
       });
 
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.reason === 'pending_progression') {
+          setMsg(PENDING_PROGRESSION_SHOP_MSG);
+          router.replace('/map');
+          return;
+        }
+        setMsg(rejected?.message || "Failed to sell item");
+        setTimeout(() => setMsg(""), 2500);
+        return;
+      }
+
+      const committed = res.result;
       setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
-        gold: prev.gold + sellPrice,
-        inventory: updatedInventory,
+        gold: committed.newGold,
+        inventory: committed.newInventory,
       }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
-      setMsg(`Sold ${itemName}${broken ? ' (Scrap)' : ''} for +${sellPrice} Gold`);
+      setMsg(`Sold ${committed.itemName}${committed.isBroken ? ' (Scrap)' : ''} for +${committed.sellPrice} Gold`);
       setTimeout(() => setMsg(""), 2500);
     } catch (error) {
       if (isStaleRunError(error)) {
@@ -528,12 +564,17 @@ function ShopContent() {
       console.error(error);
       setMsg("Failed to sell item");
       setTimeout(() => setMsg(""), 2200);
+    } finally {
+      shopActionInFlightRef.current = false;
+      setIsActionBusy(false);
     }
   };
 
-  // REPAIR ACTION (50% original price, cannot repair 0 durability broken weapons or protected items)
+  // REPAIR ACTION (transactional, authoritative currentData, single-flight guarded)
   const handleRepair = async (invItem: InventoryItem) => {
     if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
+    if (shopActionInFlightRef.current) return;
+
     const def = allItemsMap[invItem.itemId];
     const repairPolicy = canRepairItem(invItem, def);
     if (!repairPolicy.allowed) {
@@ -547,19 +588,16 @@ function ShopContent() {
       setTimeout(() => setMsg(""), 2000);
       return;
     }
-
     if (durability.isBroken) {
       setMsg("Broken weapons cannot be repaired! You can only sell them for scrap.");
       setTimeout(() => setMsg(""), 2500);
       return;
     }
-
     if (durability.isPristine) {
       setMsg("This weapon is already at maximum durability.");
       setTimeout(() => setMsg(""), 2000);
       return;
     }
-
     const repairCost = getRepairCost(def);
     if (character.gold < repairCost) {
       setMsg("Insufficient gold for repairs.");
@@ -567,33 +605,44 @@ function ShopContent() {
       return;
     }
 
-    const repairedInstance = applyItemRepairToInstance(invItem, def);
-    if (!repairedInstance) {
-      setMsg("This item cannot be repaired.");
-      setTimeout(() => setMsg(""), 2000);
-      return;
-    }
-
+    shopActionInFlightRef.current = true;
+    setIsActionBusy(true);
     setMsg("Smithing & repairing weapon...");
     const expectedRunId = normalizeRunId(character.runId);
-    try {
-      const updatedInventory = (character.inventory || []).map(i =>
-        i.instanceId === invItem.instanceId ? repairedInstance : i
-      );
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildRepairItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
 
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-        gold: increment(-repairCost),
-        inventory: updatedInventory
+    try {
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildRepairItemTransaction(currentData, {
+          instanceId: invItem.instanceId,
+          gameItems: allItemsMap,
+          checkPendingProgression: true,
+        });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
       });
 
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.reason === 'pending_progression') {
+          setMsg(PENDING_PROGRESSION_SHOP_MSG);
+          router.replace('/map');
+          return;
+        }
+        setMsg(rejected?.message || "Failed to repair item");
+        setTimeout(() => setMsg(""), 2500);
+        return;
+      }
+
+      const committed = res.result;
       setCharacter(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? ({
         ...prev,
-        gold: prev.gold - repairCost,
-        inventory: updatedInventory
+        gold: committed.newGold,
+        inventory: committed.newInventory,
       }) : prev);
 
       if (playSfx) playSfx("/upgrade-sfx.mp3");
-      setMsg(`Repaired ${def?.name || "weapon"} back to pristine condition!`);
+      setMsg(`Repaired ${committed.itemName} back to pristine condition!`);
       setTimeout(() => setMsg(""), 2500);
     } catch (error) {
       if (isStaleRunError(error)) {
@@ -603,6 +652,9 @@ function ShopContent() {
       console.error(error);
       setMsg("Failed to repair item");
       setTimeout(() => setMsg(""), 2200);
+    } finally {
+      shopActionInFlightRef.current = false;
+      setIsActionBusy(false);
     }
   };
 
@@ -905,9 +957,9 @@ function ShopContent() {
 
                   <button
                     onClick={() => handleBuy(selectedBuyItem)}
-                    disabled={(character?.gold || 0) < selectedBuyItem.price}
+                    disabled={isActionBusy || (character?.gold || 0) < selectedBuyItem.price}
                     className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                      (character?.gold || 0) >= selectedBuyItem.price
+                      !isActionBusy && (character?.gold || 0) >= selectedBuyItem.price
                         ? 'bg-amber-400 hover:bg-amber-300 text-gray-950 shadow-md active:scale-98'
                         : 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                     }`}
@@ -1095,9 +1147,9 @@ function ShopContent() {
 
                       <button
                         onClick={() => handleSell(selectedSellItem)}
-                        disabled={Boolean(equippedSlot)}
+                        disabled={isActionBusy || Boolean(equippedSlot)}
                         className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
-                          equippedSlot
+                          isActionBusy || equippedSlot
                             ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                             : 'bg-emerald-400 hover:bg-emerald-300 text-gray-950 shadow-md active:scale-98'
                         }`}
@@ -1316,9 +1368,9 @@ function ShopContent() {
                       {broken ? (
                         <button
                           onClick={() => handleSell(selectedRepairItem)}
-                          disabled={Boolean(equippedSlot)}
+                          disabled={isActionBusy || Boolean(equippedSlot)}
                           className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
-                            equippedSlot
+                            isActionBusy || equippedSlot
                               ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                               : 'bg-red-600 hover:bg-red-500 text-white shadow-md active:scale-98'
                           }`}
@@ -1337,9 +1389,9 @@ function ShopContent() {
                       ) : (
                         <button
                           onClick={() => handleRepair(selectedRepairItem)}
-                          disabled={!canAfford}
+                          disabled={isActionBusy || !canAfford}
                           className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                            canAfford
+                            !isActionBusy && canAfford
                               ? 'bg-indigo-400 hover:bg-indigo-300 text-gray-950 shadow-md active:scale-98'
                               : 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                           }`}

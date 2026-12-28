@@ -24,6 +24,68 @@ import { isStaleRunError, normalizeRunId, runIdsMatch } from './characterRun';
 export const ESCAPE_SAVE_ERROR_MSG =
   "We couldn't save your escape. Please check your connection and try again.";
 
+export const FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG =
+  'New progress unlocked! Return to the World Map first. You can fight this opponent again afterwards.';
+
+export interface WinStoryProgressionDecision {
+  storyFlag?: string;
+  queuedStoryFlag?: string;
+  isFirstVictory: boolean;
+  blocksFightAgain: boolean;
+}
+
+/**
+ * Determines whether winning this encounter queues a new pending progression flag
+ * and whether `Fight Again` must be temporarily disabled until the player resolves
+ * progression on the World Map.
+ *
+ * - First victory refers to `encounterWins[encounter.id]` BEFORE incrementing === 0
+ *   within the current run.
+ * - Redundant `pendingProgressionFlags = arrayUnion(flag)` writes are suppressed on
+ *   repeat victories (`priorWins > 0`) or when `flag` is already resolved/pending.
+ * - `Fight Again` is disabled strictly when this win is the first victory of an
+ *   encounter that has a pending progression event to resolve.
+ */
+export function resolveWinStoryProgression(
+  character: Pick<Character, 'encounterWins' | 'storyFlags' | 'pendingProgressionFlags'>,
+  encounter: Pick<EncounterDoc, 'id' | 'winRewardStoryFlag'>
+): WinStoryProgressionDecision {
+  const rawFlag =
+    typeof encounter.winRewardStoryFlag === 'string'
+      ? encounter.winRewardStoryFlag.trim()
+      : '';
+  const storyFlag = rawFlag.length > 0 ? rawFlag : undefined;
+  const encounterId = encounter.id ?? '';
+  const priorWins = encounterId ? character.encounterWins?.[encounterId] || 0 : 0;
+  const isFirstVictory = priorWins <= 0;
+
+  if (!storyFlag) {
+    return {
+      storyFlag: undefined,
+      queuedStoryFlag: undefined,
+      isFirstVictory,
+      blocksFightAgain: false,
+    };
+  }
+
+  const alreadyApplied =
+    Array.isArray(character.storyFlags) && character.storyFlags.includes(storyFlag);
+  const alreadyPending =
+    Array.isArray(character.pendingProgressionFlags) &&
+    character.pendingProgressionFlags.includes(storyFlag);
+
+  const shouldQueue = isFirstVictory && !alreadyApplied && !alreadyPending;
+  const queuedStoryFlag = shouldQueue ? storyFlag : undefined;
+  const blocksFightAgain = isFirstVictory && (shouldQueue || alreadyPending);
+
+  return {
+    storyFlag,
+    queuedStoryFlag,
+    isFirstVictory,
+    blocksFightAgain,
+  };
+}
+
 export type BattleTerminalOutcome = 'win' | 'loss' | 'escape';
 export type BattleResolutionStatus = 'active' | 'pending' | 'save_failed' | 'resolved';
 
@@ -186,6 +248,8 @@ export interface WinResolutionResult {
   missingLevelMilestones: Record<string, PkmAchievementEntry>;
   newlyEarnedPkmReward: WinPkmReward | null;
   newlyEarnedLevelPkmRewards: WinPkmReward[];
+  queuedStoryFlag?: string;
+  blocksFightAgain: boolean;
   pendingResolution?: PendingTerminalResolution;
   error?: unknown;
   localError?: unknown;
@@ -208,6 +272,8 @@ export interface WinPersistencePayload {
   missingLevelMilestones: Record<string, PkmAchievementEntry>;
   newlyEarnedPkmReward: WinPkmReward | null;
   newlyEarnedLevelPkmRewards: WinPkmReward[];
+  queuedStoryFlag?: string;
+  blocksFightAgain: boolean;
 }
 
 export type PendingTerminalResolution =
@@ -304,10 +370,12 @@ export async function runTerminalWinResolution(
       missingLevelMilestones: {},
       newlyEarnedPkmReward: null,
       newlyEarnedLevelPkmRewards: [],
+      blocksFightAgain: false,
     };
   }
 
   const sessionId = attempt.sessionId;
+  const storyProgression = resolveWinStoryProgression(character, encounter);
 
   const xpGain = encounter.winRewardXp || 0;
   const goldGain = encounter.winRewardGold || 0;
@@ -405,8 +473,8 @@ export async function runTerminalWinResolution(
     updates[`pkmAchievements.${actId}`] = entry;
   }
 
-  if (encounter.winRewardStoryFlag) {
-    updates.pendingProgressionFlags = buildArrayUnion(encounter.winRewardStoryFlag);
+  if (storyProgression.queuedStoryFlag) {
+    updates.pendingProgressionFlags = buildArrayUnion(storyProgression.queuedStoryFlag);
   }
 
   for (const [skill, amount] of Object.entries(skillsGained)) {
@@ -432,6 +500,8 @@ export async function runTerminalWinResolution(
     missingLevelMilestones,
     newlyEarnedPkmReward,
     newlyEarnedLevelPkmRewards,
+    queuedStoryFlag: storyProgression.queuedStoryFlag,
+    blocksFightAgain: storyProgression.blocksFightAgain,
   };
 
   onBeforePersist?.(payload);
@@ -465,6 +535,8 @@ export async function runTerminalWinResolution(
         missingLevelMilestones,
         newlyEarnedPkmReward,
         newlyEarnedLevelPkmRewards,
+        queuedStoryFlag: storyProgression.queuedStoryFlag,
+        blocksFightAgain: storyProgression.blocksFightAgain,
         error,
       };
     }
@@ -476,7 +548,7 @@ export async function runTerminalWinResolution(
         sessionId,
         expectedRunId,
         encounterId,
-        storyFlag: encounter.winRewardStoryFlag,
+        storyFlag: storyProgression.queuedStoryFlag,
         payload,
         persisted: false,
         localApplied: false,
@@ -506,6 +578,8 @@ export async function runTerminalWinResolution(
         missingLevelMilestones,
         newlyEarnedPkmReward,
         newlyEarnedLevelPkmRewards,
+        queuedStoryFlag: storyProgression.queuedStoryFlag,
+        blocksFightAgain: storyProgression.blocksFightAgain,
         pendingResolution: marked ? pendingResolution : undefined,
         error,
       };
@@ -536,6 +610,8 @@ export async function runTerminalWinResolution(
       missingLevelMilestones,
       newlyEarnedPkmReward,
       newlyEarnedLevelPkmRewards,
+      queuedStoryFlag: storyProgression.queuedStoryFlag,
+      blocksFightAgain: storyProgression.blocksFightAgain,
       error,
     };
   }
@@ -562,6 +638,8 @@ export async function runTerminalWinResolution(
       missingLevelMilestones,
       newlyEarnedPkmReward,
       newlyEarnedLevelPkmRewards,
+      queuedStoryFlag: storyProgression.queuedStoryFlag,
+      blocksFightAgain: storyProgression.blocksFightAgain,
     };
   }
 
@@ -593,6 +671,8 @@ export async function runTerminalWinResolution(
     missingLevelMilestones,
     newlyEarnedPkmReward,
     newlyEarnedLevelPkmRewards,
+    queuedStoryFlag: storyProgression.queuedStoryFlag,
+    blocksFightAgain: storyProgression.blocksFightAgain,
     ...(localError !== undefined ? { localError } : {}),
   };
 }

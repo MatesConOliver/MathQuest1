@@ -22,16 +22,10 @@ import { Copy, Check, X } from "lucide-react";
 import { ACHIEVEMENT_LOG_ITEM_ID, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from "@/lib/pkm";
 import {
   calculateEffectiveBattleStats,
-  calculateEffectiveMaxHp,
-  calculatePotionHealAmount,
   clampHpToEffectiveMax,
-  computeHpAfterEquipmentChange,
   getFactorPercentBonus,
   getHealPercentFraction,
-  INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG,
   isBrokenWeaponInstance,
-  itemHasCombatBuffs,
-  itemHasHeal,
   resolveItemDurability,
 } from "@/lib/gameStats";
 import { canSellItem, isAchievementLogItem as isLogItem, isAdminProtectedItem, isGmGiftConsumable } from "@/lib/itemPolicy";
@@ -41,6 +35,16 @@ import {
   mergePkmAchievements,
   resolveRareCandyProgression,
 } from "@/lib/levelProgression";
+import {
+  buildAchievementLogSyncTransaction,
+  buildConsumeGiftTransaction,
+  buildConsumePotionTransaction,
+  buildEquipItemTransaction,
+  buildSellItemTransaction,
+  buildUnequipItemTransaction,
+  type EquipmentSlotKey,
+  type TxBuildOutcome,
+} from "@/lib/shopTransactions";
 
 // --- COMPONENTS ---
 
@@ -574,15 +578,6 @@ const SkillCircle = ({
   );
 };
 
-// Computes the effective max HP (base + equipment bonuses) for a given equipment map,
-// so we can diff "before" vs "after" equip/unequip and shift current HP by the same delta.
-const calculateMaxHpForEquipment = (
-  baseMaxHp: number,
-  equipment: Character["equipment"] | undefined,
-  inventory: InventoryItem[],
-  gameItems: Record<string, GameItem>
-) => calculateEffectiveMaxHp(baseMaxHp, equipment, inventory, gameItems);
-
 // --- MAIN PAGE ---
 
 export default function CharacterPage() {
@@ -604,6 +599,7 @@ export default function CharacterPage() {
   const [showAchievementLogModal, setShowAchievementLogModal] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const rareCandyInFlightRef = useRef<Set<string>>(new Set());
+  const inventoryActionInFlightRef = useRef(false);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
@@ -630,23 +626,11 @@ export default function CharacterPage() {
             const hasMissingMilestones = Object.keys(missingMilestones).length > 0;
 
             if (!hasLog || hasMissingMilestones) {
-              const syncUpdates: Record<string, any> = {};
-              if (!hasLog) {
-                const updatedInv = ensureAchievementLogItem(charData.inventory || []);
-                charData.inventory = updatedInv;
-                syncUpdates.inventory = updatedInv;
-              }
-              if (hasMissingMilestones) {
-                charData.pkmAchievements = {
-                  ...(charData.pkmAchievements || {}),
-                  ...missingMilestones,
-                };
-                for (const [actId, entry] of Object.entries(missingMilestones)) {
-                  syncUpdates[`pkmAchievements.${actId}`] = entry;
-                }
-              }
               const syncRunId = normalizeRunId(charData.runId);
-              updateCharacterIfRunMatches(u.uid, syncRunId, syncUpdates).catch((syncErr) => {
+              updateCharacterIfRunMatches(u.uid, syncRunId, (currentData) => {
+                const step = buildAchievementLogSyncTransaction(currentData);
+                return step.ok ? { data: step.data, result: step.result } : null;
+              }).catch((syncErr) => {
                 if (!isStaleRunError(syncErr)) {
                   console.error(syncErr);
                 }
@@ -788,85 +772,72 @@ export default function CharacterPage() {
   
   // --- HANDLERS ---
 
-  // Diffs effective max HP before/after an equipment change and returns the HP the
-  // character should end up with. Returns null and blocks the change if HP would drop <= 0.
-  const resolveHpAfterEquipmentChange = (newEquipment: Character["equipment"]): number | null => {
-    if (!char) return null;
-
-    const currentHp = char.hp ?? char.maxHp;
-    const result = computeHpAfterEquipmentChange(
-      char.maxHp,
-      currentHp,
-      char.equipment,
-      newEquipment,
-      char.inventory,
-      gameItems
-    );
-
-    if (!result.allowed || result.proposedHp === null) {
-      setMsg(result.reason || INSUFFICIENT_HP_EQUIPMENT_CHANGE_MSG);
-      return null;
-    }
-
-    return result.proposedHp;
-  };
-
   const handleEquip = async (item: InventoryItem) => {
-    if (!char || !user) return;
-    const def = gameItems[item.itemId];
-    if (!def) return;
-
-    let slot = def.slot;
-    const typeStr = def.type as string; 
-
-    if (!slot) {
-        if (typeStr === "armor") slot = "armor";
-        else if (typeStr === "mainHand" || typeStr === "weapon") slot = "mainHand";
-        else if (typeStr === "offHand" || typeStr === "shield") slot = "offHand";
-        else if (typeStr === "head") slot = "head";
-    }
-
-    if (!slot) {
-        alert("This item cannot be equipped.");
-        return;
-    }
-
-    const newEquipment = { ...char.equipment, [slot]: item.instanceId };
-    const newHp = resolveHpAfterEquipmentChange(newEquipment);
-    if (newHp === null) return;
-
+    if (!char || !user || inventoryActionInFlightRef.current) return;
     const expectedRunId = normalizeRunId(char.runId);
+    inventoryActionInFlightRef.current = true;
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildEquipItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
     try {
-        await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-            [`equipment.${slot}`]: item.instanceId,
-            hp: newHp
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildEquipItemTransaction(currentData, {
+          instanceId: item.instanceId,
+          gameItems,
         });
-        setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: newEquipment, hp: newHp } : prev);
-        setMsg(`⚔️ Equipped ${def.name}!`);
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
+      });
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.reason === 'invalid_slot') {
+          alert(rejected.message);
+        } else if (rejected?.message) {
+          setMsg(rejected.message);
+        }
+        return;
+      }
+      const committed = res.result;
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp } : prev);
+      setMsg(`⚔️ Equipped ${committed.itemName}!`);
     } catch (e) {
-        setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error equipping item.");
+      setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error equipping item.");
+    } finally {
+      inventoryActionInFlightRef.current = false;
     }
   };
 
   const handleUnequip = async (slot: string) => {
-    if (!char || !user) return;
-
-    const newEquipment = { ...char.equipment, [slot as any]: null };
-    const newHp = resolveHpAfterEquipmentChange(newEquipment);
-    if (newHp === null) return;
-
+    if (!char || !user || inventoryActionInFlightRef.current) return;
     const expectedRunId = normalizeRunId(char.runId);
+    inventoryActionInFlightRef.current = true;
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildUnequipItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
     try {
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, { [`equipment.${slot}`]: null, hp: newHp });
-      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: newEquipment, hp: newHp } : prev);
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildUnequipItemTransaction(currentData, {
+          slot: slot as EquipmentSlotKey,
+          gameItems,
+        });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
+      });
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.message && rejected.reason !== 'already_empty') {
+          setMsg(rejected.message);
+        }
+        return;
+      }
+      const committed = res.result;
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp } : prev);
       setMsg(`Un-equipped item from ${slot}.`);
     } catch (e) {
       setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error unequipping item.");
+    } finally {
+      inventoryActionInFlightRef.current = false;
     }
   };
 
   const handleSell = async (item: InventoryItem) => {
-    if (!char || !user) return;
+    if (!char || !user || inventoryActionInFlightRef.current) return;
     const def = gameItems[item.itemId];
 
     const sellPolicy = canSellItem(item, def, char.equipment);
@@ -875,30 +846,37 @@ export default function CharacterPage() {
       setTimeout(() => setMsg(""), 2500);
       return;
     }
-
     if (!def) return;
 
-    // Broken objects are sellable for 10% of original price (20% of 50% usual sell price)
-    const isBroken = isBrokenWeaponInstance(item, def);
-    const usualSellPrice = Math.max(1, Math.floor(def.price * 0.5));
-    const sellPrice = isBroken ? Math.max(1, Math.floor(def.price * 0.1)) : usualSellPrice;
-
-    const newInventory = char.inventory.filter(i => i.instanceId !== item.instanceId);
-    const newGold = (char.gold || 0) + sellPrice;
     const expectedRunId = normalizeRunId(char.runId);
-
+    inventoryActionInFlightRef.current = true;
+    const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildSellItemTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
     try {
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-          inventory: newInventory,
-          gold: newGold
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildSellItemTransaction(currentData, {
+          instanceId: item.instanceId,
+          gameItems,
+          requireDefinition: true,
+        });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
       });
-      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: newInventory, gold: newGold } : prev);
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        setMsg(rejected?.reason === 'policy_blocked' ? `⚠️ ${rejected.message}` : (rejected?.message || "Error selling item."));
+        setTimeout(() => setMsg(""), 2500);
+        return;
+      }
+      const committed = res.result;
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, gold: committed.newGold } : prev);
       playSfx("/item-sold.mp3");
-      setMsg(`💰 Sold ${def.name}${isBroken ? ' (Broken)' : ''} for ${sellPrice} G!`);
+      setMsg(`💰 Sold ${committed.itemName}${committed.isBroken ? ' (Broken)' : ''} for ${committed.sellPrice} G!`);
       setTimeout(() => setMsg(""), 2500);
     } catch (e) {
       setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error selling item.");
       setTimeout(() => setMsg(""), 2500);
+    } finally {
+      inventoryActionInFlightRef.current = false;
     }
   };
 
@@ -924,28 +902,41 @@ export default function CharacterPage() {
 
     // Gold Bounty Pouch / GM Message Consumable
     if (item.itemId === 'gift_gold_bounty' || item.itemId === 'gift_gm_note' || item.customData?.goldAmount !== undefined || def?.goldValue) {
-        const goldAmt = item.customData?.goldAmount ?? (def?.goldValue ?? 0);
+        if (inventoryActionInFlightRef.current) return;
         const expectedRunId = normalizeRunId(char.runId);
-        const newGold = (char.gold || 0) + goldAmt;
-        const newInventory = char.inventory.filter(i => (i.instanceId ? i.instanceId !== item.instanceId : i.itemId !== item.itemId));
+        inventoryActionInFlightRef.current = true;
+        const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildConsumeGiftTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
 
         try {
-          await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-              ...(goldAmt > 0 ? { gold: increment(goldAmt) } : {}),
-              inventory: newInventory
+          const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+            const step = buildConsumeGiftTransaction(currentData, {
+              instanceId: item.instanceId,
+              itemId: item.itemId,
+              gameItems,
+            });
+            outcomeBox.current = step;
+            return step.ok ? { data: step.data, result: step.result } : null;
           });
-          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, gold: newGold, inventory: newInventory } : prev);
+          if (!res.applied || !res.result) {
+            const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+            setMsg(rejected?.message || "Could not open item. Please try again.");
+            setTimeout(() => setMsg(""), 4000);
+            return;
+          }
+          const committed = res.result;
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, gold: committed.newGold, inventory: committed.newInventory } : prev);
           playSfx("/item-sold.mp3");
-          const gmNote = item.customData?.reason ? ` • "${item.customData.reason}"` : "";
-          if (goldAmt > 0) {
-            setMsg(`💰 Opened ${item.customData?.title || def?.name || "Gold Bounty Pouch"}! Claimed +${goldAmt} Gold!${gmNote}`);
+          if (committed.goldAmt > 0) {
+            setMsg(`💰 Opened ${committed.title}! Claimed +${committed.goldAmt} Gold!${committed.gmNote}`);
           } else {
-            setMsg(`📜 Read ${item.customData?.title || "GM Message Scroll"}!${gmNote}`);
+            setMsg(`📜 Read ${committed.title}!${committed.gmNote}`);
           }
           setTimeout(() => setMsg(""), 6000);
         } catch (err) {
           setMsg(isStaleRunError(err) ? STALE_RUN_ACTION_MSG : "Could not open item. Please try again.");
           setTimeout(() => setMsg(""), 4000);
+        } finally {
+          inventoryActionInFlightRef.current = false;
         }
         return;
     }
@@ -1078,41 +1069,35 @@ export default function CharacterPage() {
 
     // Potion / Healing Consumable
     if (def.type === 'potion' || !!def.stats?.heal || def.name.toLowerCase().includes('potion')) {
-        const currentHp = clampHpToEffectiveMax(char.hp ?? char.maxHp, derivedStats.maxHp);
-        const hasHeal = itemHasHeal(def);
-        const hasCombatBuffs = itemHasCombatBuffs(def);
-
-        // If it ONLY provides combat buffs without healing, protect it from being wasted outside combat
-        if (hasCombatBuffs && !hasHeal) {
-          setMsg(`⚔️ ${def.name} provides temporary combat buffs! Use it during battle.`);
-          setTimeout(() => setMsg(""), 3500);
-          return;
-        }
-
-        // If health is already full, avoid wasting the potion
-        if (currentHp >= derivedStats.maxHp) {
-          setMsg(hasCombatBuffs ? `⚔️ Health is already full! Save ${def.name} for battle buffs.` : "Health is already full!");
-          setTimeout(() => setMsg(""), 2500);
-          return;
-        }
-
-        const healAmt = calculatePotionHealAmount(def, derivedStats.maxHp);
-        const newHp = Math.min(derivedStats.maxHp, currentHp + healAmt);
-
+        if (inventoryActionInFlightRef.current) return;
         const expectedRunId = normalizeRunId(char.runId);
-        const newInventory = char.inventory.filter(i => (i.instanceId ? i.instanceId !== item.instanceId : i.itemId !== item.itemId));
+        inventoryActionInFlightRef.current = true;
+        const outcomeBox: { current: TxBuildOutcome<ReturnType<typeof buildConsumePotionTransaction> extends infer U ? U extends { ok: true; result: infer R } ? R : never : never> | null } = { current: null };
         try {
-          await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-              hp: newHp,
-              inventory: newInventory
+          const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+            const step = buildConsumePotionTransaction(currentData, {
+              instanceId: item.instanceId,
+              gameItems,
+            });
+            outcomeBox.current = step;
+            return step.ok ? { data: step.data, result: step.result } : null;
           });
-          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: newInventory, hp: newHp } : prev);
+          if (!res.applied || !res.result) {
+            const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+            setMsg(rejected?.message || "Could not use potion. Please try again.");
+            setTimeout(() => setMsg(""), rejected?.reason === 'combat_only' ? 3500 : 2500);
+            return;
+          }
+          const committed = res.result;
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, hp: committed.newHp } : prev);
           playSfx("/potion-drink.mp3");
-          setMsg(`🧪 Drank ${def.name}! Restored health to ${newHp}/${derivedStats.maxHp} HP`);
+          setMsg(`🧪 Drank ${committed.itemName}! Restored health to ${committed.newHp}/${committed.effectiveMaxHp} HP`);
           setTimeout(() => setMsg(""), 3000);
         } catch (err) {
           setMsg(isStaleRunError(err) ? STALE_RUN_ACTION_MSG : "Could not use potion. Please try again.");
           setTimeout(() => setMsg(""), 3000);
+        } finally {
+          inventoryActionInFlightRef.current = false;
         }
         return;
     }

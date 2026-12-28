@@ -2,6 +2,8 @@
 
 import Link from 'next/link';
 import {
+  STORY_APPLY_FLAG_FAILED_MSG,
+  STORY_FINALIZE_NO_STORY_FAILED_MSG,
   STORY_RECOVERY_DESC,
   STORY_RECOVERY_DESC_GENERIC,
   STORY_RECOVERY_LOADING_LABEL,
@@ -10,10 +12,12 @@ import {
   STORY_RECOVERY_SAVING_LABEL,
   STORY_RECOVERY_TITLE,
   STORY_SAVE_FAILED_MSG,
+  type StoryRecoveryKind,
 } from '@/lib/progression';
 
 export interface StoryRecoveryModalProps {
-  kind: 'load_error' | 'save_error';
+  kind: StoryRecoveryKind;
+  hasStoryId?: boolean;
   isRetrying: boolean;
   retryFailed: boolean;
   hasVictoryContext?: boolean;
@@ -23,8 +27,8 @@ export interface StoryRecoveryModalProps {
 }
 
 /**
- * Full-screen mandatory recovery overlay shown when a required progression story
- * fails to load or when saving its completion fails.
+ * Full-screen mandatory recovery overlay shown when a required progression step
+ * fails (applying the unlock flag, loading/validating the story, or saving completion).
  *
  * Intentionally provides NO skip, close, or continue-without-story control so
  * mandatory story events cannot be bypassed, while still allowing logout (and
@@ -32,6 +36,7 @@ export interface StoryRecoveryModalProps {
  */
 export function StoryRecoveryModal({
   kind,
+  hasStoryId = false,
   isRetrying,
   retryFailed,
   hasVictoryContext = true,
@@ -40,8 +45,12 @@ export function StoryRecoveryModal({
   isGM = false,
 }: StoryRecoveryModalProps) {
   const description =
-    kind === 'save_error'
-      ? STORY_SAVE_FAILED_MSG
+    kind === 'apply_flag_error'
+      ? STORY_APPLY_FLAG_FAILED_MSG
+      : kind === 'finalize_story_error'
+      ? hasStoryId
+        ? STORY_SAVE_FAILED_MSG
+        : STORY_FINALIZE_NO_STORY_FAILED_MSG
       : retryFailed
       ? STORY_RECOVERY_RETRY_FAILED_MSG
       : hasVictoryContext
@@ -49,7 +58,7 @@ export function StoryRecoveryModal({
       : STORY_RECOVERY_DESC_GENERIC;
 
   const buttonLabel = isRetrying
-    ? kind === 'save_error'
+    ? kind === 'finalize_story_error' || kind === 'apply_flag_error'
       ? STORY_RECOVERY_SAVING_LABEL
       : STORY_RECOVERY_LOADING_LABEL
     : STORY_RECOVERY_RETRY_LABEL;

@@ -767,9 +767,11 @@ test('F1.2-40 Shared resolveItemDurability wired across character, shop, and Bat
     path.join(process.cwd(), 'src/app/play/components/BattleScreen.tsx'),
     'utf8'
   );
+  const shopTxSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/shopTransactions.ts'), 'utf8');
   assert.match(charSrc, /resolveItemDurability/);
   assert.match(shopSrc, /resolveItemDurability/);
-  assert.match(shopSrc, /applyItemRepairToInstance/);
+  assert.match(shopSrc, /buildRepairItemTransaction/);
+  assert.match(shopTxSrc, /applyItemRepairToInstance/);
   assert.match(shopSrc, /createInventoryItemInstance/);
   assert.match(battleSrc, /resolveItemDurability/);
   assert.doesNotMatch(shopSrc, /maxDurability \|\| 10/);

@@ -205,6 +205,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [goldReward, setGoldReward] = useState(0);
   const [earnedPkmReward, setEarnedPkmReward] = useState<EarnedPkmReward | null>(null);
   const [levelUpPkmRewards, setLevelUpPkmRewards] = useState<EarnedPkmReward[]>([]);
+  const [fightAgainBlocked, setFightAgainBlocked] = useState(false);
 
   const [isLoading, setIsLoading] = useState(false); // Battle-specific loading
   const [showInventory, setShowInventory] = useState(false);
@@ -416,6 +417,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setLootDrops(payload.lootDrops);
       setEarnedPkmReward(payload.newlyEarnedPkmReward);
       setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
+      setFightAgainBlocked(Boolean(payload.blocksFightAgain));
       setCharacter((prev) => applyWinToCharacterState(prev, encounterId, storyFlag, payload));
       if (payload.newLevel > payload.oldLevel) {
         setLevelUpData({
@@ -526,6 +528,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setIsBattleOver(true);
     clearEscapeConfirm();
     setShowInventory(false);
+    setFightAgainBlocked(false);
     setMode('stale_run');
   }, [clearPendingSpecialFightTimer, resetBattleConsumedState, clearEscapeConfirm]);
 
@@ -564,6 +567,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setLootDrops(payload.lootDrops);
         setEarnedPkmReward(payload.newlyEarnedPkmReward);
         setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
+        setFightAgainBlocked(Boolean(payload.blocksFightAgain));
         if (payload.newLevel > payload.oldLevel) {
           setLevelUpData({
             oldLvl: payload.oldLevel,
@@ -696,7 +700,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
       },
       onCommitted: (payload) => {
-        finalizeCommittedWin(payload, encounterId, currentEncounter.winRewardStoryFlag);
+        finalizeCommittedWin(payload, encounterId, payload.queuedStoryFlag);
       },
       onSaveFailed: (error, pending) => {
         console.error('Error updating character on win:', error);
@@ -770,6 +774,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setResolvingOutcome(null);
       router.push('/play', { scroll: false });
       setMsg(payload.finalReason);
+      setFightAgainBlocked(false);
       setIsBattleOver(true);
       setMode('lose');
     },
@@ -1341,6 +1346,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setIsResolvingBattle(false);
           setResolvingOutcome(null);
           setIsEscaping(false);
+          setFightAgainBlocked(false);
 
           const startingEffectiveMaxHp = calculateEffectiveBattleStats(
             character,
@@ -1617,7 +1623,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const skipQuestion = () => handleAnswer(-2);
 
   const handleFightAgain = () => {
-    if (mode === 'sync_error' || mode === 'save_error' || mode === 'stale_run') return;
+    if (mode === 'sync_error' || mode === 'save_error' || mode === 'stale_run' || fightAgainBlocked) return;
     if (currentEncounter) {
       handleStartEncounter(currentEncounter);
     }
@@ -1687,6 +1693,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setIsResolvingBattle(false);
         setResolvingOutcome(null);
         setMsg('You successfully escaped!');
+        setFightAgainBlocked(false);
         setIsEscaping(true);
         setIsBattleOver(true);
 
@@ -1980,5 +1987,6 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     combatBuffs,
     earnedPkmReward,
     levelUpPkmRewards,
+    fightAgainBlocked,
   };
 }

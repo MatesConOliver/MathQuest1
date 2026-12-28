@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Character } from "@/types/game";
 import { GameIcon } from "@/components/GameIcon";
 import { EarnedPkmReward } from "../hooks/useBattle";
+import { FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG } from "@/lib/battleResolution";
 
 interface VictoryScreenProps {
   character: Character | null;
@@ -15,9 +16,24 @@ interface VictoryScreenProps {
   skillGains: {[key: string]: number} | null;
   earnedPkmReward?: EarnedPkmReward | null;
   levelUpPkmRewards?: EarnedPkmReward[];
+  fightAgainDisabled?: boolean;
+  fightAgainDisabledReason?: string;
 }
 
-export function VictoryScreen({ character, levelUpData, lootDrops, onFightAgain, onReturnToMap, xpReward, goldReward, skillGains, earnedPkmReward, levelUpPkmRewards = [] }: VictoryScreenProps) {
+export function VictoryScreen({
+  character,
+  levelUpData,
+  lootDrops,
+  onFightAgain,
+  onReturnToMap,
+  xpReward,
+  goldReward,
+  skillGains,
+  earnedPkmReward,
+  levelUpPkmRewards = [],
+  fightAgainDisabled = false,
+  fightAgainDisabledReason = FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG,
+}: VictoryScreenProps) {
   const [copiedPkmCode, setCopiedPkmCode] = useState(false);
   const [copiedMilestoneId, setCopiedMilestoneId] = useState<string | null>(null);
   const data = levelUpData as any;
@@ -143,17 +159,36 @@ export function VictoryScreen({ character, levelUpData, lootDrops, onFightAgain,
 
         <div className="pt-4 flex flex-col gap-2">
           <button 
+            type="button"
             onClick={onReturnToMap}
             className="w-full bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg"
           >
             Collect Loot & Return ➡️
           </button>
           <button 
-            onClick={onFightAgain}
-            className="w-full bg-gray-200 text-gray-700 hover:bg-gray-300 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600 py-2 rounded-xl font-bold text-md transition-transform"
+            type="button"
+            onClick={() => {
+              if (!fightAgainDisabled) onFightAgain();
+            }}
+            disabled={fightAgainDisabled}
+            aria-disabled={fightAgainDisabled}
+            aria-describedby={fightAgainDisabled ? 'fight-again-disabled-reason' : undefined}
+            className={
+              fightAgainDisabled
+                ? "w-full bg-gray-100 text-gray-400 border border-gray-300 dark:bg-gray-800 dark:text-gray-500 dark:border-gray-700 py-2 rounded-xl font-bold text-md cursor-not-allowed"
+                : "w-full bg-gray-200 text-gray-700 hover:bg-gray-300 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600 py-2 rounded-xl font-bold text-md transition-transform"
+            }
           >
             Fight Again
           </button>
+          {fightAgainDisabled && (
+            <p
+              id="fight-again-disabled-reason"
+              className="text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-700/50 rounded-lg px-3 py-2 leading-snug"
+            >
+              {fightAgainDisabledReason}
+            </p>
+          )}
         </div>
       </div>
     </main>

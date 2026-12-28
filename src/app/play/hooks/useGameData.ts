@@ -219,7 +219,7 @@ export function useGameData(user: User | null) {
         void callApi<StoryEvent | null>(
           'getStoryForTrigger',
           { trigger: 'LOGIN' },
-          { signal: storyAbortController.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS }
+          { signal: storyAbortController.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
         )
           .then((storyEvent) => {
             if (!isStillCurrent() || activeRunIdRef.current !== loadedRunId) return;
