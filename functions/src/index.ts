@@ -294,7 +294,7 @@ export const getStoryForTrigger = https.onRequest((req, res) => {
         
         const storiesSnap = await storiesQuery.get();
         if (storiesSnap.empty) {
-          res.status(200).send(null);
+          res.status(200).json(null);
           return;
         }
 
@@ -305,7 +305,7 @@ export const getStoryForTrigger = https.onRequest((req, res) => {
             (!triggerCondition || story.triggerCondition === triggerCondition);
         });
 
-        res.status(200).send(storyToDo ? { id: storyToDo.id, ...storyToDo.data() } : null);
+        res.status(200).json(storyToDo ? { id: storyToDo.id, ...storyToDo.data() } : null);
       } catch (error) {
         console.error(`Error in getStoryForTrigger for trigger ${trigger}:`, error);
         res.status(500).send({ error: "An error occurred while fetching the story." });
