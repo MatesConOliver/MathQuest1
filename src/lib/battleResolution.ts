@@ -882,6 +882,24 @@ export async function retryPendingResolution(
 export interface EscapeConfirmContext {
   sessionId: number;
   questionInstanceId: number;
+  confirmId?: number;
+}
+
+export function matchesEscapeConfirmContext(
+  active: EscapeConfirmContext | null,
+  candidate: EscapeConfirmContext | null | undefined
+): boolean {
+  if (!active || !candidate) return false;
+  if (
+    active.sessionId !== candidate.sessionId ||
+    active.questionInstanceId !== candidate.questionInstanceId
+  ) {
+    return false;
+  }
+  if (active.confirmId !== undefined || candidate.confirmId !== undefined) {
+    return active.confirmId === candidate.confirmId;
+  }
+  return true;
 }
 
 export type EscapeValidationRejectionReason =
@@ -890,6 +908,7 @@ export type EscapeValidationRejectionReason =
   | 'battle_not_active'
   | 'stale_session'
   | 'stale_question'
+  | 'stale_confirmation'
   | 'player_dead'
   | 'question_resolved'
   | 'timeout';
@@ -897,6 +916,7 @@ export type EscapeValidationRejectionReason =
 export interface EscapeValidationParams {
   guard: BattleResolutionGuard;
   confirmContext: EscapeConfirmContext | null;
+  activeConfirmContext?: EscapeConfirmContext | null;
   timerState: ActiveQuestionTimerState;
   nowMs: number;
   playerHp: number;
@@ -958,6 +978,19 @@ export function validateEscapeConfirmation(
     return {
       allowed: false,
       reason: 'player_dead',
+      timerState,
+      displaySeconds: getTimerDisplaySeconds(timerState),
+      shouldTriggerTimeout: false,
+    };
+  }
+
+  if (
+    params.activeConfirmContext !== undefined &&
+    !matchesEscapeConfirmContext(params.activeConfirmContext, confirmContext)
+  ) {
+    return {
+      allowed: false,
+      reason: 'stale_confirmation',
       timerState,
       displaySeconds: getTimerDisplaySeconds(timerState),
       shouldTriggerTimeout: false,
@@ -1175,4 +1208,38 @@ export function shouldShowAnswerReview(params: {
     !params.isEscaping &&
     params.resolvingOutcome !== 'escape'
   );
+}
+
+export type PostWriteSyncResult =
+  | { synced: true; character: Character }
+  | { synced: false; reason: 'already_syncing' | 'missing_document' | 'error'; error?: unknown };
+
+/**
+ * Re-reads and applies the authoritative server character document strictly after a
+ * battle write has ALREADY been confirmed and local state update failed.
+ *
+ * - Never writes to Firestore and never recalculates rewards, penalties, or loot.
+ * - Prevents concurrent recovery reads via `inFlightRef`.
+ */
+export async function syncCharacterAfterCommittedWrite(params: {
+  fetchCharacterFromServer: () => Promise<Character | null>;
+  applyCharacter: (fresh: Character) => void;
+  inFlightRef: { current: boolean };
+}): Promise<PostWriteSyncResult> {
+  if (params.inFlightRef.current) {
+    return { synced: false, reason: 'already_syncing' };
+  }
+  params.inFlightRef.current = true;
+  try {
+    const fresh = await params.fetchCharacterFromServer();
+    if (!fresh) {
+      return { synced: false, reason: 'missing_document' };
+    }
+    params.applyCharacter(fresh);
+    return { synced: true, character: fresh };
+  } catch (error) {
+    return { synced: false, reason: 'error', error };
+  } finally {
+    params.inFlightRef.current = false;
+  }
 }

@@ -1,7 +1,7 @@
 // Import the functions you need from the SDKs you need
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, getIdToken } from "firebase/auth";
-import { getFirestore, collection, getDocs, doc, getDoc as getDocFirestore, updateDoc as updateDocFirestore, DocumentData } from "firebase/firestore";
+import { getFirestore, collection, getDocs, doc, getDoc as getDocFirestore, getDocFromServer, updateDoc as updateDocFirestore, DocumentData } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 
 // Your web app's Firebase configuration
@@ -81,6 +81,16 @@ export const getDoc = async <T extends DocumentData>(collectionName: string, doc
     console.log("No such document!");
     return null;
   }
+};
+
+// Explicit server-only read (bypasses local cache) used strictly for post-write sync recovery
+export const getDocServer = async <T extends DocumentData>(collectionName: string, docId: string): Promise<T | null> => {
+  const docRef = doc(db, collectionName, docId);
+  const docSnap = await getDocFromServer(docRef);
+  if (docSnap.exists()) {
+    return { id: docSnap.id, ...docSnap.data() } as unknown as T;
+  }
+  return null;
 };
 
 // Custom updateDoc function

@@ -15,6 +15,14 @@ import { StoryPlayer } from "@/components/StoryPlayer";
 import { buildMapPath } from "@/lib/mapPath";
 import { GameIcon } from "@/components/GameIcon";
 import { getEncounterWaveConfigs, getPrimaryFoeId, resolveEncounterDisplay } from "@/lib/encounterDisplay";
+import {
+  applyFinalizedProgressionToCharacter,
+  applyPendingFlagToCharacter,
+  getLocationsUnlockedByPendingFlag,
+  getNextPendingProgressionFlag,
+  isLocationPendingUnlock,
+  processNextPendingMapProgression,
+} from "@/lib/progression";
 
 // --- HELPER FUNCTIONS ---
 
@@ -202,16 +210,7 @@ function MapContent() {
     if (storyId) updates.completedStoryEvents = arrayUnion(storyId);
 
     await updateDoc(doc(db, "characters", user.uid), updates);
-    setCharacter(prev => {
-      if (!prev) return null;
-      return {
-        ...prev,
-        pendingProgressionFlags: (prev.pendingProgressionFlags || []).filter(pendingFlag => pendingFlag !== flag),
-        ...(storyId && {
-          completedStoryEvents: [...new Set([...(prev.completedStoryEvents || []), storyId])],
-        }),
-      };
-    });
+    setCharacter(prev => applyFinalizedProgressionToCharacter(prev, flag, storyId));
     setAnimatingOutLocationIds(prev => {
       const next = new Set(prev);
       locations
@@ -537,49 +536,49 @@ function MapContent() {
     }
   }, [selectedLocation, selectedLocationMeta]);
 
-  // Handle story progression flags
+  // Discard any residual legacy pendingStoryFlag from browser storage without granting progress.
+  useEffect(() => {
+    if (typeof window !== 'undefined' && sessionStorage.getItem("pendingStoryFlag")) {
+      sessionStorage.removeItem("pendingStoryFlag");
+    }
+  }, []);
+
+  // Handle story progression flags exclusively from persisted character.pendingProgressionFlags
   useEffect(() => {
     if (!user || !character || locations.length === 0 || activeStory) return;
 
-    const pendingFlag = character.pendingProgressionFlags?.[0] || sessionStorage.getItem("pendingStoryFlag");
+    const pendingFlag = getNextPendingProgressionFlag(character);
     if (!pendingFlag || processingFlagRef.current === pendingFlag) return;
     processingFlagRef.current = pendingFlag;
 
-    const processProgression = async () => {
-      const currentFlags = character.storyFlags || [];
-      const beforeCharacter = { ...character, storyFlags: currentFlags.filter(flag => flag !== pendingFlag) };
-      const afterCharacter = { ...character, storyFlags: [...new Set([...currentFlags, pendingFlag])] };
-      const unlockedLocations = locations.filter(location =>
-        location.unlockRequirements?.storyFlags?.includes(pendingFlag) &&
-        isStoryLockedStatus(getUnlockStatus(location, beforeCharacter)) &&
-        !isStoryLockedStatus(getUnlockStatus(location, afterCharacter))
-      );
+    const unlockedLocations = getLocationsUnlockedByPendingFlag(locations, character, pendingFlag);
 
+    const runProgression = async () => {
       try {
-        if (unlockedLocations.length > 0) {
-          await new Promise(resolve => window.setTimeout(resolve, 1000));
-          setAnimatingOutLocationIds(prev => new Set([...prev, ...unlockedLocations.map(location => location.id)]));
-          await new Promise(resolve => window.setTimeout(resolve, 3500));
-        }
-
-        await updateDoc(doc(db, "characters", user.uid), {
-          storyFlags: arrayUnion(pendingFlag),
+        await processNextPendingMapProgression({
+          character,
+          locations,
+          onUnlockAnimation: async (newlyUnlocked) => {
+            await new Promise(resolve => window.setTimeout(resolve, 1000));
+            setAnimatingOutLocationIds(prev => new Set([...prev, ...newlyUnlocked.map(location => location.id)]));
+            await new Promise(resolve => window.setTimeout(resolve, 3500));
+          },
+          persistStoryFlag: async (flag) => {
+            await updateDoc(doc(db, "characters", user.uid), {
+              storyFlags: arrayUnion(flag),
+            });
+            setCharacter(prev => applyPendingFlagToCharacter(prev, flag));
+          },
+          fetchStoryForFlag: (flag) =>
+            callApi<StoryEvent | null>("getStoryForTrigger", {
+              trigger: "ON_OBJECT_CONDITIONS",
+              triggerCondition: flag,
+            }),
+          finalizeFlag: (flag, storyId) => finalizeProgression(flag, storyId),
+          onStoryReady: (story) => {
+            setActiveStory(story as StoryEvent);
+          },
         });
-        setCharacter(prev => prev ? {
-          ...prev,
-          storyFlags: [...new Set([...(prev.storyFlags || []), pendingFlag])],
-        } : null);
-
-        const story = await callApi<StoryEvent | null>("getStoryForTrigger", {
-          trigger: "ON_OBJECT_CONDITIONS",
-          triggerCondition: pendingFlag,
-        });
-        if (story?.scenes?.length) {
-          setActiveStory(story);
-          return;
-        }
-
-        await finalizeProgression(pendingFlag);
       } catch (error) {
         console.error("Could not finish encounter progression:", error);
         setAnimatingOutLocationIds(prev => {
@@ -592,7 +591,7 @@ function MapContent() {
       }
     };
 
-    void processProgression();
+    void runProgression();
   }, [user, character, locations, activeStory, finalizeProgression]);
 
   const handleStoryComplete = useCallback(async () => {
@@ -778,16 +777,7 @@ function MapContent() {
                 const isStoryLocked = unlockStatus.locked && unlockStatus.reason === 'story';
                 const isSkillLocked = unlockStatus.locked && unlockStatus.reason === 'skills';
 
-                const pendingFlag = character.pendingProgressionFlags?.[0];
-                const isPendingUnlock = Boolean(
-                  pendingFlag &&
-                  loc.unlockRequirements?.storyFlags?.includes(pendingFlag) &&
-                  !isStoryLocked &&
-                  isStoryLockedStatus(getUnlockStatus(loc, {
-                    ...character,
-                    storyFlags: (character.storyFlags || []).filter(flag => flag !== pendingFlag),
-                  }))
-                );
+                const isPendingUnlock = isLocationPendingUnlock(loc, character);
                 // Any location whose required story flags are not met by the player is covered with fog and locked
                 const shouldShowFog = isStoryLocked || isPendingUnlock;
                 const isClickable = !shouldShowFog && !isSkillLocked;

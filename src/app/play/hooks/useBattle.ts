@@ -10,7 +10,7 @@ import {
   GameItem,
   InventoryItem,
 } from '@/types/game';
-import { getDoc, updateDoc, db } from '@/lib/firebase';
+import { getDoc, getDocServer, updateDoc, db } from '@/lib/firebase';
 import { arrayUnion, collection, getDocs as getFirebaseDocs, query, where, orderBy, increment } from 'firebase/firestore';
 import { useAudio } from '@/context/AudioContext';
 import { getEncounterWaveConfigs } from '@/lib/encounterDisplay';
@@ -34,11 +34,13 @@ import {
   ESCAPE_SAVE_ERROR_MSG,
   EscapeConfirmContext,
   LossPersistencePayload,
+  matchesEscapeConfirmContext,
   PendingTerminalResolution,
   retryPendingResolution,
   runTerminalEscapeResolution,
   runTerminalLossResolution,
   runTerminalWinResolution,
+  syncCharacterAfterCommittedWrite,
   WinPersistencePayload,
 } from '@/lib/battleResolution';
 import {
@@ -113,7 +115,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const audio = useAudio();
   const playSfx = useCallback((s: string) => audio?.playSfx(s), [audio]);
 
-  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error'>('lobby');
+  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error' | 'sync_error'>('lobby');
   const [currentEncounter, setCurrentEncounter] = useState<EncounterDoc | null>(null);
   const [waves, setWaves] = useState<ResolvedBattleWave[]>([]);
   const [currentWaveIndex, setCurrentWaveIndex] = useState(0);
@@ -145,7 +147,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const escapeRedirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resolutionGuardRef = useRef<BattleResolutionGuard>(createBattleResolutionGuard());
   const escapeConfirmRef = useRef<EscapeConfirmContext | null>(null);
+  const escapeConfirmSeqRef = useRef(0);
   const pendingResolutionRef = useRef<PendingTerminalResolution | null>(null);
+  const postWriteSyncInFlightRef = useRef(false);
   const pendingTimeoutPrefixRef = useRef<string | null>(null);
   const consumedPotionIdsRef = useRef<Set<string>>(new Set());
   const battleInventoryRef = useRef<InventoryItem[]>([]);
@@ -181,6 +185,11 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [pendingSaveOutcome, setPendingSaveOutcome] = useState<'win' | 'loss' | null>(null);
   const [isRetryingSave, setIsRetryingSave] = useState(false);
   const [saveRetryFailed, setSaveRetryFailed] = useState(false);
+  const [postWriteSyncOutcome, setPostWriteSyncOutcome] = useState<'win' | 'loss' | 'escape' | null>(null);
+  const [isSyncingCharacter, setIsSyncingCharacter] = useState(false);
+  const [syncCharacterFailed, setSyncCharacterFailed] = useState(false);
+  const [postWriteLossReason, setPostWriteLossReason] = useState('');
+  const [postWriteEscapeSessionId, setPostWriteEscapeSessionId] = useState<number | null>(null);
   const [selectedChoice, setSelectedChoice] = useState<number | null>(null);
   const [levelUpData, setLevelUpData] = useState<{
     oldLvl: number;
@@ -198,6 +207,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const [isLoading, setIsLoading] = useState(false); // Battle-specific loading
   const [showInventory, setShowInventory] = useState(false);
   const [showEscapeConfirm, setShowEscapeConfirm] = useState(false);
+  const [activeEscapeConfirm, setActiveEscapeConfirm] = useState<EscapeConfirmContext | null>(null);
   // Instance IDs of potions consumed during the current battle; not persisted until the battle ends.
   const [consumedPotionInstanceIds, setConsumedPotionInstanceIds] = useState<string[]>([]);
   // Local battle inventory that tracks durability degradation in real time
@@ -291,6 +301,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       timerStateRef.current = createQuestionTimerState(nextKey, effectiveTime, speedMultiplier);
 
       escapeConfirmRef.current = null;
+      setActiveEscapeConfirm(null);
       pendingTimeoutPrefixRef.current = null;
       setShowEscapeConfirm(false);
       setIsQuestionResolved(false);
@@ -337,8 +348,22 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   );
   const clearEscapeConfirm = useCallback(() => {
     escapeConfirmRef.current = null;
+    setActiveEscapeConfirm(null);
     setShowEscapeConfirm(false);
   }, []);
+
+  const cancelEscapeConfirm = useCallback(
+    (confirmContext?: EscapeConfirmContext | null) => {
+      if (
+        confirmContext !== undefined &&
+        !matchesEscapeConfirmContext(escapeConfirmRef.current, confirmContext)
+      ) {
+        return;
+      }
+      clearEscapeConfirm();
+    },
+    [clearEscapeConfirm]
+  );
 
   const handleSetShowEscapeConfirm = useCallback(
     (show: boolean) => {
@@ -359,10 +384,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       ) {
         return;
       }
-      escapeConfirmRef.current = {
+      escapeConfirmSeqRef.current += 1;
+      const nextConfirm: EscapeConfirmContext = {
         sessionId: resolutionGuardRef.current.getState().battleSessionId,
         questionInstanceId: timerStateRef.current.instanceId,
+        confirmId: escapeConfirmSeqRef.current,
       };
+      escapeConfirmRef.current = nextConfirm;
+      setActiveEscapeConfirm(nextConfirm);
       setShowEscapeConfirm(true);
     },
     [
@@ -407,6 +436,183 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     },
     [setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]
   );
+
+  const targetLocationId = useMemo(() => {
+    const fromQuery = searchParams.get('locationId');
+    if (fromQuery) return fromQuery;
+    if (currentEncounter?.locationId) return currentEncounter.locationId;
+    return null;
+  }, [searchParams, currentEncounter]);
+
+  const targetSubAreaId = useMemo(() => {
+    const fromQuery = searchParams.get('subAreaId');
+    if (fromQuery) return fromQuery;
+    if (currentEncounter?.subAreaId) return currentEncounter.subAreaId;
+    return null;
+  }, [searchParams, currentEncounter]);
+
+  const buildReturnMapUrl = useCallback(() => {
+    const locId = targetLocationId || (typeof window !== 'undefined' ? sessionStorage.getItem('lastActiveLocationId') : null);
+    if (!locId) return '/map';
+    const subId = targetSubAreaId;
+    return `/map?locationId=${locId}${subId ? `&subAreaId=${subId}` : ''}`;
+  }, [targetLocationId, targetSubAreaId]);
+
+  const completePostWriteTransition = useCallback(
+    (
+      outcome: 'win' | 'loss' | 'escape',
+      options?: {
+        lossReason?: string;
+        escapeSessionId?: number | null;
+        immediateEscapeRedirect?: boolean;
+      }
+    ) => {
+      pendingResolutionRef.current = null;
+      setPendingSaveOutcome(null);
+      setSaveRetryFailed(false);
+      setIsRetryingSave(false);
+      setPostWriteSyncOutcome(null);
+      setIsSyncingCharacter(false);
+      setSyncCharacterFailed(false);
+      setPostWriteLossReason('');
+      setPostWriteEscapeSessionId(null);
+      clearPendingSpecialFightTimer();
+      resetBattleConsumedState();
+      setIsResolvingBattle(false);
+      setResolvingOutcome(null);
+      setIsBattleOver(true);
+
+      if (outcome === 'win') {
+        setMode('win');
+      } else if (outcome === 'loss') {
+        router.push('/play', { scroll: false });
+        setMsg(options?.lossReason ?? '');
+        setMode('lose');
+      } else if (options?.immediateEscapeRedirect) {
+        const dest = buildReturnMapUrl();
+        router.push(dest);
+      } else {
+        const sessionId =
+          options?.escapeSessionId ?? resolutionGuardRef.current.getState().battleSessionId;
+        setMsg('You successfully escaped!');
+        setIsEscaping(true);
+        escapeRedirectTimerRef.current = setTimeout(() => {
+          escapeRedirectTimerRef.current = null;
+          if (!resolutionGuardRef.current.isActiveSession(sessionId)) return;
+          const dest = buildReturnMapUrl();
+          router.push(dest);
+        }, 2000);
+      }
+    },
+    [clearPendingSpecialFightTimer, resetBattleConsumedState, router, buildReturnMapUrl]
+  );
+
+  const recoverCharacterAfterCommittedWrite = useCallback(
+    async (
+      outcome: 'win' | 'loss' | 'escape',
+      options?: {
+        winPayload?: WinPersistencePayload;
+        lossReason?: string;
+        escapeSessionId?: number;
+      }
+    ) => {
+      pendingResolutionRef.current = null;
+      setPendingSaveOutcome(null);
+      setSaveRetryFailed(false);
+      setIsRetryingSave(false);
+      clearPendingSpecialFightTimer();
+      resetBattleConsumedState();
+      setIsResolvingBattle(false);
+      setResolvingOutcome(null);
+      setIsBattleOver(true);
+      clearEscapeConfirm();
+      setShowInventory(false);
+
+      if (options?.winPayload) {
+        const payload = options.winPayload;
+        setXpReward(payload.xpGain);
+        setGoldReward(payload.goldGain);
+        setSkillGains(payload.skillsGained);
+        setLootDrops(payload.lootDrops);
+        setEarnedPkmReward(payload.newlyEarnedPkmReward);
+        setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
+        if (payload.newLevel > payload.oldLevel) {
+          setLevelUpData({
+            oldLvl: payload.oldLevel,
+            newLvl: payload.newLevel,
+            hpGain: payload.hpGain,
+            pointsGain: payload.pointsGain,
+          });
+        }
+      }
+
+      if (user) {
+        const syncResult = await syncCharacterAfterCommittedWrite({
+          fetchCharacterFromServer: () => getDocServer<Character>('characters', user.uid),
+          applyCharacter: (fresh) => setCharacter(fresh),
+          inFlightRef: postWriteSyncInFlightRef,
+        });
+        if (syncResult.synced) {
+          completePostWriteTransition(outcome, {
+            lossReason: options?.lossReason,
+            escapeSessionId: options?.escapeSessionId,
+          });
+          return;
+        }
+        if (syncResult.reason === 'already_syncing') {
+          return;
+        }
+      }
+
+      setPostWriteSyncOutcome(outcome);
+      setPostWriteLossReason(options?.lossReason ?? '');
+      setPostWriteEscapeSessionId(options?.escapeSessionId ?? null);
+      setSyncCharacterFailed(false);
+      setIsSyncingCharacter(false);
+      setMode('sync_error');
+    },
+    [
+      user,
+      setCharacter,
+      clearPendingSpecialFightTimer,
+      resetBattleConsumedState,
+      clearEscapeConfirm,
+      completePostWriteTransition,
+    ]
+  );
+
+  const handleRetryCharacterSync = useCallback(async () => {
+    if (!user || !postWriteSyncOutcome || postWriteSyncInFlightRef.current) return;
+    setIsSyncingCharacter(true);
+    setSyncCharacterFailed(false);
+
+    const syncResult = await syncCharacterAfterCommittedWrite({
+      fetchCharacterFromServer: () => getDocServer<Character>('characters', user.uid),
+      applyCharacter: (fresh) => setCharacter(fresh),
+      inFlightRef: postWriteSyncInFlightRef,
+    });
+
+    if (syncResult.synced) {
+      completePostWriteTransition(postWriteSyncOutcome, {
+        lossReason: postWriteLossReason,
+        escapeSessionId: postWriteEscapeSessionId,
+        immediateEscapeRedirect: true,
+      });
+      return;
+    }
+
+    if (syncResult.reason !== 'already_syncing') {
+      setIsSyncingCharacter(false);
+      setSyncCharacterFailed(true);
+    }
+  }, [
+    user,
+    postWriteSyncOutcome,
+    postWriteLossReason,
+    postWriteEscapeSessionId,
+    setCharacter,
+    completePostWriteTransition,
+  ]);
 
   const handleWin = useCallback(async () => {
     if (!user || !character || !currentEncounter || !currentEncounter.id) return;
@@ -458,18 +664,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setShowInventory(false);
         setMode('save_error');
       },
-      onLocalError: (error) => {
+      onLocalError: (error, payload) => {
         console.error('Post-write local error on win:', error);
-        pendingResolutionRef.current = null;
-        setPendingSaveOutcome(null);
-        setSaveRetryFailed(false);
-        setIsRetryingSave(false);
-        clearPendingSpecialFightTimer();
-        resetBattleConsumedState();
-        setIsResolvingBattle(false);
-        setResolvingOutcome(null);
-        setIsBattleOver(true);
-        setMode('win');
+        void recoverCharacterAfterCommittedWrite('win', { winPayload: payload });
       },
     });
   }, [
@@ -484,30 +681,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     battleInventory,
     finalizeCommittedWin,
     clearEscapeConfirm,
-    clearPendingSpecialFightTimer,
-    resetBattleConsumedState,
+    recoverCharacterAfterCommittedWrite,
   ]);
-
-  const targetLocationId = useMemo(() => {
-    const fromQuery = searchParams.get('locationId');
-    if (fromQuery) return fromQuery;
-    if (currentEncounter?.locationId) return currentEncounter.locationId;
-    return null;
-  }, [searchParams, currentEncounter]);
-
-  const targetSubAreaId = useMemo(() => {
-    const fromQuery = searchParams.get('subAreaId');
-    if (fromQuery) return fromQuery;
-    if (currentEncounter?.subAreaId) return currentEncounter.subAreaId;
-    return null;
-  }, [searchParams, currentEncounter]);
-
-  const buildReturnMapUrl = useCallback(() => {
-    const locId = targetLocationId || (typeof window !== 'undefined' ? sessionStorage.getItem('lastActiveLocationId') : null);
-    if (!locId) return '/map';
-    const subId = targetSubAreaId;
-    return `/map?locationId=${locId}${subId ? `&subAreaId=${subId}` : ''}`;
-  }, [targetLocationId, targetSubAreaId]);
 
   useEffect(() => {
     if (targetLocationId && typeof window !== 'undefined') {
@@ -516,12 +691,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [targetLocationId]);
 
   const handleReturnToMap = useCallback(() => {
-    if (currentEncounter?.winRewardStoryFlag) {
-      sessionStorage.setItem("pendingStoryFlag", currentEncounter.winRewardStoryFlag);
-    }
     const dest = buildReturnMapUrl();
     router.push(dest);
-  }, [currentEncounter, buildReturnMapUrl, router]);
+  }, [buildReturnMapUrl, router]);
 
   const finalizeCommittedLoss = useCallback(
     (payload: LossPersistencePayload) => {
@@ -593,17 +765,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         },
         onLocalError: (error, payload) => {
           console.error('Post-write local error on loss:', error);
-          pendingResolutionRef.current = null;
-          setPendingSaveOutcome(null);
-          setSaveRetryFailed(false);
-          setIsRetryingSave(false);
-          clearPendingSpecialFightTimer();
-          resetBattleConsumedState();
-          setIsResolvingBattle(false);
-          setResolvingOutcome(null);
-          setMsg(payload.finalReason);
-          setIsBattleOver(true);
-          setMode('lose');
+          void recoverCharacterAfterCommittedWrite('loss', { lossReason: payload.finalReason });
         },
       });
     },
@@ -615,8 +777,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       battleInventory,
       finalizeCommittedLoss,
       clearEscapeConfirm,
-      clearPendingSpecialFightTimer,
-      resetBattleConsumedState,
+      recoverCharacterAfterCommittedWrite,
     ]
   );
 
@@ -654,22 +815,18 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onLocalError: (error, committedPending) => {
         console.error('Post-write local error during retry:', error);
-        pendingResolutionRef.current = null;
-        setPendingSaveOutcome(null);
-        setIsRetryingSave(false);
-        setSaveRetryFailed(false);
-        clearPendingSpecialFightTimer();
-        resetBattleConsumedState();
-        setIsResolvingBattle(false);
-        setResolvingOutcome(null);
-        if (committedPending.outcome === 'loss') {
-          setMsg(committedPending.payload.finalReason);
+        if (committedPending.outcome === 'win') {
+          void recoverCharacterAfterCommittedWrite('win', {
+            winPayload: committedPending.payload,
+          });
+        } else {
+          void recoverCharacterAfterCommittedWrite('loss', {
+            lossReason: committedPending.payload.finalReason,
+          });
         }
-        setIsBattleOver(true);
-        setMode(committedPending.outcome === 'win' ? 'win' : 'lose');
       },
     });
-  }, [user, finalizeCommittedWin, finalizeCommittedLoss, clearPendingSpecialFightTimer, resetBattleConsumedState]);
+  }, [user, finalizeCommittedWin, finalizeCommittedLoss, recoverCharacterAfterCommittedWrite]);
 
   // Draws a new random question from the eligible starter pool for the target wave.
   // If it belongs to a group, fetches and queues up the rest of that group's parts in order.
@@ -972,6 +1129,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
   const handleStartEncounter = useCallback(
     (encounter: EncounterDoc) => {
+      if (mode === 'sync_error' || mode === 'save_error') {
+        return;
+      }
       if (!character || character.hp <= 0) {
         setMsg('You must heal before starting a new battle!');
         return;
@@ -1097,11 +1257,17 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           resolutionGuardRef.current.startNewBattle();
           pendingResolutionRef.current = null;
           escapeConfirmRef.current = null;
+          setActiveEscapeConfirm(null);
           pendingTimeoutPrefixRef.current = null;
           setShowEscapeConfirm(false);
           setPendingSaveOutcome(null);
           setIsRetryingSave(false);
           setSaveRetryFailed(false);
+          setPostWriteSyncOutcome(null);
+          setIsSyncingCharacter(false);
+          setSyncCharacterFailed(false);
+          setPostWriteLossReason('');
+          setPostWriteEscapeSessionId(null);
           setIsQuestionResolved(false);
           setIsResolvingBattle(false);
           setResolvingOutcome(null);
@@ -1158,6 +1324,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setupBattle(encounter);
     },
     [
+      mode,
       character,
       gameItems,
       fetchGroupQuestions,
@@ -1281,6 +1448,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       mode === 'battle' ||
       mode === 'intro' ||
       mode === 'save_error' ||
+      mode === 'sync_error' ||
       pendingResolutionRef.current !== null
     ) {
       return;
@@ -1380,17 +1548,22 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const skipQuestion = () => handleAnswer(-2);
 
   const handleFightAgain = () => {
+    if (mode === 'sync_error' || mode === 'save_error') return;
     if (currentEncounter) {
       handleStartEncounter(currentEncounter);
     }
   };
 
-  const executeEscape = async () => {
+  const executeEscape = async (confirmContext?: EscapeConfirmContext | null) => {
     if (resolutionGuardRef.current.isLocked() || isEscaping) return;
 
+    const boundConfirmContext = confirmContext !== undefined ? confirmContext : null;
+
     if (!user || !character) {
-      clearEscapeConfirm();
-      setMsg(ESCAPE_SAVE_ERROR_MSG);
+      if (matchesEscapeConfirmContext(escapeConfirmRef.current, boundConfirmContext)) {
+        clearEscapeConfirm();
+        setMsg(ESCAPE_SAVE_ERROR_MSG);
+      }
       return;
     }
 
@@ -1409,7 +1582,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       playerHp,
       validation: {
         guard: resolutionGuardRef.current,
-        confirmContext: escapeConfirmRef.current,
+        confirmContext: boundConfirmContext,
+        activeConfirmContext: escapeConfirmRef.current,
         timerState: timerStateRef.current,
         nowMs,
         playerHp,
@@ -1473,24 +1647,21 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onLocalError: (error, _payload, sessionId) => {
         console.error('Post-write local error during escape:', error);
-        clearPendingSpecialFightTimer();
-        resetBattleConsumedState();
-        setIsResolvingBattle(false);
-        setResolvingOutcome(null);
-        setMsg('You successfully escaped!');
-        setIsEscaping(true);
-        setIsBattleOver(true);
-
-        escapeRedirectTimerRef.current = setTimeout(() => {
-          escapeRedirectTimerRef.current = null;
-          if (!resolutionGuardRef.current.isActiveSession(sessionId)) return;
-          const dest = buildReturnMapUrl();
-          router.push(dest);
-        }, 2000);
+        void recoverCharacterAfterCommittedWrite('escape', { escapeSessionId: sessionId });
       },
     });
 
-    if (!result.executed && result.validation?.shouldTriggerTimeout) {
+    const isStaleRejection =
+      result.reason === 'stale_confirmation' ||
+      result.reason === 'stale_session' ||
+      result.reason === 'stale_question';
+
+    if (
+      !result.executed &&
+      result.validation?.shouldTriggerTimeout &&
+      !isStaleRejection &&
+      matchesEscapeConfirmContext(escapeConfirmRef.current, boundConfirmContext)
+    ) {
       clearEscapeConfirm();
       timerStateRef.current = result.validation.timerState;
       setTimeLeft(0);
@@ -1499,7 +1670,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       !result.executed &&
       result.reason &&
       result.reason !== 'already_pending' &&
-      result.reason !== 'already_resolved'
+      result.reason !== 'already_resolved' &&
+      !isStaleRejection
     ) {
       clearEscapeConfirm();
     }
@@ -1693,12 +1865,18 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     isRetryingSave,
     saveRetryFailed,
     handleRetryPendingSave,
+    postWriteSyncOutcome,
+    isSyncingCharacter,
+    syncCharacterFailed,
+    handleRetryCharacterSync,
     selectedChoice,
     gameItems,
     availableInventory,
     showInventory,
     setShowInventory,
     showEscapeConfirm,
+    activeEscapeConfirm,
+    cancelEscapeConfirm,
     setShowEscapeConfirm: handleSetShowEscapeConfirm,
     levelUpData,
     lootDrops,

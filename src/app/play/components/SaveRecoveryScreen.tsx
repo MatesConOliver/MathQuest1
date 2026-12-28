@@ -1,7 +1,8 @@
 import { GameIcon } from '@/components/GameIcon';
 
 interface SaveRecoveryScreenProps {
-  outcome: 'win' | 'loss';
+  outcome: 'win' | 'loss' | 'escape';
+  variant?: 'save_error' | 'sync_error';
   isRetrying: boolean;
   retryFailed: boolean;
   onRetry: () => void;
@@ -9,20 +10,33 @@ interface SaveRecoveryScreenProps {
 
 export function SaveRecoveryScreen({
   outcome,
+  variant = 'save_error',
   isRetrying,
   retryFailed,
   onRetry,
 }: SaveRecoveryScreenProps) {
+  const isSyncError = variant === 'sync_error';
   const isVictory = outcome === 'win';
-  const mainBgClass = isVictory
+  const isEscape = outcome === 'escape';
+
+  const mainBgClass = isSyncError
+    ? 'bg-emerald-50 dark:bg-gray-900'
+    : isVictory
     ? 'bg-yellow-50 dark:bg-gray-900'
     : 'bg-red-50 dark:bg-gray-900';
-  const cardBorderClass = isVictory
+  const cardBorderClass = isSyncError
+    ? 'border-emerald-500 dark:border-emerald-600'
+    : isVictory
     ? 'border-yellow-400 dark:border-yellow-600'
     : 'border-red-500 dark:border-red-600';
-  const titleColorClass = isVictory
+  const titleColorClass = isSyncError
+    ? 'text-emerald-700 dark:text-emerald-400'
+    : isVictory
     ? 'text-yellow-700 dark:text-yellow-400'
     : 'text-red-600 dark:text-red-400';
+
+  const iconName = isVictory ? 'victory' : isEscape ? 'escape' : 'defeat';
+  const iconFallback = isVictory ? '🏆' : isEscape ? '🏃' : '💀';
 
   return (
     <main
@@ -32,15 +46,21 @@ export function SaveRecoveryScreen({
         className={`bg-white dark:bg-gray-800 dark:text-gray-100 p-8 rounded-3xl shadow-xl border-4 text-center max-w-sm w-full space-y-5 animate-in zoom-in duration-300 ${cardBorderClass}`}
       >
         <div className="flex justify-center text-6xl">
-          <GameIcon name={isVictory ? 'victory' : 'defeat'} fallback={isVictory ? '🏆' : '💀'} size={64} />
+          <GameIcon name={iconName} fallback={iconFallback} size={64} />
         </div>
 
         <div className="space-y-2">
           <h1 className={`text-2xl font-black uppercase tracking-wide ${titleColorClass}`}>
-            Your progress couldn&apos;t be saved
+            {isSyncError ? (
+              'Your progress has been saved!'
+            ) : (
+              <>Your progress couldn&apos;t be saved</>
+            )}
           </h1>
           <p className="text-sm font-bold text-gray-700 dark:text-gray-200">
-            {isVictory
+            {isSyncError
+              ? "We saved your battle result, but we couldn't update your character on this device."
+              : isVictory
               ? "You won the battle, but we couldn't save your rewards."
               : "The battle is over, but we couldn't save your progress."}
           </p>
@@ -52,19 +72,25 @@ export function SaveRecoveryScreen({
           </p>
         </div>
 
-        <div
-          role="alert"
-          className="bg-amber-100 dark:bg-amber-900/40 border-2 border-amber-400 dark:border-amber-600 rounded-xl p-3 text-sm font-black text-amber-900 dark:text-amber-200"
-        >
-          Please don&apos;t refresh or close this page.
-        </div>
+        {!isSyncError && (
+          <div
+            role="alert"
+            className="bg-amber-100 dark:bg-amber-900/40 border-2 border-amber-400 dark:border-amber-600 rounded-xl p-3 text-sm font-black text-amber-900 dark:text-amber-200"
+          >
+            Please don&apos;t refresh or close this page.
+          </div>
+        )}
 
         {retryFailed && !isRetrying && (
           <p
             role="status"
             className="text-sm font-bold text-red-700 dark:text-red-300 bg-red-100 dark:bg-red-900/40 border border-red-300 dark:border-red-700 rounded-xl p-3"
           >
-            We still couldn&apos;t save your progress. Please check your connection and try again.
+            {isSyncError ? (
+              <>We still couldn&apos;t update your character on this device. Please check your connection and try again.</>
+            ) : (
+              <>We still couldn&apos;t save your progress. Please check your connection and try again.</>
+            )}
           </p>
         )}
 
@@ -81,10 +107,10 @@ export function SaveRecoveryScreen({
                   aria-hidden="true"
                   className="inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin"
                 />
-                <span>Saving your progress...</span>
+                <span>{isSyncError ? 'Updating your character...' : 'Saving your progress...'}</span>
               </>
             ) : (
-              <span>Try saving again</span>
+              <span>{isSyncError ? 'Update my character' : 'Try saving again'}</span>
             )}
           </button>
         </div>

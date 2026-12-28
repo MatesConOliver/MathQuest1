@@ -15,7 +15,11 @@ import {
   itemHasCombatBuffs,
   resolveItemDurability,
 } from "@/lib/gameStats";
-import { ESCAPE_SAVE_ERROR_MSG, shouldShowAnswerReview } from "@/lib/battleResolution";
+import {
+  ESCAPE_SAVE_ERROR_MSG,
+  EscapeConfirmContext,
+  shouldShowAnswerReview,
+} from "@/lib/battleResolution";
 
 // RENDER HELPERS
 const renderLegacyMixedText = (text: string | undefined): React.ReactNode => {
@@ -171,6 +175,8 @@ interface BattleScreenProps {
   setShowInventory: (show: boolean) => void;
   showEscapeConfirm: boolean;
   setShowEscapeConfirm: (show: boolean) => void;
+  activeEscapeConfirm?: EscapeConfirmContext | null;
+  cancelEscapeConfirm?: (confirmContext?: EscapeConfirmContext | null) => void;
   showSubquestionMenu: boolean;
   abandonGroupTurnCost: number;
   handleAnswer: (choiceIndex: number) => void;
@@ -178,7 +184,7 @@ interface BattleScreenProps {
   continueSubquestion: () => void;
   abandonGroup: () => void;
   skipQuestion: () => void;
-  executeEscape: () => void;
+  executeEscape: (confirmContext?: EscapeConfirmContext | null) => void;
   usePotion: (item: InventoryItem) => void;
   subArea: SubArea | null;
   locationOrder?: number | null;
@@ -369,7 +375,7 @@ export function BattleScreen(props: BattleScreenProps) {
   const {
     character, foe, waveIndex = 0, totalWaves = 1, nextFoeName, currentQuestion, currentQIndex, totalQuestions, playerHp, playerMaxHp, foeHp, msg, timeLeft, totalTime,
     isPaused, isEscaping, isQuestionResolved, isResolvingBattle = false, resolvingOutcome = null, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
-    setShowEscapeConfirm, showSubquestionMenu, abandonGroupTurnCost, handleAnswer, nextQuestion, continueSubquestion, abandonGroup,
+    setShowEscapeConfirm, activeEscapeConfirm = null, cancelEscapeConfirm, showSubquestionMenu, abandonGroupTurnCost, handleAnswer, nextQuestion, continueSubquestion, abandonGroup,
     skipQuestion, executeEscape, usePotion, subArea, locationOrder, locationName, combatEffect, user,
     specialFightActive, activeSpecialFightId, isPhase2, phase2SpeedPercent, onCompleteSpecialFight,
     combatBuffs
@@ -939,10 +945,16 @@ export function BattleScreen(props: BattleScreenProps) {
 
       {showEscapeConfirm && !isActionBlocked && (
         <EscapeConfirm
+          key={activeEscapeConfirm?.confirmId ?? 'escape'}
           isSaving={isResolvingBattle}
-          onConfirm={executeEscape}
+          onConfirm={() => executeEscape(activeEscapeConfirm ?? null)}
           onCancel={() => {
-            if (!isActionBlocked) setShowEscapeConfirm(false);
+            if (isActionBlocked) return;
+            if (cancelEscapeConfirm) {
+              cancelEscapeConfirm(activeEscapeConfirm ?? null);
+            } else {
+              setShowEscapeConfirm(false);
+            }
           }}
         />
       )}

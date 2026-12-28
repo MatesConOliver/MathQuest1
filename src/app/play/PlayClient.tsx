@@ -97,6 +97,8 @@ export default function PlayClient() {
           setShowInventory={battle.setShowInventory}
           showEscapeConfirm={battle.showEscapeConfirm}
           setShowEscapeConfirm={battle.setShowEscapeConfirm}
+          activeEscapeConfirm={battle.activeEscapeConfirm}
+          cancelEscapeConfirm={battle.cancelEscapeConfirm}
           showSubquestionMenu={battle.showSubquestionMenu}
           abandonGroupTurnCost={battle.abandonGroupTurnCost}
           handleAnswer={battle.handleAnswer}
@@ -143,6 +145,16 @@ export default function PlayClient() {
           isRetrying={battle.isRetryingSave}
           retryFailed={battle.saveRetryFailed}
           onRetry={battle.handleRetryPendingSave}
+        />
+      );
+    case 'sync_error':
+      return (
+        <SaveRecoveryScreen
+          variant="sync_error"
+          outcome={battle.postWriteSyncOutcome || 'win'}
+          isRetrying={battle.isSyncingCharacter}
+          retryFailed={battle.syncCharacterFailed}
+          onRetry={battle.handleRetryCharacterSync}
         />
       );
     default:

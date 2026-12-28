@@ -667,9 +667,9 @@ test('R2-18', 'Accepted escape preserves accumulated weapon wear and removes con
 });
 
 test('R2-19', 'useBattle closes escape modal on accepted resolution and routes timeout via validateEscapeConfirmation', () => {
-  assert.match(useBattleSrc, /escapeConfirmRef\.current = null;\s*pendingTimeoutPrefixRef\.current = null;\s*setShowEscapeConfirm\(false\);\s*setTimeLeft/);
-  assert.match(useBattleSrc, /validation:\s*\{\s*guard:\s*resolutionGuardRef\.current,\s*confirmContext:\s*escapeConfirmRef\.current/);
-  assert.match(useBattleSrc, /if \(!result\.executed && result\.validation\?\.shouldTriggerTimeout\)/);
+  assert.match(useBattleSrc, /escapeConfirmRef\.current = null;\s*setActiveEscapeConfirm\(null\);\s*pendingTimeoutPrefixRef\.current = null;\s*setShowEscapeConfirm\(false\);\s*setTimeLeft|escapeConfirmRef\.current = null;\s*pendingTimeoutPrefixRef\.current = null;\s*setShowEscapeConfirm\(false\);\s*setTimeLeft/);
+  assert.match(useBattleSrc, /validation:\s*\{\s*guard:\s*resolutionGuardRef\.current,\s*confirmContext:\s*boundConfirmContext,\s*activeConfirmContext:\s*escapeConfirmRef\.current/);
+  assert.match(useBattleSrc, /!result\.executed\s*&&\s*result\.validation\?\.shouldTriggerTimeout/);
   assert.match(useBattleSrc, /pendingTimeoutPrefixRef\.current = ESCAPE_SAVE_ERROR_MSG/);
 });
 
