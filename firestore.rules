@@ -20,6 +20,22 @@ service cloud.firestore {
       match /unlockedSubAreas/{subAreaId} {
         allow read, write: if isOwner(uid) || isGM();
       }
+
+      // Exceptional GM-issued access grants (written exclusively by Cloud Functions)
+      match /accessGrants/{grantId} {
+        allow read: if isOwner(uid) || isGM();
+        allow write: if false;
+      }
+    }
+
+    // --- GM ACCESS CODES (Private catalog; players cannot read, list, or modify) ---
+    match /accessCodes/{codeId} {
+      allow read, write: if isGM();
+    }
+
+    // Server-only uniqueness index for normalized access codes (Admin SDK only)
+    match /accessCodeKeys/{normalizedCode} {
+      allow read, write: if false;
     }
     
     // --- ACTIVE ENCOUNTERS ---

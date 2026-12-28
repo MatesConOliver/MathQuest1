@@ -3,9 +3,9 @@ import { useEffect, useState, useCallback } from 'react';
 import { User } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { collection, getDocs } from 'firebase/firestore';
-import { Character, EncounterDoc, FoeDoc, GameItem, GameLocation, StoryEvent, SubArea, UnlockedSubArea } from '@/types/game';
+import { AccessGrant, Character, EncounterDoc, FoeDoc, GameItem, GameLocation, StoryEvent, SubArea, UnlockedSubArea } from '@/types/game';
 import { getAllDocs, getDoc, callApi, updateDoc, db } from '@/lib/firebase';
-import { getUnlockStatus } from '@/lib/unlock';
+import { isEncounterReachable } from '@/lib/unlock';
 
 export function useGameData(user: User | null) {
   const [character, setCharacter] = useState<Character | null>(null);
@@ -25,7 +25,7 @@ export function useGameData(user: User | null) {
     const fetchGameData = async () => {
       setIsLoading(true);
       try {
-        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap] = await Promise.all([
+        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap, grantsSnap] = await Promise.all([
           getDoc<Character>('characters', user.uid),
           getAllDocs<EncounterDoc>('encounters'),
           getAllDocs<GameItem>('items'),
@@ -33,6 +33,7 @@ export function useGameData(user: User | null) {
           getAllDocs<SubArea>('subAreas'),
           getAllDocs<GameLocation>('locations'),
           getDocs(collection(db, `characters/${user.uid}/unlockedSubAreas`)),
+          getDocs(collection(db, `characters/${user.uid}/accessGrants`)),
         ]);
 
         if (charData) {
@@ -76,16 +77,32 @@ export function useGameData(user: User | null) {
         const unlockedSubAreas: { [key: string]: UnlockedSubArea } = {};
         unlockedSnap.forEach(doc => { unlockedSubAreas[doc.id] = doc.data() as UnlockedSubArea });
 
-        // Only expose encounters whose location AND sub-area are actually unlocked,
-        // so stray/test content or direct `?id=` links can't bypass progression.
-        const reachableEncounters = encs.filter((enc) => {
-          const location = locationsMap[enc.locationId];
-          const subArea = subAreasMap[enc.subAreaId];
-          if (!location || !subArea) return false;
-          if (getUnlockStatus(location, charData, unlockedSubAreas).locked) return false;
-          if (getUnlockStatus(subArea, charData, unlockedSubAreas).locked) return false;
-          return true;
+        const accessGrants: AccessGrant[] = [];
+        grantsSnap.forEach(docSnap => {
+          const data = docSnap.data();
+          if (data && (data.destinationType === 'location' || data.destinationType === 'subArea') && typeof data.locationId === 'string') {
+            accessGrants.push({
+              codeId: typeof data.codeId === 'string' ? data.codeId : docSnap.id,
+              destinationType: data.destinationType,
+              locationId: data.locationId,
+              subAreaId: data.destinationType === 'subArea' && typeof data.subAreaId === 'string' ? data.subAreaId : null,
+              grantedAt: data.grantedAt,
+            });
+          }
         });
+
+        // Only expose encounters whose location AND sub-area are actually unlocked
+        // (ordinarily or via GM-issued AccessGrant), matching the map rules exactly.
+        const reachableEncounters = encs.filter((enc) =>
+          isEncounterReachable({
+            encounter: enc,
+            location: locationsMap[enc.locationId],
+            subArea: subAreasMap[enc.subAreaId],
+            character: charData,
+            unlockedSubAreas,
+            accessGrants,
+          })
+        );
         setEncounters(reachableEncounters);
 
         const storyEvent = await callApi<StoryEvent | null>('getStoryForTrigger', { trigger: 'LOGIN' });

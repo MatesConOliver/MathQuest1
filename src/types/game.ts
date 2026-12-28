@@ -277,6 +277,53 @@ export type UnlockedSubArea = {
 }
 
 // =========================================
+// 🔑 GM ACCESS CODES & EXCEPTIONAL GRANTS
+// =========================================
+
+export type AccessCodeDestinationType = 'location' | 'subArea';
+
+export interface AccessCodeDoc {
+  id: string;
+  code: string;
+  normalizedCode: string;
+  destinationType: AccessCodeDestinationType;
+  locationId: string;
+  subAreaId: string | null;
+  active: boolean;
+  redemptionCount: number;
+  createdAt?: any;
+  updatedAt?: any;
+  createdByUid?: string;
+  // Computed server-side for the GM panel only
+  destinationName?: string;
+  locationName?: string;
+  missingDestination?: boolean;
+}
+
+export interface AccessGrant {
+  codeId: string;
+  destinationType: AccessCodeDestinationType;
+  locationId: string;
+  subAreaId: string | null;
+  grantedAt?: any;
+}
+
+export type RedeemAccessCodeStatus =
+  | 'redeemed'
+  | 'already-redeemed'
+  | 'invalid'
+  | 'destination-unavailable'
+  | 'missing-character';
+
+export interface RedeemAccessCodeResponse {
+  status: RedeemAccessCodeStatus;
+  grant?: AccessGrant;
+  destinationType?: AccessCodeDestinationType;
+  destinationName?: string;
+  locationName?: string;
+}
+
+// =========================================
 // 📖 STORY ENGINE TYPES
 // =========================================
 

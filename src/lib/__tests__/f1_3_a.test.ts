@@ -813,10 +813,15 @@ test('A20', 'map/page.tsx NEVER reads sessionStorage.pendingStoryFlag as progres
   assert.ok(mapPageSrc.includes('getNextPendingProgressionFlag(character)'));
 });
 
-test('A21', 'Teacher / encounter access code redemption (handleCodeSubmit) in map/page.tsx is preserved intact', () => {
+test('A21', 'Teacher access code redemption (handleCodeSubmit) in map/page.tsx delegates strictly to redeemAccessCode without granting storyFlags or pendingProgressionFlags', () => {
   assert.ok(mapPageSrc.includes('const handleCodeSubmit = async'));
-  assert.ok(mapPageSrc.includes('pendingProgressionFlags: arrayUnion(matchedStoryFlag)'));
-  assert.ok(mapPageSrc.includes('storyFlags: arrayUnion(matchedStoryFlag)'));
+  assert.ok(mapPageSrc.includes("callApi<RedeemAccessCodeResponse>('redeemAccessCode'"));
+  assert.equal(mapPageSrc.includes('pendingProgressionFlags: arrayUnion(matchedStoryFlag)'), false);
+  assert.equal(mapPageSrc.includes('storyFlags: arrayUnion(matchedStoryFlag)'), false);
+  assert.equal(mapPageSrc.includes('matchedStoryFlag = cleanCode'), false);
+  assert.equal(mapPageSrc.includes('getDocs(collection(db, "encounters"))'), false);
+  assert.equal(mapPageSrc.includes('getDocs(collection(db, "stories"))'), false);
+  assert.equal(mapPageSrc.includes('getDocs(collection(db, "subAreas"))'), false);
 });
 
 test('A22', 'Win on an encounter with no story flag leaves existing storyFlags intact', async () => {

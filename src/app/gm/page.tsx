@@ -16,6 +16,7 @@ import { LoadingTipsPanel } from "./panels/LoadingTipsPanel";
 import { SpecialFightsPanel } from "./panels/SpecialFightsPanel";
 import { AssetManagerPanel } from "./panels/AssetManagerPanel";
 import { ExportCenterPanel } from "./panels/ExportCenterPanel";
+import { AccessCodesPanel } from "./panels/AccessCodesPanel";
 import { TabButton } from "./components/TabButton";
 
 const GM_EMAILS = [
@@ -35,7 +36,8 @@ type ActiveTab =
   | "loadingTips"
   | "specialFights"
   | "assets"
-  | "exports";
+  | "exports"
+  | "access-codes";
 
 const VALID_TABS = new Set<ActiveTab>([
   "questions",
@@ -49,6 +51,7 @@ const VALID_TABS = new Set<ActiveTab>([
   "specialFights",
   "assets",
   "exports",
+  "access-codes",
 ]);
 
 function resolveInitialTab(rawTab: string | null): ActiveTab {
@@ -106,6 +109,7 @@ function GMDashboardContent() {
           <TabButton label="⚔️ Special Fights" active={activeTab === "specialFights"} onClick={() => setActiveTab("specialFights")} />
           <TabButton label="📁 Assets" active={activeTab === "assets"} onClick={() => setActiveTab("assets")} />
           <TabButton label="Loading Tips 💭" active={activeTab === "loadingTips"} onClick={() => setActiveTab("loadingTips")} />
+          <TabButton label="Access Codes" active={activeTab === "access-codes"} onClick={() => setActiveTab("access-codes")} />
           <TabButton label="Export Center" active={activeTab === "exports"} onClick={() => setActiveTab("exports")} />
         </div>
       </header>
@@ -127,6 +131,7 @@ function GMDashboardContent() {
         {activeTab === "items" && <ItemsPanel />}
         {activeTab === "stories" && <StoriesPanel />}
         {activeTab === "loadingTips" && <LoadingTipsPanel />}
+        {activeTab === "access-codes" && <AccessCodesPanel />}
         {activeTab === "exports" && <ExportCenterPanel />}
       </div>
     </main>

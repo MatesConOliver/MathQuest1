@@ -4,11 +4,60 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import * as cors from "cors";
 import { Response } from "express";
+import {
+  AccessCodeStoreAdapter,
+  cleanupCharacterAccessSubcollections,
+  createAccessCodeCore,
+  deleteAccessCodeCore,
+  DocRefLike,
+  isAuthorizedGMEmail,
+  listAccessCodesCore,
+  redeemAccessCodeCore,
+  setAccessCodeStatusCore,
+} from "./accessCodes";
 
 // Initialize Firebase Admin SDK
 initializeApp();
 const db = getFirestore();
 const adminAuth = getAuth();
+
+async function deleteCollectionInBatches(collectionPath: string): Promise<number> {
+  const colRef = db.collection(collectionPath);
+  let deleted = 0;
+  // Batch deletes in chunks of 400 (Firestore batch limit is 500).
+  while (true) {
+    const snap = await colRef.limit(400).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((doc) => batch.delete(doc.ref));
+    await batch.commit();
+    deleted += snap.size;
+    if (snap.size < 400) break;
+  }
+  return deleted;
+}
+
+const firestoreAccessCodeStore: AccessCodeStoreAdapter = {
+  doc: (path: string) => db.doc(path),
+  createDocRef: (collectionPath: string) => db.collection(collectionPath).doc(),
+  getDoc: (ref: DocRefLike) => db.doc(ref.path).get(),
+  listCollection: async (collectionPath: string) => {
+    const snap = await db.collection(collectionPath).get();
+    return snap.docs;
+  },
+  deleteCollectionDocs: deleteCollectionInBatches,
+  runTransaction: (fn) =>
+    db.runTransaction(async (tx) =>
+      fn({
+        get: (ref) => tx.get(db.doc(ref.path)),
+        set: (ref, data) => tx.set(db.doc(ref.path), data),
+        update: (ref, data) => tx.update(db.doc(ref.path), data),
+        delete: (ref) => tx.delete(db.doc(ref.path)),
+      })
+    ),
+  serverTimestamp: () => FieldValue.serverTimestamp(),
+  increment: (value: number) => FieldValue.increment(value),
+};
 
 // CORS handler
 const allowedOrigins = [
@@ -80,6 +129,17 @@ const authenticate = async (req: https.Request, res: Response, next: Function) =
   }
 };
 
+const requireGM = (req: https.Request, res: Response, next: Function) => {
+  authenticate(req, res, () => {
+    const email = (req as any).user?.email as string | undefined;
+    if (!isAuthorizedGMEmail(email)) {
+      res.status(403).send({ error: 'Forbidden' });
+      return;
+    }
+    next();
+  });
+};
+
 // Gets a story for a given trigger, if available
 export const getStoryForTrigger = https.onRequest((req, res) => {
   corsHandler(req, res, () => {
@@ -134,6 +194,46 @@ export const getStoryForTrigger = https.onRequest((req, res) => {
   });
 });
 
+/**
+ * Redeems an explicit GM-issued Access Code (never story flags, names, or IDs).
+ * Returns an AccessGrant stored in characters/{uid}/accessGrants/{codeId}.
+ */
+export const redeemAccessCode = https.onRequest((req, res) => {
+  corsHandler(req, res, () => {
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
+
+    authenticate(req, res, async () => {
+      const uid = (req as any).user.uid as string;
+      try {
+        const result = await redeemAccessCodeCore({
+          store: firestoreAccessCodeStore,
+          uid,
+          rawCode: req.body?.code,
+        });
+        if (result.status === 'missing-character') {
+          res.status(404).send({ error: 'Character not found.' });
+          return;
+        }
+        res.status(200).send(result);
+      } catch (error) {
+        console.error('Error redeeming access code.');
+        res.status(500).send({ error: 'Could not redeem code.' });
+      }
+    });
+  });
+});
+
+/**
+ * Legacy endpoint adapted strictly to the new GM Access Codes system.
+ * It NEVER scans encounters or grants storyFlags/pendingProgressionFlags anymore.
+ */
 export const redeemEncounterCode = https.onRequest((req, res) => {
   corsHandler(req, res, () => {
     if (req.method === 'OPTIONS') {
@@ -146,58 +246,144 @@ export const redeemEncounterCode = https.onRequest((req, res) => {
     }
 
     authenticate(req, res, async () => {
-      const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-      const normalizedCode = rawCode.toLocaleUpperCase();
-      if (!normalizedCode) {
-        res.status(200).send({ status: 'invalid' });
-        return;
-      }
-
+      const uid = (req as any).user.uid as string;
       try {
-        const encountersSnap = await db.collection('encounters').get();
-        const matchingFlags = new Set<string>();
-        encountersSnap.forEach(encounterDoc => {
-          const configuredFlag = encounterDoc.data().winRewardStoryFlag;
-          if (
-            typeof configuredFlag === 'string' &&
-            configuredFlag.trim().toLocaleUpperCase() === normalizedCode
-          ) {
-            matchingFlags.add(configuredFlag.trim());
-          }
+        const result = await redeemAccessCodeCore({
+          store: firestoreAccessCodeStore,
+          uid,
+          rawCode: req.body?.code,
         });
-
-        if (matchingFlags.size !== 1) {
-          res.status(200).send({ status: 'invalid' });
-          return;
-        }
-
-        const storyFlag = matchingFlags.values().next().value as string;
-        const characterRef = db.collection('characters').doc((req as any).user.uid);
-        const status = await db.runTransaction(async transaction => {
-          const characterSnap = await transaction.get(characterRef);
-          if (!characterSnap.exists) return 'missing-character';
-
-          const storyFlags = characterSnap.data()?.storyFlags;
-          if (Array.isArray(storyFlags) && storyFlags.includes(storyFlag)) {
-            return 'already-redeemed';
-          }
-
-          transaction.update(characterRef, {
-            storyFlags: FieldValue.arrayUnion(storyFlag),
-            pendingProgressionFlags: FieldValue.arrayUnion(storyFlag),
-          });
-          return 'redeemed';
-        });
-
-        if (status === 'missing-character') {
+        if (result.status === 'missing-character') {
           res.status(404).send({ error: 'Character not found.' });
           return;
         }
-
-        res.status(200).send({ status, storyFlag });
+        res.status(200).send(result);
       } catch (error) {
-        console.error('Error redeeming encounter code:', error);
+        console.error('Error in legacy redeemEncounterCode handler.');
         res.status(500).send({ error: 'Could not redeem code.' });
+      }
+    });
+  });
+});
+
+export const createAccessCode = https.onRequest((req, res) => {
+  corsHandler(req, res, () => {
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
+
+    requireGM(req, res, async () => {
+      const actorUid = (req as any).user.uid as string;
+      try {
+        const result = await createAccessCodeCore({
+          store: firestoreAccessCodeStore,
+          actorUid,
+          rawCode: req.body?.code,
+          destinationType: req.body?.destinationType,
+          locationId: req.body?.locationId,
+          subAreaId: req.body?.subAreaId,
+          active: req.body?.active,
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).send({
+            error: result.message,
+            errorCode: result.errorCode,
+          });
+          return;
+        }
+        res.status(201).send(result.code);
+      } catch (error) {
+        console.error('Error creating access code.');
+        res.status(500).send({ error: 'Could not create access code.' });
+      }
+    });
+  });
+});
+
+export const listAccessCodes = https.onRequest((req, res) => {
+  corsHandler(req, res, () => {
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
+
+    requireGM(req, res, async () => {
+      try {
+        const codes = await listAccessCodesCore(firestoreAccessCodeStore);
+        res.status(200).send({ codes });
+      } catch (error) {
+        console.error('Error listing access codes.');
+        res.status(500).send({ error: 'Could not load access codes.' });
+      }
+    });
+  });
+});
+
+export const setAccessCodeStatus = https.onRequest((req, res) => {
+  corsHandler(req, res, () => {
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
+
+    requireGM(req, res, async () => {
+      try {
+        const result = await setAccessCodeStatusCore({
+          store: firestoreAccessCodeStore,
+          codeId: req.body?.codeId,
+          active: req.body?.active,
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).send({ error: result.message });
+          return;
+        }
+        res.status(200).send(result);
+      } catch (error) {
+        console.error('Error updating access code status.');
+        res.status(500).send({ error: 'Could not update access code.' });
+      }
+    });
+  });
+});
+
+export const deleteAccessCode = https.onRequest((req, res) => {
+  corsHandler(req, res, () => {
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
+
+    requireGM(req, res, async () => {
+      try {
+        const result = await deleteAccessCodeCore({
+          store: firestoreAccessCodeStore,
+          codeId: req.body?.codeId,
+        });
+        if (!result.ok) {
+          res.status(result.httpStatus).send({ error: result.message });
+          return;
+        }
+        res.status(200).send({ success: true });
+      } catch (error) {
+        console.error('Error deleting access code.');
+        res.status(500).send({ error: 'Could not delete access code.' });
       }
     });
   });
@@ -214,6 +400,7 @@ export const deleteUserAccount = https.onRequest((req, res) => {
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
       try {
+        await cleanupCharacterAccessSubcollections(firestoreAccessCodeStore, uid);
         const batch = db.batch();
         batch.delete(db.collection("characters").doc(uid));
         batch.delete(db.collection("activeEncounters").doc(uid));
@@ -240,7 +427,8 @@ export const newGame = https.onRequest((req, res) => {
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
       try {
-        // Delete old data
+        // Delete old data and exceptional access subcollections so nothing is inherited.
+        await cleanupCharacterAccessSubcollections(firestoreAccessCodeStore, uid);
         const batch = db.batch();
         batch.delete(db.collection("characters").doc(uid));
         batch.delete(db.collection("activeEncounters").doc(uid));

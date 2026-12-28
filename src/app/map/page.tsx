@@ -6,7 +6,7 @@ import { auth, callApi, db } from "@/lib/firebase";
 import { onAuthStateChanged, User } from "firebase/auth";
 import { arrayRemove, arrayUnion, collection, getDocs, orderBy, query, doc, getDoc, where, updateDoc, onSnapshot } from "firebase/firestore";
 import Link from "next/link";
-import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType } from "@/types/game";
+import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { MAP_LOCATIONS, MapLocationMeta } from "@/config/mapLayout";
 import classNames from "classnames";
@@ -15,6 +15,11 @@ import { StoryPlayer } from "@/components/StoryPlayer";
 import { buildMapPath } from "@/lib/mapPath";
 import { GameIcon } from "@/components/GameIcon";
 import { getEncounterWaveConfigs, getPrimaryFoeId, resolveEncounterDisplay } from "@/lib/encounterDisplay";
+import {
+  getAccessCodeStudentMessage,
+  mergeAccessGrant,
+  validateAccessCodeInput,
+} from "@/lib/accessCodes";
 import {
   applyFinalizedProgressionToCharacter,
   applyPendingFlagToCharacter,
@@ -178,6 +183,7 @@ function MapContent() {
   const [locations, setLocations] = useState<GameLocation[]>([]);
   const [character, setCharacter] = useState<Character | null>(null);
   const [unlockedSubAreas, setUnlockedSubAreas] = useState<{ [key: string]: UnlockedSubArea }>({});
+  const [accessGrants, setAccessGrants] = useState<AccessGrant[]>([]);
   
   const [panelSubAreas, setPanelSubAreas] = useState<SubArea[]>([]);
   const [panelEncounters, setPanelEncounters] = useState<EncounterDoc[]>([]);
@@ -187,6 +193,7 @@ function MapContent() {
   const [mapMounted, setMapMounted] = useState(false);
   const [codeInput, setCodeInput] = useState("");
   const [codeMessage, setCodeMessage] = useState("");
+  const [codeMessageSuccess, setCodeMessageSuccess] = useState(false);
   const [isRedeeming, setIsRedeeming] = useState(false);
   const [activeStory, setActiveStory] = useState<StoryEvent | null>(null);
   
@@ -196,6 +203,7 @@ function MapContent() {
 
   const [animatingOutLocationIds, setAnimatingOutLocationIds] = useState<Set<string>>(new Set());
   const processingFlagRef = useRef<string | null>(null);
+  const redeemingRef = useRef(false);
   const restoredSubAreaParamRef = useRef<string | null>(null);
   const hasExplicitlyClosedLocationRef = useRef(false);
   
@@ -227,143 +235,43 @@ function MapContent() {
 
   const handleCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isRedeeming) return;
-    const cleanCode = codeInput.trim().replace(/^["']|["']$/g, '').trim();
-    if (!cleanCode) {
-      setCodeMessage("That code does not exist or is incorrect.");
+    if (isRedeeming || redeemingRef.current || !user) return;
+
+    const validated = validateAccessCodeInput(codeInput);
+    if (!validated.valid) {
+      setCodeMessageSuccess(false);
+      setCodeMessage(getAccessCodeStudentMessage({ status: 'invalid' }).message);
       return;
     }
 
+    redeemingRef.current = true;
     setIsRedeeming(true);
     setCodeMessage("");
+    setCodeMessageSuccess(false);
 
     try {
-      const norm = cleanCode.toUpperCase();
-      let matchedStoryFlag: string | null = null;
-
-      // 1. Check locations' required story flags or location name/ID
-      for (const loc of locations) {
-        const flags = loc.unlockRequirements?.storyFlags || [];
-        const match = flags.find(f => f.trim().toUpperCase() === norm);
-        if (match) {
-          matchedStoryFlag = match.trim();
-          break;
-        }
-        if (loc.id.trim().toUpperCase() === norm || (loc.name && loc.name.trim().toUpperCase() === norm)) {
-          if (flags.length > 0) {
-            matchedStoryFlag = flags[0].trim();
-            break;
-          }
-        }
-      }
-
-      // 2. Check encounters collection in Firestore for winRewardStoryFlag or encounter ID / title
-      if (!matchedStoryFlag) {
-        try {
-          const encSnap = await getDocs(collection(db, "encounters"));
-          for (const d of encSnap.docs) {
-            const data = d.data();
-            const flag = data.winRewardStoryFlag;
-            if (typeof flag === 'string' && flag.trim().toUpperCase() === norm) {
-              matchedStoryFlag = flag.trim();
-              break;
-            }
-            if (d.id.trim().toUpperCase() === norm || (data.title && data.title.trim().toUpperCase() === norm)) {
-              matchedStoryFlag = flag ? flag.trim() : d.id;
-              break;
-            }
-          }
-        } catch (e) {
-          console.warn("Could not query encounters for code:", e);
-        }
-      }
-
-      // 3. Check stories collection in Firestore
-      if (!matchedStoryFlag) {
-        try {
-          const storiesSnap = await getDocs(collection(db, "stories"));
-          for (const d of storiesSnap.docs) {
-            const data = d.data();
-            if (d.id.trim().toUpperCase() === norm) {
-              matchedStoryFlag = d.id;
-              break;
-            }
-            if (data.triggerCondition && data.triggerCondition.trim().toUpperCase() === norm) {
-              matchedStoryFlag = data.triggerCondition.trim();
-              break;
-            }
-          }
-        } catch (e) {
-          console.warn("Could not query stories for code:", e);
-        }
-      }
-
-      // 4. Check subAreas collection for story flags or subArea name/ID
-      if (!matchedStoryFlag) {
-        try {
-          const subAreasSnap = await getDocs(collection(db, "subAreas"));
-          for (const d of subAreasSnap.docs) {
-            const data = d.data();
-            const flags = data.unlockRequirements?.storyFlags || [];
-            const match = flags.find((f: string) => f.trim().toUpperCase() === norm);
-            if (match) {
-              matchedStoryFlag = match.trim();
-              break;
-            }
-            if (d.id.trim().toUpperCase() === norm || (data.name && data.name.trim().toUpperCase() === norm)) {
-              if (flags.length > 0) {
-                matchedStoryFlag = flags[0].trim();
-                break;
-              }
-            }
-          }
-        } catch (e) {
-          console.warn("Could not query subAreas for code:", e);
-        }
-      }
-
-      // 5. Fallback: if GM entered/tested a raw story flag directly
-      if (!matchedStoryFlag && cleanCode.length > 0) {
-        matchedStoryFlag = cleanCode;
-      }
-
-      if (!matchedStoryFlag) {
-        setCodeMessage("That code does not exist or is incorrect.");
-        return;
-      }
-
-      // Check if already redeemed
-      const currentFlags = character?.storyFlags || [];
-      if (currentFlags.includes(matchedStoryFlag)) {
-        setCodeMessage("This code has already been redeemed and has no effect.");
-        return;
-      }
-
-      // Update character in Firestore and local state
-      if (user) {
-        await updateDoc(doc(db, "characters", user.uid), {
-          storyFlags: arrayUnion(matchedStoryFlag),
-          pendingProgressionFlags: arrayUnion(matchedStoryFlag),
-        });
-      }
-
-      setCharacter(prev => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          storyFlags: [...new Set([...(prev.storyFlags || []), matchedStoryFlag!])],
-          pendingProgressionFlags: [...new Set([...(prev.pendingProgressionFlags || []), matchedStoryFlag!])],
-        };
+      const response = await callApi<RedeemAccessCodeResponse>('redeemAccessCode', {
+        code: validated.displayCode,
       });
 
-      setCodeInput("");
-      setCodeMessage(`✅ Code redeemed! Unlocking progress...`);
-      setTimeout(() => setCodeMessage(""), 4000);
+      if (response.grant) {
+        setAccessGrants((prev) => mergeAccessGrant(prev, response.grant));
+      }
 
+      const feedback = getAccessCodeStudentMessage(response);
+      setCodeMessageSuccess(feedback.isSuccess);
+      setCodeMessage(feedback.message);
+
+      if (response.status === 'redeemed' || response.status === 'already-redeemed') {
+        setCodeInput("");
+      }
     } catch (error) {
-      console.error("Could not redeem encounter code:", error);
-      setCodeMessage("Could not redeem the code. Please try again.");
+      console.error("Could not validate access code.");
+      const feedback = getAccessCodeStudentMessage({ status: 'network-error' });
+      setCodeMessageSuccess(feedback.isSuccess);
+      setCodeMessage(feedback.message);
     } finally {
+      redeemingRef.current = false;
       setIsRedeeming(false);
     }
   };
@@ -381,6 +289,7 @@ function MapContent() {
         setCharacter(null);
         setLocations([]);
         setUnlockedSubAreas({});
+        setAccessGrants([]);
         setPanelSubAreas([]);
         setPanelEncounters([]);
         setSelectedLocation(null);
@@ -390,7 +299,7 @@ function MapContent() {
     return () => unsubscribe();
   }, []);
 
-  // Real-time synchronization for Character, Locations, and Unlocked Sub-Areas
+  // Real-time synchronization for Character, Locations, Unlocked Sub-Areas, and Exceptional Access Grants
   useEffect(() => {
     if (!user) return;
 
@@ -420,10 +329,31 @@ function MapContent() {
       console.error("Error subscribing to unlocked sub-areas:", err);
     });
 
+    const unsubGrants = onSnapshot(collection(db, `characters/${user.uid}/accessGrants`), (snap) => {
+      const grants: AccessGrant[] = [];
+      snap.forEach(d => {
+        const data = d.data();
+        if (data && (data.destinationType === 'location' || data.destinationType === 'subArea') && typeof data.locationId === 'string') {
+          grants.push({
+            codeId: typeof data.codeId === 'string' ? data.codeId : d.id,
+            destinationType: data.destinationType,
+            locationId: data.locationId,
+            subAreaId: data.destinationType === 'subArea' && typeof data.subAreaId === 'string' ? data.subAreaId : null,
+            grantedAt: data.grantedAt,
+          });
+        }
+      });
+      setAccessGrants(grants);
+    }, (err) => {
+      console.error("Error subscribing to access grants:", err);
+      setAccessGrants([]);
+    });
+
     return () => {
       unsubChar();
       unsubLocs();
       unsubUnlocked();
+      unsubGrants();
     };
   }, [user]);
 
@@ -432,14 +362,14 @@ function MapContent() {
     if (selectedLocation && character) {
       const liveLoc = locations.find(l => l.id === selectedLocation.id);
       if (liveLoc) {
-        const status = getUnlockStatus(liveLoc, character, unlockedSubAreas);
+        const status = getUnlockStatus(liveLoc, character, unlockedSubAreas, accessGrants);
         if (status.locked) {
           setSelectedLocation(null);
           setSelectedSubArea(null);
         }
       }
     }
-  }, [locations, character, selectedLocation, unlockedSubAreas]);
+  }, [locations, character, selectedLocation, unlockedSubAreas, accessGrants]);
 
   // Fetch sub-areas when an Area is selected
   useEffect(() => {
@@ -624,14 +554,14 @@ function MapContent() {
       if (selectedLocation?.id !== locIdParam) {
         const matchLoc = locations.find(l => l.id === locIdParam);
         if (matchLoc) {
-          const status = getUnlockStatus(matchLoc, character, unlockedSubAreas);
+          const status = getUnlockStatus(matchLoc, character, unlockedSubAreas, accessGrants);
           if (!status.locked) {
             setSelectedLocation(matchLoc);
           }
         }
       }
     }
-  }, [locations, character, searchParams, unlockedSubAreas, selectedLocation]);
+  }, [locations, character, searchParams, unlockedSubAreas, accessGrants, selectedLocation]);
 
   // If subAreaId is in search params, auto-select it ONCE when panelSubAreas are loaded
   useEffect(() => {
@@ -742,23 +672,42 @@ function MapContent() {
               </div>
               <div className="flex flex-col items-start gap-2 lg:items-end">
                 <div className="flex flex-wrap items-center gap-2">
-                  <form onSubmit={handleCodeSubmit} className="flex min-w-0 gap-2">
-                    <input
-                      aria-label="Encounter code"
-                      autoComplete="off"
-                      value={codeInput}
-                      onChange={event => setCodeInput(event.target.value)}
-                      placeholder="Enter code"
-                      className="h-10 w-32 rounded-lg border border-gray-700 bg-gray-800 px-3 text-sm text-white placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:w-40"
-                    />
-                    <button type="submit" disabled={isRedeeming} className={`${topActionClass} disabled:cursor-wait disabled:opacity-60`}>
-                      {isRedeeming ? "Checking..." : "Redeem"}
-                    </button>
-                  </form>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      Teacher Access Code
+                    </span>
+                    <form onSubmit={handleCodeSubmit} className="flex min-w-0 gap-2">
+                      <input
+                        aria-label="Teacher Access Code"
+                        autoComplete="off"
+                        value={codeInput}
+                        onChange={event => setCodeInput(event.target.value)}
+                        placeholder="Enter your access code"
+                        className="h-10 w-44 rounded-lg border border-gray-700 bg-gray-800 px-3 text-sm text-white placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:w-52"
+                      />
+                      <button type="submit" disabled={isRedeeming} className={`${topActionClass} disabled:cursor-wait disabled:opacity-60`}>
+                        {isRedeeming ? "Checking..." : "Unlock"}
+                      </button>
+                    </form>
+                    <p className="text-[11px] text-gray-400">
+                      Your teacher can give you a code to access a region or area directly.
+                    </p>
+                  </div>
                   <Link href="/character" className={topActionClass}><GameIcon name="character" fallback="🦉" size="md" className="mr-1.5" />Character</Link>
                   <Link href="/" className={topActionClass}><GameIcon name="home" fallback="🏠" size="md" className="mr-1.5" />Home</Link>
                 </div>
-                {codeMessage && <p role="status" aria-live="polite" className="text-sm font-medium text-yellow-300">{codeMessage}</p>}
+                {codeMessage && (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    className={classNames(
+                      "text-sm font-medium",
+                      codeMessageSuccess ? "text-emerald-300" : "text-yellow-300"
+                    )}
+                  >
+                    {codeMessage}
+                  </p>
+                )}
               </div>
             </header>
 
@@ -773,7 +722,7 @@ function MapContent() {
                 const mapMeta = getMapMetaForLocation(loc.id);
                 if (!mapMeta) return null;
 
-                const unlockStatus = getUnlockStatus(loc, character);
+                const unlockStatus = getUnlockStatus(loc, character, unlockedSubAreas, accessGrants);
                 const isStoryLocked = unlockStatus.locked && unlockStatus.reason === 'story';
                 const isSkillLocked = unlockStatus.locked && unlockStatus.reason === 'skills';
 
@@ -939,7 +888,7 @@ function MapContent() {
 
                 {/* Sub-Area Pins on Aerial Map */}
                 {panelSubAreas.map((sa) => {
-                  const unlockStatus = getUnlockStatus(sa, character, unlockedSubAreas);
+                  const unlockStatus = getUnlockStatus(sa, character, unlockedSubAreas, accessGrants);
                   const isLocked = unlockStatus.locked;
                   const isSelected = selectedSubArea?.id === sa.id;
                   const defaultIcon = getNodeIcon(sa.nodeType, sa.order);
@@ -1048,7 +997,7 @@ function MapContent() {
 
                     {/* Check Unlock Status */}
                     {(() => {
-                      const unlockStatus = getUnlockStatus(selectedSubArea, character, unlockedSubAreas);
+                      const unlockStatus = getUnlockStatus(selectedSubArea, character, unlockedSubAreas, accessGrants);
                       const isLocked = unlockStatus.locked;
 
                       if (isLocked) {
@@ -1192,7 +1141,7 @@ function MapContent() {
                 <h2 className="text-lg font-bold text-gray-300 mb-2">Expedition Sub-Areas</h2>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {panelSubAreas.map((sa) => {
-                    const unlockStatus = getUnlockStatus(sa, character, unlockedSubAreas);
+                    const unlockStatus = getUnlockStatus(sa, character, unlockedSubAreas, accessGrants);
                     const isLocked = unlockStatus.locked;
                     const isSelected = selectedSubArea?.id === sa.id;
 
@@ -1257,37 +1206,54 @@ function MapContent() {
                       <h3 className="text-xl font-black text-white">{selectedSubArea.name}</h3>
                     </div>
                     <p className="text-xs text-gray-400 mt-1">{selectedSubArea.description}</p>
-                    <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {panelEncounters.map((enc) => {
-                        const primaryFoeId = getPrimaryFoeId(enc);
-                        const primaryFoe = primaryFoeId ? foesById[primaryFoeId] : undefined;
-                        const resolved = resolveEncounterDisplay(enc, primaryFoe);
-                        const hasCustomEmoji = Boolean(enc.emoji?.trim() || primaryFoe?.emoji?.trim());
+                    {(() => {
+                      const fallbackUnlockStatus = getUnlockStatus(selectedSubArea, character, unlockedSubAreas, accessGrants);
+                      if (fallbackUnlockStatus.locked) {
                         return (
-                        <div key={enc.id} className="p-3 rounded-xl bg-gray-800 border border-white/10 flex items-center justify-between">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <EncounterThumb
-                              imageUrl={resolved.imageUrl}
-                              emoji={resolved.emoji}
-                              hasCustomEmoji={hasCustomEmoji}
-                              isShop={enc.encounterType === 'shop'}
-                              title={resolved.title}
-                            />
-                            <span className="text-sm font-bold text-white truncate">{resolved.title}</span>
+                          <div className="mt-4 p-3 rounded-xl bg-red-950/40 border border-red-800/60 text-red-200 text-xs font-semibold flex items-center gap-2">
+                            <GameIcon name="lock" fallback="🔒" size="xs" />
+                            <span>
+                              {fallbackUnlockStatus.reason === 'story'
+                                ? 'Requires Story Progression'
+                                : 'Skill Requirements Unmet'}
+                            </span>
                           </div>
-                          {enc.encounterType === 'shop' ? (
-                            <Link href={`/shop?encounterId=${enc.id}&locationId=${selectedLocation.id}`} className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-bold text-xs rounded-lg flex items-center gap-1.5 transition-colors">
-                              <GameIcon name="shop" fallback="🏪" size="xs" /> VISIT STORE
-                            </Link>
-                          ) : (
-                            <Link href={`/play?id=${enc.id}&locationId=${selectedLocation.id}&subAreaId=${selectedSubArea.id}`} className="px-4 py-2 bg-yellow-400 hover:bg-yellow-300 text-gray-950 font-bold text-xs rounded-lg flex items-center gap-1.5 transition-colors">
-                              <GameIcon name="fight" fallback="⚔️" size="xs" /> FIGHT
-                            </Link>
-                          )}
-                        </div>
                         );
-                      })}
-                    </div>
+                      }
+                      return (
+                        <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {panelEncounters.map((enc) => {
+                            const primaryFoeId = getPrimaryFoeId(enc);
+                            const primaryFoe = primaryFoeId ? foesById[primaryFoeId] : undefined;
+                            const resolved = resolveEncounterDisplay(enc, primaryFoe);
+                            const hasCustomEmoji = Boolean(enc.emoji?.trim() || primaryFoe?.emoji?.trim());
+                            return (
+                            <div key={enc.id} className="p-3 rounded-xl bg-gray-800 border border-white/10 flex items-center justify-between">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <EncounterThumb
+                                  imageUrl={resolved.imageUrl}
+                                  emoji={resolved.emoji}
+                                  hasCustomEmoji={hasCustomEmoji}
+                                  isShop={enc.encounterType === 'shop'}
+                                  title={resolved.title}
+                                />
+                                <span className="text-sm font-bold text-white truncate">{resolved.title}</span>
+                              </div>
+                              {enc.encounterType === 'shop' ? (
+                                <Link href={`/shop?encounterId=${enc.id}&locationId=${selectedLocation.id}`} className="px-3.5 py-2 bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-bold text-xs rounded-lg flex items-center gap-1.5 transition-colors">
+                                  <GameIcon name="shop" fallback="🏪" size="xs" /> VISIT STORE
+                                </Link>
+                              ) : (
+                                <Link href={`/play?id=${enc.id}&locationId=${selectedLocation.id}&subAreaId=${selectedSubArea.id}`} className="px-4 py-2 bg-yellow-400 hover:bg-yellow-300 text-gray-950 font-bold text-xs rounded-lg flex items-center gap-1.5 transition-colors">
+                                  <GameIcon name="fight" fallback="⚔️" size="xs" /> FIGHT
+                                </Link>
+                              )}
+                            </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>

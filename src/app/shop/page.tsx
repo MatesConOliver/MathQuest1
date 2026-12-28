@@ -7,7 +7,7 @@ import {
   doc, getDoc, getDocs, collection, 
   updateDoc, increment, arrayUnion 
 } from "firebase/firestore";
-import { Character, GameItem, EncounterDoc, InventoryItem } from "@/types/game";
+import { AccessGrant, Character, GameItem, GameLocation, EncounterDoc, InventoryItem, SubArea, UnlockedSubArea } from "@/types/game";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAudio } from "@/context/AudioContext";
 import Link from "next/link";
@@ -15,6 +15,7 @@ import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
 import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
 import { canBuyItem, canRepairItem, canSellItem, getEquippedSlotForInstance, UNEQUIP_BEFORE_SELL_MSG } from "@/lib/itemPolicy";
+import { isEncounterReachable } from "@/lib/unlock";
 import {
   applyItemRepairToInstance,
   createInventoryItemInstance,
@@ -80,6 +81,7 @@ function ShopContent() {
   const [items, setItems] = useState<GameItem[]>([]);
   const [allItemsMap, setAllItemsMap] = useState<Record<string, GameItem>>({});
   const [encounter, setEncounter] = useState<EncounterDoc | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState("");
 
@@ -108,8 +110,10 @@ function ShopContent() {
 
       const charRef = doc(db, "characters", u.uid);
       const charSnap = await getDoc(charRef);
+      let loadedChar: Character | null = null;
       if (charSnap.exists()) {
-        setCharacter(charSnap.data() as Character);
+        loadedChar = charSnap.data() as Character;
+        setCharacter(loadedChar);
       }
 
       let activeEncounter: EncounterDoc | null = null;
@@ -123,6 +127,73 @@ function ShopContent() {
         } catch (err) {
           console.error("Error loading encounter:", err);
         }
+      }
+
+      // Enforce the exact same reachability rule as Map and Play for direct shop URLs.
+      if (!activeEncounter || !loadedChar) {
+        setAccessDenied(true);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const [locSnap, subSnap, unlockedSnap, grantsSnap] = await Promise.all([
+          getDoc(doc(db, "locations", activeEncounter.locationId)),
+          getDoc(doc(db, "subAreas", activeEncounter.subAreaId)),
+          getDocs(collection(db, `characters/${u.uid}/unlockedSubAreas`)),
+          getDocs(collection(db, `characters/${u.uid}/accessGrants`)),
+        ]);
+
+        const locDoc = locSnap.exists()
+          ? ({ ...locSnap.data(), id: locSnap.id } as GameLocation)
+          : null;
+        const subDoc = subSnap.exists()
+          ? ({ ...subSnap.data(), id: subSnap.id } as SubArea)
+          : null;
+        const unlockedMap: { [key: string]: UnlockedSubArea } = {};
+        unlockedSnap.forEach((d) => {
+          unlockedMap[d.id] = d.data() as UnlockedSubArea;
+        });
+        const grants: AccessGrant[] = [];
+        grantsSnap.forEach((d) => {
+          const data = d.data();
+          if (
+            data &&
+            (data.destinationType === 'location' || data.destinationType === 'subArea') &&
+            typeof data.locationId === 'string'
+          ) {
+            grants.push({
+              codeId: typeof data.codeId === 'string' ? data.codeId : d.id,
+              destinationType: data.destinationType,
+              locationId: data.locationId,
+              subAreaId:
+                data.destinationType === 'subArea' && typeof data.subAreaId === 'string'
+                  ? data.subAreaId
+                  : null,
+              grantedAt: data.grantedAt,
+            });
+          }
+        });
+
+        const reachable = isEncounterReachable({
+          encounter: activeEncounter,
+          location: locDoc,
+          subArea: subDoc,
+          character: loadedChar,
+          unlockedSubAreas: unlockedMap,
+          accessGrants: grants,
+        });
+        if (!reachable) {
+          setAccessDenied(true);
+          setLoading(false);
+          return;
+        }
+        setAccessDenied(false);
+      } catch (err) {
+        console.error("Error verifying shop access:", err);
+        setAccessDenied(true);
+        setLoading(false);
+        return;
       }
 
       const itemsSnap = await getDocs(collection(db, "items"));
@@ -408,6 +479,28 @@ function ShopContent() {
         <div className="flex flex-col items-center gap-2">
           <GameIcon name="shop" fallback="🏪" size="2xl" className="animate-pulse" />
           <span className="text-xs font-mono uppercase tracking-widest text-gray-400">Opening store...</span>
+        </div>
+      </main>
+    );
+  }
+
+  if (accessDenied) {
+    return (
+      <main className="min-h-screen bg-gray-950 text-gray-100 flex items-center justify-center px-4">
+        <div className="max-w-md w-full rounded-2xl border border-amber-500/30 bg-gray-900/90 p-6 text-center shadow-2xl">
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-2xl">
+            🔒
+          </div>
+          <h1 className="text-xl font-bold text-white mb-2">Access Locked</h1>
+          <p className="text-sm text-gray-300 mb-6">
+            You don&apos;t have access to this store yet. Explore the World Map or enter a teacher access code to unlock it.
+          </p>
+          <Link
+            href="/map"
+            className="inline-flex items-center justify-center rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-gray-950 transition-colors hover:bg-amber-400"
+          >
+            Return to World Map
+          </Link>
         </div>
       </main>
     );
