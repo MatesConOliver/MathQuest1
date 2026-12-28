@@ -1,13 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { callApi, getAllDocs } from '@/lib/firebase';
+import { callApi } from '@/lib/firebase';
 import { isValidLocationDoc } from '@/lib/export/sanitize';
 import {
+  ACCESS_CODE_SERVICE_UNAVAILABLE_GM_MSG,
   describeAccessCodeEffect,
   formatAccessCodeDate,
   generateAccessCode,
   getAccessCodeValidationMessage,
+  isAccessCodeServiceUnavailableError,
   validateAccessCodeInput,
 } from '@/lib/accessCodes';
 import type {
@@ -53,11 +55,14 @@ export function AccessCodesPanel() {
     setLoading(true);
     setLoadError('');
     try {
-      const [rawLocations, rawSubAreas, listResp] = await Promise.all([
-        getAllDocs<Record<string, unknown> & { id: string }>('locations'),
-        getAllDocs<SubArea>('subAreas'),
-        callApi<{ codes: AccessCodeDoc[] }>('listAccessCodes', {}),
-      ]);
+      const listResp = await callApi<{
+        codes: AccessCodeDoc[];
+        locations?: Array<Record<string, unknown> & { id: string }>;
+        subAreas?: SubArea[];
+      }>('listAccessCodes', { includeCatalog: true });
+
+      const rawLocations = Array.isArray(listResp?.locations) ? listResp.locations : [];
+      const rawSubAreas = Array.isArray(listResp?.subAreas) ? listResp.subAreas : [];
 
       const validLocations = rawLocations
         .filter((doc) => isValidLocationDoc(doc.id, doc))
@@ -77,7 +82,11 @@ export function AccessCodesPanel() {
       );
     } catch (error) {
       console.error('Failed to load access codes panel.');
-      setLoadError('Could not load access codes. Please verify that the backend functions are deployed and try again.');
+      setLoadError(
+        isAccessCodeServiceUnavailableError(error)
+          ? ACCESS_CODE_SERVICE_UNAVAILABLE_GM_MSG
+          : 'Could not load access codes. Please try again.'
+      );
     } finally {
       setLoading(false);
     }

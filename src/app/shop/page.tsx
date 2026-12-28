@@ -15,7 +15,12 @@ import { GameIcon } from "@/components/GameIcon";
 import { compareStoreItems, getCategoryLabel, getCategoryIcon } from "@/lib/itemSorting";
 import { ShoppingBag, Coins, Wrench, AlertTriangle, CheckCircle2, Shield, Sparkles } from "lucide-react";
 import { canBuyItem, canRepairItem, canSellItem, getEquippedSlotForInstance, UNEQUIP_BEFORE_SELL_MSG } from "@/lib/itemPolicy";
-import { isEncounterReachable } from "@/lib/unlock";
+import {
+  ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
+  loadOptionalAccessGrants,
+  parseAccessGrantDoc,
+} from "@/lib/accessCodes";
+import { isEncounterReachable, isValidShopEncounter } from "@/lib/unlock";
 import {
   applyItemRepairToInstance,
   createInventoryItemInstance,
@@ -26,6 +31,7 @@ import {
 } from "@/lib/gameStats";
 
 type ShopTab = 'buy' | 'sell' | 'repair';
+type ShopAccessStatus = 'loading' | 'ready' | 'unavailable' | 'denied' | 'verification_error' | 'load_error';
 
 // Clean Durability Gauge component
 function ShopDurabilityBar({ current, max }: { current: number; max: number }) {
@@ -81,7 +87,9 @@ function ShopContent() {
   const [items, setItems] = useState<GameItem[]>([]);
   const [allItemsMap, setAllItemsMap] = useState<Record<string, GameItem>>({});
   const [encounter, setEncounter] = useState<EncounterDoc | null>(null);
-  const [accessDenied, setAccessDenied] = useState(false);
+  const [shopStatus, setShopStatus] = useState<ShopAccessStatus>('loading');
+  const [accessGrantsUnavailable, setAccessGrantsUnavailable] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState("");
 
@@ -101,48 +109,71 @@ function ShopContent() {
       return;
     }
 
+    let cancelled = false;
+    // Immediately clear previous encounter state so stale products or permissions can never leak.
+    setLoading(true);
+    setShopStatus('loading');
+    setEncounter(null);
+    setItems([]);
+    setSelectedBuyItem(null);
+    setAccessGrantsUnavailable(false);
+
     const unsub = onAuthStateChanged(auth, async (u) => {
+      if (cancelled) return;
       if (!u) {
         router.push("/login");
         return;
       }
       setUser(u);
 
-      const charRef = doc(db, "characters", u.uid);
-      const charSnap = await getDoc(charRef);
       let loadedChar: Character | null = null;
-      if (charSnap.exists()) {
-        loadedChar = charSnap.data() as Character;
-        setCharacter(loadedChar);
-      }
-
       let activeEncounter: EncounterDoc | null = null;
-      if (encounterId) {
-        try {
-          const encSnap = await getDoc(doc(db, "encounters", encounterId));
-          if (encSnap.exists()) {
-            activeEncounter = { ...encSnap.data(), id: encSnap.id } as EncounterDoc;
-            setEncounter(activeEncounter);
-          }
-        } catch (err) {
-          console.error("Error loading encounter:", err);
+      try {
+        const [charSnap, encSnap] = await Promise.all([
+          getDoc(doc(db, "characters", u.uid)),
+          getDoc(doc(db, "encounters", encounterId)),
+        ]);
+        if (cancelled) return;
+        if (charSnap.exists()) {
+          loadedChar = charSnap.data() as Character;
+          setCharacter(loadedChar);
         }
+        if (encSnap.exists()) {
+          activeEncounter = { ...encSnap.data(), id: encSnap.id } as EncounterDoc;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.error("Error loading shop encounter or character:", err);
+        setShopStatus('load_error');
+        setLoading(false);
+        return;
       }
 
-      // Enforce the exact same reachability rule as Map and Play for direct shop URLs.
-      if (!activeEncounter || !loadedChar) {
-        setAccessDenied(true);
+      // Enforce strict store identity and reachability checks.
+      if (!loadedChar) {
+        setShopStatus('denied');
+        setLoading(false);
+        return;
+      }
+      if (
+        !activeEncounter ||
+        activeEncounter.id !== encounterId ||
+        !isValidShopEncounter(activeEncounter) ||
+        !activeEncounter.locationId ||
+        !activeEncounter.subAreaId
+      ) {
+        setShopStatus('unavailable');
         setLoading(false);
         return;
       }
 
       try {
-        const [locSnap, subSnap, unlockedSnap, grantsSnap] = await Promise.all([
+        const [locSnap, subSnap, unlockedSnap] = await Promise.all([
           getDoc(doc(db, "locations", activeEncounter.locationId)),
           getDoc(doc(db, "subAreas", activeEncounter.subAreaId)),
           getDocs(collection(db, `characters/${u.uid}/unlockedSubAreas`)),
-          getDocs(collection(db, `characters/${u.uid}/accessGrants`)),
         ]);
+        if (cancelled) return;
 
         const locDoc = locSnap.exists()
           ? ({ ...locSnap.data(), id: locSnap.id } as GameLocation)
@@ -150,80 +181,127 @@ function ShopContent() {
         const subDoc = subSnap.exists()
           ? ({ ...subSnap.data(), id: subSnap.id } as SubArea)
           : null;
+
+        if (
+          !locDoc ||
+          !subDoc ||
+          subDoc.locationId !== locDoc.id ||
+          activeEncounter.locationId !== locDoc.id ||
+          activeEncounter.subAreaId !== subDoc.id
+        ) {
+          setShopStatus('unavailable');
+          setLoading(false);
+          return;
+        }
+
         const unlockedMap: { [key: string]: UnlockedSubArea } = {};
         unlockedSnap.forEach((d) => {
           unlockedMap[d.id] = d.data() as UnlockedSubArea;
         });
-        const grants: AccessGrant[] = [];
-        grantsSnap.forEach((d) => {
-          const data = d.data();
-          if (
-            data &&
-            (data.destinationType === 'location' || data.destinationType === 'subArea') &&
-            typeof data.locationId === 'string'
-          ) {
-            grants.push({
-              codeId: typeof data.codeId === 'string' ? data.codeId : d.id,
-              destinationType: data.destinationType,
-              locationId: data.locationId,
-              subAreaId:
-                data.destinationType === 'subArea' && typeof data.subAreaId === 'string'
-                  ? data.subAreaId
-                  : null,
-              grantedAt: data.grantedAt,
-            });
-          }
-        });
 
-        const reachable = isEncounterReachable({
+        // Ordinary progression check first (works even if accessGrants rules are not yet deployed).
+        const ordinarilyReachable = isEncounterReachable({
           encounter: activeEncounter,
           location: locDoc,
           subArea: subDoc,
           character: loadedChar,
           unlockedSubAreas: unlockedMap,
-          accessGrants: grants,
+          accessGrants: [],
+          requireEncounterType: 'shop',
         });
-        if (!reachable) {
-          setAccessDenied(true);
+
+        let grantsUnavailable = false;
+        let authorized = ordinarilyReachable;
+
+        if (!ordinarilyReachable) {
+          const grantsResult = await loadOptionalAccessGrants(async () => {
+            const grantsSnap = await getDocs(collection(db, `characters/${u.uid}/accessGrants`));
+            const parsed: AccessGrant[] = [];
+            grantsSnap.forEach((d) => {
+              const grant = parseAccessGrantDoc(d.id, d.data() as Record<string, unknown>);
+              if (grant) parsed.push(grant);
+            });
+            return parsed;
+          }, loadedChar);
+          if (cancelled) return;
+          grantsUnavailable = grantsResult.unavailable;
+
+          if (grantsUnavailable) {
+            setAccessGrantsUnavailable(true);
+            setShopStatus('verification_error');
+            setLoading(false);
+            return;
+          }
+
+          authorized = isEncounterReachable({
+            encounter: activeEncounter,
+            location: locDoc,
+            subArea: subDoc,
+            character: loadedChar,
+            unlockedSubAreas: unlockedMap,
+            accessGrants: grantsResult.grants,
+            requireEncounterType: 'shop',
+          });
+        } else {
+          // Best-effort notice only; never blocks an ordinarily unlocked store.
+          setAccessGrantsUnavailable(false);
+        }
+
+        if (!authorized) {
+          setShopStatus('denied');
           setLoading(false);
           return;
         }
-        setAccessDenied(false);
       } catch (err) {
+        if (cancelled) return;
         console.error("Error verifying shop access:", err);
-        setAccessDenied(true);
+        setShopStatus('load_error');
         setLoading(false);
         return;
       }
 
-      const itemsSnap = await getDocs(collection(db, "items"));
-      const map: Record<string, GameItem> = {};
-      const shopItems: GameItem[] = [];
+      try {
+        const itemsSnap = await getDocs(collection(db, "items"));
+        if (cancelled) return;
+        const map: Record<string, GameItem> = {};
+        const shopItems: GameItem[] = [];
 
-      itemsSnap.forEach((d) => {
-        const itemData = { ...(d.data() as GameItem), id: (d.data() as GameItem).id || d.id };
-        map[itemData.id] = itemData;
-        if (itemData.inShop !== false && canBuyItem(itemData).allowed) {
-          shopItems.push(itemData);
+        itemsSnap.forEach((d) => {
+          const itemData = { ...(d.data() as GameItem), id: (d.data() as GameItem).id || d.id };
+          map[itemData.id] = itemData;
+          if (itemData.inShop !== false && canBuyItem(itemData).allowed) {
+            shopItems.push(itemData);
+          }
+        });
+        setAllItemsMap(map);
+
+        let finalShopItems = shopItems;
+        if (activeEncounter && Array.isArray(activeEncounter.shopItemIds) && activeEncounter.shopItemIds.length > 0) {
+          const allowedSet = new Set(activeEncounter.shopItemIds);
+          finalShopItems = shopItems.filter(item => allowedSet.has(item.id));
         }
-      });
-      setAllItemsMap(map);
-
-      let finalShopItems = shopItems;
-      if (activeEncounter && Array.isArray(activeEncounter.shopItemIds) && activeEncounter.shopItemIds.length > 0) {
-        const allowedSet = new Set(activeEncounter.shopItemIds);
-        finalShopItems = shopItems.filter(item => allowedSet.has(item.id));
+        finalShopItems.sort(compareStoreItems);
+        setEncounter(activeEncounter);
+        setItems(finalShopItems);
+        if (finalShopItems.length > 0) {
+          setSelectedBuyItem(finalShopItems[0]);
+        }
+        setShopStatus('ready');
+      } catch (err) {
+        if (cancelled) return;
+        console.error("Error loading shop items:", err);
+        setShopStatus('load_error');
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
-      finalShopItems.sort(compareStoreItems);
-      setItems(finalShopItems);
-      if (finalShopItems.length > 0) {
-        setSelectedBuyItem(finalShopItems[0]);
-      }
-
-      setLoading(false);
     });
-    return () => unsub();
-  }, [router, encounterId]);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [router, encounterId, reloadNonce]);
 
   // Keep selectedBuyItem valid
   useEffect(() => {
@@ -319,7 +397,7 @@ function ShopContent() {
 
   // BUY ACTION
   const handleBuy = async (item: GameItem) => {
-    if (!user || !character) return;
+    if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
     const buyPolicy = canBuyItem(item);
     if (!buyPolicy.allowed) {
       setMsg(buyPolicy.reason || "This item cannot be purchased.");
@@ -360,7 +438,7 @@ function ShopContent() {
 
   // SELL ACTION (Any item can be sold at any store!)
   const handleSell = async (invItem: InventoryItem) => {
-    if (!user || !character) return;
+    if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
     const def = allItemsMap[invItem.itemId];
 
     const sellPolicy = canSellItem(invItem, def, character.equipment);
@@ -404,7 +482,7 @@ function ShopContent() {
 
   // REPAIR ACTION (50% original price, cannot repair 0 durability broken weapons or protected items)
   const handleRepair = async (invItem: InventoryItem) => {
-    if (!user || !character) return;
+    if (!user || !character || shopStatus !== 'ready' || !encounter || encounter.id !== encounterId) return;
     const def = allItemsMap[invItem.itemId];
     const repairPolicy = canRepairItem(invItem, def);
     if (!repairPolicy.allowed) {
@@ -484,23 +562,55 @@ function ShopContent() {
     );
   }
 
-  if (accessDenied) {
+  if (shopStatus !== 'ready') {
+    const isUnavailable = shopStatus === 'unavailable';
+    const isVerificationError = shopStatus === 'verification_error';
+    const isLoadError = shopStatus === 'load_error';
+
+    const title = isUnavailable
+      ? 'This store is unavailable.'
+      : isVerificationError
+      ? "We couldn't verify access to this store"
+      : isLoadError
+      ? "We couldn't open this store"
+      : 'Access Locked';
+
+    const description = isUnavailable
+      ? 'Please return to the World Map and choose a valid merchant outpost.'
+      : isVerificationError
+      ? `${ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE} This store requires a teacher access code that could not be checked right now.`
+      : isLoadError
+      ? 'Please check your internet connection and try again. Your saved progress has not been changed.'
+      : "You don't have access to this store yet. Explore the World Map or enter a teacher access code to unlock it.";
+
     return (
       <main className="min-h-screen bg-gray-950 text-gray-100 flex items-center justify-center px-4">
-        <div className="max-w-md w-full rounded-2xl border border-amber-500/30 bg-gray-900/90 p-6 text-center shadow-2xl">
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-2xl">
-            🔒
+        <div className="max-w-md w-full rounded-2xl border border-amber-500/30 bg-gray-900/90 p-6 text-center shadow-2xl space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-2xl">
+            {isUnavailable ? '🏪' : isVerificationError || isLoadError ? '⚠️' : '🔒'}
           </div>
-          <h1 className="text-xl font-bold text-white mb-2">Access Locked</h1>
-          <p className="text-sm text-gray-300 mb-6">
-            You don&apos;t have access to this store yet. Explore the World Map or enter a teacher access code to unlock it.
-          </p>
-          <Link
-            href="/map"
-            className="inline-flex items-center justify-center rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-gray-950 transition-colors hover:bg-amber-400"
-          >
-            Return to World Map
-          </Link>
+          <h1 className="text-xl font-bold text-white">{title}</h1>
+          <p className="text-sm text-gray-300">{description}</p>
+          <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+            {(isVerificationError || isLoadError) && (
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 px-4 py-2.5 text-sm font-semibold text-gray-200 transition-colors hover:bg-white/10"
+              >
+                Try again
+              </button>
+            )}
+            <Link
+              href="/map"
+              className="inline-flex items-center justify-center rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-gray-950 transition-colors hover:bg-amber-400"
+            >
+              Return to World Map
+            </Link>
+          </div>
+          {accessGrantsUnavailable && isVerificationError && (
+            <p className="sr-only">{ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE}</p>
+          )}
         </div>
       </main>
     );

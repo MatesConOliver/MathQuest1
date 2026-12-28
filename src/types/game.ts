@@ -98,6 +98,7 @@ export interface Character {
   imageUrl?: string;
   pkmStudentId?: string; // Pokemáticos Public Identifier
   pkmAchievements?: Record<string, PkmAchievementEntry>; // Saved achievement codes keyed by activityId
+  runId?: string; // Server-managed character generation ID for safe New Game isolation
 }
 
 export interface Monster {
@@ -274,6 +275,7 @@ export type EncounterDoc = {
 
 export type UnlockedSubArea = {
   unlockedAt: any; // Using 'any' for Firebase ServerTimestamp
+  runId?: string | null;
 }
 
 // =========================================
@@ -306,6 +308,7 @@ export interface AccessGrant {
   locationId: string;
   subAreaId: string | null;
   grantedAt?: any;
+  runId?: string | null;
 }
 
 export type RedeemAccessCodeStatus =
@@ -313,7 +316,8 @@ export type RedeemAccessCodeStatus =
   | 'already-redeemed'
   | 'invalid'
   | 'destination-unavailable'
-  | 'missing-character';
+  | 'missing-character'
+  | 'stale-run';
 
 export interface RedeemAccessCodeResponse {
   status: RedeemAccessCodeStatus;

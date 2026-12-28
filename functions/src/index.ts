@@ -4,15 +4,20 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import * as cors from "cors";
 import { Response } from "express";
+import { randomUUID } from "crypto";
 import {
   AccessCodeStoreAdapter,
-  cleanupCharacterAccessSubcollections,
+  cleanupStaleRunSubcollections,
   createAccessCodeCore,
   deleteAccessCodeCore,
+  deleteUserAccountCore,
   DocRefLike,
+  DocSnapLike,
   isAuthorizedGMEmail,
   listAccessCodesCore,
+  listAccessCodesWithCatalogCore,
   redeemAccessCodeCore,
+  resetCharacterRunCore,
   setAccessCodeStatusCore,
 } from "./accessCodes";
 
@@ -37,6 +42,39 @@ async function deleteCollectionInBatches(collectionPath: string): Promise<number
   return deleted;
 }
 
+async function deleteMatchingDocsInBatches(
+  collectionPath: string,
+  predicate: (docSnap: DocSnapLike) => boolean
+): Promise<number> {
+  const snap = await db.collection(collectionPath).get();
+  if (snap.empty) return 0;
+  const targets = snap.docs.filter((d) => predicate(d));
+  let deleted = 0;
+  for (let i = 0; i < targets.length; i += 400) {
+    const batch = db.batch();
+    const chunk = targets.slice(i, i + 400);
+    chunk.forEach((doc) => batch.delete(doc.ref));
+    await batch.commit();
+    deleted += chunk.length;
+  }
+  return deleted;
+}
+
+async function deleteSubmissionsByOwner(uid: string): Promise<number> {
+  const colRef = db.collection("submissions");
+  let deleted = 0;
+  while (true) {
+    const snap = await colRef.where("ownerUid", "==", uid).limit(400).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    snap.docs.forEach((doc) => batch.delete(doc.ref));
+    await batch.commit();
+    deleted += snap.size;
+    if (snap.size < 400) break;
+  }
+  return deleted;
+}
+
 const firestoreAccessCodeStore: AccessCodeStoreAdapter = {
   doc: (path: string) => db.doc(path),
   createDocRef: (collectionPath: string) => db.collection(collectionPath).doc(),
@@ -46,6 +84,10 @@ const firestoreAccessCodeStore: AccessCodeStoreAdapter = {
     return snap.docs;
   },
   deleteCollectionDocs: deleteCollectionInBatches,
+  deleteMatchingDocs: deleteMatchingDocsInBatches,
+  deleteDoc: async (ref: DocRefLike) => {
+    await db.doc(ref.path).delete();
+  },
   runTransaction: (fn) =>
     db.runTransaction(async (tx) =>
       fn({
@@ -82,7 +124,7 @@ const corsHandler = cors({
 });
 
 // Helper to create a new character object
-const createNewCharacter = (name: string, uid: string) => {
+const createNewCharacter = (name: string, uid: string, runId?: string) => {
   return {
     ownerUid: uid,
     name: name,
@@ -106,8 +148,11 @@ const createNewCharacter = (name: string, uid: string) => {
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
     completedStoryEvents: [],
+    storyFlags: [],
+    pendingProgressionFlags: [],
     unlockedContinents: ["bSL1XkrzgqQxqtCLNumD"],
     encounterWins: {},
+    ...(runId ? { runId } : {}),
     imageUrl: "https://firebasestorage.googleapis.com/v0/b/pokematicos.firebasestorage.app/o/The_Primordial_Equation_Owl_Sprites%2Fowl%20back.png?alt=media&token=bae93c5e-92ed-4958-9274-fb67a3f5f8c9"
   };
 };
@@ -216,6 +261,9 @@ export const redeemAccessCode = https.onRequest((req, res) => {
           store: firestoreAccessCodeStore,
           uid,
           rawCode: req.body?.code,
+          ...(req.body && Object.prototype.hasOwnProperty.call(req.body, 'expectedRunId')
+            ? { expectedRunId: req.body.expectedRunId }
+            : {}),
         });
         if (result.status === 'missing-character') {
           res.status(404).send({ error: 'Character not found.' });
@@ -252,6 +300,9 @@ export const redeemEncounterCode = https.onRequest((req, res) => {
           store: firestoreAccessCodeStore,
           uid,
           rawCode: req.body?.code,
+          ...(req.body && Object.prototype.hasOwnProperty.call(req.body, 'expectedRunId')
+            ? { expectedRunId: req.body.expectedRunId }
+            : {}),
         });
         if (result.status === 'missing-character') {
           res.status(404).send({ error: 'Character not found.' });
@@ -318,6 +369,11 @@ export const listAccessCodes = https.onRequest((req, res) => {
 
     requireGM(req, res, async () => {
       try {
+        if (req.body?.includeCatalog === true) {
+          const catalogPayload = await listAccessCodesWithCatalogCore(firestoreAccessCodeStore);
+          res.status(200).send(catalogPayload);
+          return;
+        }
         const codes = await listAccessCodesCore(firestoreAccessCodeStore);
         res.status(200).send({ codes });
       } catch (error) {
@@ -400,14 +456,14 @@ export const deleteUserAccount = https.onRequest((req, res) => {
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
       try {
-        await cleanupCharacterAccessSubcollections(firestoreAccessCodeStore, uid);
-        const batch = db.batch();
-        batch.delete(db.collection("characters").doc(uid));
-        batch.delete(db.collection("activeEncounters").doc(uid));
-        const subsSnap = await db.collection("submissions").where("ownerUid", "==", uid).get();
-        subsSnap.forEach(doc => batch.delete(doc.ref));
-        await batch.commit();
-        await adminAuth.deleteUser(uid);
+        await deleteUserAccountCore({
+          store: firestoreAccessCodeStore,
+          uid,
+          deleteAuthUser: async (targetUid) => {
+            await adminAuth.deleteUser(targetUid);
+          },
+          deleteUserSubmissions: deleteSubmissionsByOwner,
+        });
         res.status(200).send({ success: true });
       } catch (error) {
         console.error("Error deleting user account:", error);
@@ -427,22 +483,28 @@ export const newGame = https.onRequest((req, res) => {
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
       try {
-        // Delete old data and exceptional access subcollections so nothing is inherited.
-        await cleanupCharacterAccessSubcollections(firestoreAccessCodeStore, uid);
-        const batch = db.batch();
-        batch.delete(db.collection("characters").doc(uid));
-        batch.delete(db.collection("activeEncounters").doc(uid));
-        const subsSnap = await db.collection("submissions").where("ownerUid", "==", uid).get();
-        subsSnap.forEach(doc => batch.delete(doc.ref));
-        await batch.commit();
+        // Atomically replace character with a new server-managed runId before deleting any subcollection docs.
+        const newRunId = randomUUID();
+        await resetCharacterRunCore({
+          store: firestoreAccessCodeStore,
+          uid,
+          newRunId,
+          buildNewCharacter: (runId) => createNewCharacter("Nameless", uid, runId),
+        });
 
-        // Create a new character with a default name
-        const newCharacterData = createNewCharacter("Nameless", uid);
-        await db.collection("characters").doc(uid).set(newCharacterData);
+        // Best-effort post-commit cleanup of stale run docs (never touches live runId docs).
+        try {
+          await Promise.all([
+            cleanupStaleRunSubcollections(firestoreAccessCodeStore, uid),
+            deleteSubmissionsByOwner(uid),
+          ]);
+        } catch (cleanupErr) {
+          console.error("Post-reset cleanup deferred:", cleanupErr);
+        }
 
         const newCharDoc = await db.collection("characters").doc(uid).get();
         const finalCharacter = newCharDoc.data();
-        
+
         res.status(200).send(finalCharacter);
       } catch (error) {
         console.error("Error starting new game:", error);

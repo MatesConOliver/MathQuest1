@@ -73,9 +73,24 @@ export interface AccessCodeStoreAdapter {
   getDoc(ref: DocRefLike): Promise<DocSnapLike>;
   listCollection(collectionPath: string): Promise<DocSnapLike[]>;
   deleteCollectionDocs(collectionPath: string): Promise<number>;
+  deleteMatchingDocs?(
+    collectionPath: string,
+    predicate: (docSnap: DocSnapLike) => boolean
+  ): Promise<number>;
+  deleteDoc?(ref: DocRefLike): Promise<void>;
   runTransaction<T>(fn: (tx: TransactionLike) => Promise<T>): Promise<T>;
   serverTimestamp(): unknown;
   increment(value: number): unknown;
+}
+
+export function normalizeRunId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function buildGrantDocId(codeId: string, runId: string | null): string {
+  return runId ? `${codeId}__${runId}` : codeId;
 }
 
 export interface CreateAccessCodeCoreParams {
@@ -315,7 +330,20 @@ export async function deleteAccessCodeCore(params: {
   });
 }
 
-export async function listAccessCodesCore(store: AccessCodeStoreAdapter) {
+export interface CatalogLocationSummary {
+  id: string;
+  name: string;
+  order: number;
+}
+
+export interface CatalogSubAreaSummary {
+  id: string;
+  locationId: string;
+  name: string;
+  order: number;
+}
+
+export async function listAccessCodesWithCatalogCore(store: AccessCodeStoreAdapter) {
   const [codeDocs, locDocs, subDocs] = await Promise.all([
     store.listCollection('accessCodes'),
     store.listCollection('locations'),
@@ -323,15 +351,43 @@ export async function listAccessCodesCore(store: AccessCodeStoreAdapter) {
   ]);
 
   const locMap = new Map<string, Record<string, unknown>>();
+  const locations: CatalogLocationSummary[] = [];
   for (const d of locDocs) {
-    locMap.set(d.id, d.data() || {});
+    const data = d.data() || {};
+    locMap.set(d.id, data);
+    const hasName = typeof data.name === 'string' && data.name.trim().length > 0;
+    const hasOrder = typeof data.order === 'number' && Number.isFinite(data.order);
+    if (hasName && hasOrder) {
+      locations.push({
+        id: d.id,
+        name: (data.name as string).trim(),
+        order: data.order as number,
+      });
+    }
   }
-  const subMap = new Map<string, Record<string, unknown>>();
-  for (const d of subDocs) {
-    subMap.set(d.id, d.data() || {});
-  }
+  locations.sort((a, b) => a.order - b.order);
 
-  return codeDocs.map((d) => {
+  const subMap = new Map<string, Record<string, unknown>>();
+  const subAreas: CatalogSubAreaSummary[] = [];
+  for (const d of subDocs) {
+    const data = d.data() || {};
+    subMap.set(d.id, data);
+    const locId = typeof data.locationId === 'string' ? data.locationId : '';
+    if (locId) {
+      subAreas.push({
+        id: d.id,
+        locationId: locId,
+        name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : d.id,
+        order: typeof data.order === 'number' && Number.isFinite(data.order) ? data.order : 0,
+      });
+    }
+  }
+  subAreas.sort((a, b) => {
+    if (a.locationId !== b.locationId) return a.locationId.localeCompare(b.locationId);
+    return a.order - b.order;
+  });
+
+  const codes = codeDocs.map((d) => {
     const data = d.data() || {};
     const destinationType = data.destinationType === 'subArea' ? 'subArea' : 'location';
     const locationId = typeof data.locationId === 'string' ? data.locationId : '';
@@ -375,6 +431,13 @@ export async function listAccessCodesCore(store: AccessCodeStoreAdapter) {
       missingDestination,
     };
   });
+
+  return { codes, locations, subAreas };
+}
+
+export async function listAccessCodesCore(store: AccessCodeStoreAdapter) {
+  const { codes } = await listAccessCodesWithCatalogCore(store);
+  return codes;
 }
 
 export interface RedeemAccessCodeCoreResult {
@@ -383,13 +446,15 @@ export interface RedeemAccessCodeCoreResult {
     | 'already-redeemed'
     | 'invalid'
     | 'destination-unavailable'
-    | 'missing-character';
+    | 'missing-character'
+    | 'stale-run';
   grant?: {
     codeId: string;
     destinationType: AccessCodeDestinationType;
     locationId: string;
     subAreaId: string | null;
     grantedAt?: unknown;
+    runId?: string | null;
   };
   destinationType?: AccessCodeDestinationType;
   destinationName?: string;
@@ -399,20 +464,25 @@ export interface RedeemAccessCodeCoreResult {
 /**
  * Atomically redeems an explicit GM-created Access Code inside a single transaction:
  * - O(1) lookup via accessCodeKeys/{normalizedCode} -> accessCodes/{codeId}.
- * - Never reads encounters, stories, or full catalog collections.
+ * - Scopes grants to the character's server-managed `runId` so New Game resets never
+ *   leak or inherit old grants, and active codes can be redeemed cleanly in a new run.
+ * - Rejects stale redemptions if `expectedRunId` no longer matches the live character.
  * - Never writes storyFlags, pendingProgressionFlags, XP, gold, skills, items, or wins.
- * - Fully idempotent under concurrent retries for the same character.
  */
 export async function redeemAccessCodeCore(params: {
   store: AccessCodeStoreAdapter;
   uid: string;
   rawCode: unknown;
+  expectedRunId?: unknown;
 }): Promise<RedeemAccessCodeCoreResult> {
   const { store, uid } = params;
   const validated = validateAccessCodeInput(params.rawCode);
   if (!validated.valid) {
     return { status: 'invalid' };
   }
+
+  const hasExpectedRunId = params.expectedRunId !== undefined;
+  const expectedRunId = hasExpectedRunId ? normalizeRunId(params.expectedRunId) : undefined;
 
   const keyRef = store.doc(`accessCodeKeys/${validated.normalizedCode}`);
   const characterRef = store.doc(`characters/${uid}`);
@@ -440,7 +510,13 @@ export async function redeemAccessCodeCore(params: {
       return { status: 'missing-character' } as const;
     }
 
-    const grantRef = store.doc(`characters/${uid}/accessGrants/${codeId}`);
+    const charRunId = normalizeRunId(charSnap.data()?.runId);
+    if (hasExpectedRunId && charRunId !== expectedRunId) {
+      return { status: 'stale-run' } as const;
+    }
+
+    const grantDocId = buildGrantDocId(codeId, charRunId);
+    const grantRef = store.doc(`characters/${uid}/accessGrants/${grantDocId}`);
     const grantSnap = await tx.get(grantRef);
 
     const destinationType: AccessCodeDestinationType =
@@ -451,7 +527,7 @@ export async function redeemAccessCodeCore(params: {
         ? codeData.subAreaId
         : null;
 
-    // Idempotent recovery: if already redeemed by this character, return existing grant
+    // Idempotent recovery: if already redeemed in this character run, return existing grant
     // even if the code was later deactivated, without incrementing redemptionCount.
     if (grantSnap.exists) {
       const existing = grantSnap.data() || {};
@@ -471,6 +547,7 @@ export async function redeemAccessCodeCore(params: {
           locationId: existingLocId,
           subAreaId: existingSubId,
           grantedAt: existing.grantedAt ?? null,
+          runId: normalizeRunId(existing.runId),
         },
         destinationType: existingDestType,
       } as const;
@@ -504,13 +581,23 @@ export async function redeemAccessCodeCore(params: {
     }
 
     const now = store.serverTimestamp();
-    const grantRecord = {
+    const grantRecord: {
+      codeId: string;
+      destinationType: AccessCodeDestinationType;
+      locationId: string;
+      subAreaId: string | null;
+      grantedAt: unknown;
+      runId?: string;
+    } = {
       codeId,
       destinationType,
       locationId,
       subAreaId,
       grantedAt: now,
     };
+    if (charRunId) {
+      grantRecord.runId = charRunId;
+    }
 
     tx.set(grantRef, grantRecord);
     tx.update(codeRef, {
@@ -520,7 +607,10 @@ export async function redeemAccessCodeCore(params: {
 
     return {
       status: 'redeemed',
-      grant: grantRecord,
+      grant: {
+        ...grantRecord,
+        runId: charRunId,
+      },
       destinationType,
       destinationName,
       locationName,
@@ -529,8 +619,101 @@ export async function redeemAccessCodeCore(params: {
 }
 
 /**
+ * Atomically replaces characters/{uid} with a brand-new character carrying a fresh
+ * server-managed `runId` and deletes activeEncounters/{uid}.
+ *
+ * CRITICAL: No subcollection docs are deleted BEFORE this transaction commits, so a
+ * failed reset never strips an existing character's access grants or unlocked sub-areas.
+ */
+export async function resetCharacterRunCore(params: {
+  store: AccessCodeStoreAdapter;
+  uid: string;
+  newRunId: string;
+  buildNewCharacter: (runId: string) => Record<string, unknown>;
+}): Promise<{ ok: true; runId: string; previousRunId: string | null; character: Record<string, unknown> }> {
+  const { store, uid, newRunId, buildNewCharacter } = params;
+  const charRef = store.doc(`characters/${uid}`);
+  const activeEncRef = store.doc(`activeEncounters/${uid}`);
+
+  return store.runTransaction(async (tx) => {
+    const prevSnap = await tx.get(charRef);
+    const previousRunId = prevSnap.exists ? normalizeRunId(prevSnap.data()?.runId) : null;
+
+    const freshChar = {
+      ...buildNewCharacter(newRunId),
+      runId: newRunId,
+    };
+    tx.set(charRef, freshChar);
+    tx.delete(activeEncRef);
+
+    return {
+      ok: true,
+      runId: newRunId,
+      previousRunId,
+      character: freshChar,
+    } as const;
+  });
+}
+
+/**
+ * Post-commit cleanup that deletes ONLY stale accessGrants and unlockedSubAreas docs
+ * whose `runId` does NOT match the character's CURRENT live `runId`.
+ * Safe even if invoked late or after a second concurrent `newGame` reset.
+ */
+export async function cleanupStaleRunSubcollections(
+  store: AccessCodeStoreAdapter,
+  uid: string
+): Promise<{ liveRunId: string | null; deletedGrants: number; deletedUnlockedSubAreas: number }> {
+  const charSnap = await store.getDoc(store.doc(`characters/${uid}`));
+  if (!charSnap.exists) {
+    return { liveRunId: null, deletedGrants: 0, deletedUnlockedSubAreas: 0 };
+  }
+  const liveRunId = normalizeRunId(charSnap.data()?.runId);
+  if (!liveRunId) {
+    // Legacy character without runId: never mass-delete docs during stale cleanup.
+    return { liveRunId: null, deletedGrants: 0, deletedUnlockedSubAreas: 0 };
+  }
+
+  const isStale = (docSnap: DocSnapLike) => {
+    const docRunId = normalizeRunId(docSnap.data()?.runId);
+    return docRunId !== liveRunId;
+  };
+
+  if (store.deleteMatchingDocs) {
+    const [deletedGrants, deletedUnlockedSubAreas] = await Promise.all([
+      store.deleteMatchingDocs(`characters/${uid}/accessGrants`, isStale),
+      store.deleteMatchingDocs(`characters/${uid}/unlockedSubAreas`, isStale),
+    ]);
+    return { liveRunId, deletedGrants, deletedUnlockedSubAreas };
+  }
+
+  // Fallback for adapters without deleteMatchingDocs: list and delete individually.
+  const [grantDocs, unlockedDocs] = await Promise.all([
+    store.listCollection(`characters/${uid}/accessGrants`),
+    store.listCollection(`characters/${uid}/unlockedSubAreas`),
+  ]);
+  let deletedGrants = 0;
+  let deletedUnlockedSubAreas = 0;
+  if (store.deleteDoc) {
+    for (const d of grantDocs) {
+      if (isStale(d)) {
+        await store.deleteDoc(store.doc(`characters/${uid}/accessGrants/${d.id}`));
+        deletedGrants += 1;
+      }
+    }
+    for (const d of unlockedDocs) {
+      if (isStale(d)) {
+        await store.deleteDoc(store.doc(`characters/${uid}/unlockedSubAreas/${d.id}`));
+        deletedUnlockedSubAreas += 1;
+      }
+    }
+  }
+  return { liveRunId, deletedGrants, deletedUnlockedSubAreas };
+}
+
+/**
  * Cleans up character subcollections (`accessGrants` and `unlockedSubAreas`)
- * so `newGame` and `deleteUserAccount` leave zero orphan records.
+ * for full account deletion.
  */
 export async function cleanupCharacterAccessSubcollections(
   store: AccessCodeStoreAdapter,
@@ -541,4 +724,54 @@ export async function cleanupCharacterAccessSubcollections(
     store.deleteCollectionDocs(`characters/${uid}/unlockedSubAreas`),
   ]);
   return { deletedGrants, deletedUnlockedSubAreas };
+}
+
+/**
+ * Safe, idempotent account deletion sequence across two non-transactional services
+ * (Firebase Auth and Firestore):
+ * 1. Deletes the Firebase Auth user FIRST (treating auth/user-not-found as already done)
+ *    so a Firestore failure can NEVER leave an active account stripped of its accesses.
+ * 2. Cleans up accessGrants, unlockedSubAreas, activeEncounters, submissions, and characters/{uid}.
+ */
+export async function deleteUserAccountCore(params: {
+  store: AccessCodeStoreAdapter;
+  uid: string;
+  deleteAuthUser: (uid: string) => Promise<void>;
+  deleteUserSubmissions: (uid: string) => Promise<number>;
+}): Promise<{
+  authDeleted: boolean;
+  firestoreCleaned: boolean;
+  deletedGrants: number;
+  deletedUnlockedSubAreas: number;
+  deletedSubmissions: number;
+}> {
+  const { store, uid, deleteAuthUser, deleteUserSubmissions } = params;
+  try {
+    await deleteAuthUser(uid);
+  } catch (err: unknown) {
+    const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+    if (code !== 'auth/user-not-found') {
+      throw err;
+    }
+  }
+
+  const [{ deletedGrants, deletedUnlockedSubAreas }, deletedSubmissions] = await Promise.all([
+    cleanupCharacterAccessSubcollections(store, uid),
+    deleteUserSubmissions(uid),
+  ]);
+
+  if (store.deleteDoc) {
+    await Promise.all([
+      store.deleteDoc(store.doc(`activeEncounters/${uid}`)),
+      store.deleteDoc(store.doc(`characters/${uid}`)),
+    ]);
+  }
+
+  return {
+    authDeleted: true,
+    firestoreCleaned: true,
+    deletedGrants,
+    deletedUnlockedSubAreas,
+    deletedSubmissions,
+  };
 }

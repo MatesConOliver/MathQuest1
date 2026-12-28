@@ -11,6 +11,7 @@ import { BattleScreen } from './components/BattleScreen';
 import { VictoryScreen } from './components/VictoryScreen';
 import { DefeatScreen } from './components/DefeatScreen';
 import { SaveRecoveryScreen } from './components/SaveRecoveryScreen';
+import Link from 'next/link';
 import { StoryPlayer } from '@/components/StoryPlayer';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { resolvePhase2SpeedPercent } from '@/lib/combatTimer';
@@ -28,6 +29,8 @@ export default function PlayClient() {
     msg: gameDataMsg,
     setMsg,
     isLoading: isGameDataLoading,
+    loadError,
+    retryLoad,
     getFoe,
     getSubArea,
     getLocation,
@@ -42,6 +45,37 @@ export default function PlayClient() {
     foes,
     setCharacter,
   });
+
+  if (!isAuthLoading && !isGameDataLoading && loadError && !character) {
+    return (
+      <main className="min-h-screen bg-gray-950 text-gray-100 flex items-center justify-center px-4">
+        <div className="max-w-md w-full rounded-2xl border border-amber-500/30 bg-gray-900/95 p-6 text-center shadow-2xl space-y-4">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-2xl">
+            ⚠️
+          </div>
+          <h1 className="text-xl font-bold text-white">We couldn&apos;t load your adventure</h1>
+          <p className="text-sm text-gray-300">
+            Please check your internet connection and try again. Your saved progress has not been changed.
+          </p>
+          <div className="flex flex-col sm:flex-row gap-2 justify-center pt-2">
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-gray-950 transition-colors hover:bg-amber-400"
+            >
+              Try again
+            </button>
+            <Link
+              href="/map"
+              className="rounded-lg border border-white/15 bg-white/5 px-4 py-2.5 text-sm font-semibold text-gray-200 transition-colors hover:bg-white/10"
+            >
+              Return to World Map
+            </Link>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   if (isAuthLoading || isGameDataLoading || !character) {
     return <LoadingScreen />;

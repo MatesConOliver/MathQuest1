@@ -3,8 +3,13 @@ import { useEffect, useState, useCallback } from 'react';
 import { User } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { collection, getDocs } from 'firebase/firestore';
-import { AccessGrant, Character, EncounterDoc, FoeDoc, GameItem, GameLocation, StoryEvent, SubArea, UnlockedSubArea } from '@/types/game';
+import { Character, EncounterDoc, FoeDoc, GameItem, GameLocation, StoryEvent, SubArea, UnlockedSubArea } from '@/types/game';
 import { getAllDocs, getDoc, callApi, updateDoc, db } from '@/lib/firebase';
+import {
+  ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
+  loadOptionalAccessGrants,
+  parseAccessGrantDoc,
+} from '@/lib/accessCodes';
 import { isEncounterReachable } from '@/lib/unlock';
 
 export function useGameData(user: User | null) {
@@ -17,15 +22,29 @@ export function useGameData(user: User | null) {
   const [activeStory, setActiveStory] = useState<StoryEvent | null>(null);
   const [msg, setMsg] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [accessGrantsUnavailable, setAccessGrantsUnavailable] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const router = useRouter();
+
+  const retryLoad = useCallback(() => {
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (!user) return;
+    let cancelled = false;
 
     const fetchGameData = async () => {
       setIsLoading(true);
+      setLoadError(false);
+      setAccessGrantsUnavailable(false);
+      setMsg('');
+
       try {
-        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap, grantsSnap] = await Promise.all([
+        // Core game data MUST succeed together; optional accessGrants is isolated below
+        // so missing/legacy rules or transient errors never block ordinary play.
+        const [charData, encs, items, foeData, subAreaData, locationData, unlockedSnap] = await Promise.all([
           getDoc<Character>('characters', user.uid),
           getAllDocs<EncounterDoc>('encounters'),
           getAllDocs<GameItem>('items'),
@@ -33,66 +52,67 @@ export function useGameData(user: User | null) {
           getAllDocs<SubArea>('subAreas'),
           getAllDocs<GameLocation>('locations'),
           getDocs(collection(db, `characters/${user.uid}/unlockedSubAreas`)),
-          getDocs(collection(db, `characters/${user.uid}/accessGrants`)),
         ]);
 
-        if (charData) {
-          setCharacter(charData);
-        } else {
+        if (cancelled) return;
+
+        // Only redirect to character creation when a SUCCESSFUL read confirms doc does not exist.
+        if (!charData) {
+          setCharacter(null);
           router.push('/character/new');
           return;
         }
 
-        const itemsMap = items.reduce(
+        const itemsMap = items.reduce<Record<string, GameItem>>(
           (acc, item) => ({ ...acc, [item.id]: item }),
           {}
         );
-        setGameItems(itemsMap);
 
         const foesMap = foeData.reduce<Record<string, FoeDoc>>((acc, foe) => {
-            if (foe.id) {
-                acc[foe.id] = foe;
-            }
-            return acc;
+          if (foe.id) acc[foe.id] = foe;
+          return acc;
         }, {});
-        setFoes(foesMap);
 
         const subAreasMap = subAreaData.reduce<Record<string, SubArea>>((acc, sa) => {
-            if (sa.id) {
-                acc[sa.id] = sa;
-            }
-            return acc;
+          if (sa.id) acc[sa.id] = sa;
+          return acc;
         }, {});
-        setSubAreas(subAreasMap);
 
         const locationsMap = locationData.reduce<Record<string, GameLocation>>((acc, loc) => {
-            if (loc.id) {
-                acc[loc.id] = loc;
-            }
-            return acc;
+          if (loc.id) acc[loc.id] = loc;
+          return acc;
         }, {});
 
-        setLocations(locationsMap);
-
         const unlockedSubAreas: { [key: string]: UnlockedSubArea } = {};
-        unlockedSnap.forEach(doc => { unlockedSubAreas[doc.id] = doc.data() as UnlockedSubArea });
-
-        const accessGrants: AccessGrant[] = [];
-        grantsSnap.forEach(docSnap => {
-          const data = docSnap.data();
-          if (data && (data.destinationType === 'location' || data.destinationType === 'subArea') && typeof data.locationId === 'string') {
-            accessGrants.push({
-              codeId: typeof data.codeId === 'string' ? data.codeId : docSnap.id,
-              destinationType: data.destinationType,
-              locationId: data.locationId,
-              subAreaId: data.destinationType === 'subArea' && typeof data.subAreaId === 'string' ? data.subAreaId : null,
-              grantedAt: data.grantedAt,
-            });
-          }
+        unlockedSnap.forEach((docSnap) => {
+          unlockedSubAreas[docSnap.id] = docSnap.data() as UnlockedSubArea;
         });
 
+        // Isolated optional load of exceptional Access Grants.
+        const grantsResult = await loadOptionalAccessGrants(async () => {
+          const grantsSnap = await getDocs(collection(db, `characters/${user.uid}/accessGrants`));
+          const parsed = [];
+          for (const docSnap of grantsSnap.docs) {
+            const grant = parseAccessGrantDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
+            if (grant) parsed.push(grant);
+          }
+          return parsed;
+        }, charData);
+
+        if (cancelled) return;
+
+        setCharacter(charData);
+        setGameItems(itemsMap);
+        setFoes(foesMap);
+        setSubAreas(subAreasMap);
+        setLocations(locationsMap);
+        setAccessGrantsUnavailable(grantsResult.unavailable);
+        if (grantsResult.unavailable) {
+          setMsg(ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE);
+        }
+
         // Only expose encounters whose location AND sub-area are actually unlocked
-        // (ordinarily or via GM-issued AccessGrant), matching the map rules exactly.
+        // (ordinarily or via verified GM-issued AccessGrant), matching map rules exactly.
         const reachableEncounters = encs.filter((enc) =>
           isEncounterReachable({
             encounter: enc,
@@ -100,27 +120,37 @@ export function useGameData(user: User | null) {
             subArea: subAreasMap[enc.subAreaId],
             character: charData,
             unlockedSubAreas,
-            accessGrants,
+            accessGrants: grantsResult.grants,
           })
         );
         setEncounters(reachableEncounters);
 
-        const storyEvent = await callApi<StoryEvent | null>('getStoryForTrigger', { trigger: 'LOGIN' });
-
-        if (storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
+        // Non-blocking story trigger lookup (must never break an already-loaded game).
+        try {
+          const storyEvent = await callApi<StoryEvent | null>('getStoryForTrigger', { trigger: 'LOGIN' });
+          if (!cancelled && storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
             setActiveStory(storyEvent);
+          }
+        } catch (storyError) {
+          console.error('Error fetching login story trigger:', storyError);
         }
-
       } catch (error) {
-        console.error('Error fetching game data or story:', error);
-        setMsg('Failed to load game data. Please refresh.');
+        if (cancelled) return;
+        console.error('Error fetching game data:', error);
+        setLoadError(true);
+        setMsg("We couldn't load your adventure. Please check your internet connection and try again.");
       } finally {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     };
 
-    fetchGameData();
-  }, [user, router]);
+    void fetchGameData();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, router, reloadNonce]);
 
   const getFoe = useCallback((id: string) => foes[id], [foes]);
   const getSubArea = useCallback((id: string) => subAreas[id], [subAreas]);
@@ -129,16 +159,15 @@ export function useGameData(user: User | null) {
   const completeStory = async () => {
     if (!user || !activeStory) return;
     try {
-        await updateDoc('characters', user.uid, {
-            completedStoryEvents: [...(character?.completedStoryEvents || []), activeStory.id]
-        });
-        setActiveStory(null);
+      await updateDoc('characters', user.uid, {
+        completedStoryEvents: [...(character?.completedStoryEvents || []), activeStory.id],
+      });
+      setActiveStory(null);
     } catch (error) {
-        console.error("Failed to update completed stories: ", error);
-        setActiveStory(null); // still hide story on error to not block user
+      console.error("Failed to update completed stories: ", error);
+      setActiveStory(null);
     }
   };
-
 
   return {
     character,
@@ -152,6 +181,9 @@ export function useGameData(user: User | null) {
     msg,
     setMsg,
     isLoading,
+    loadError,
+    accessGrantsUnavailable,
+    retryLoad,
     getFoe,
     getSubArea,
     getLocation,

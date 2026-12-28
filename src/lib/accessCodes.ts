@@ -1,8 +1,17 @@
 import type {
   AccessCodeDestinationType,
   AccessGrant,
+  Character,
   RedeemAccessCodeResponse,
+  UnlockedSubArea,
 } from '@/types/game';
+
+export const ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE =
+  'Teacher access codes are temporarily unavailable. You can still explore your unlocked areas.';
+export const ACCESS_CODE_SERVICE_UNAVAILABLE_STUDENT_MSG =
+  'Teacher access codes are temporarily unavailable. Please try again later or contact your teacher.';
+export const ACCESS_CODE_SERVICE_UNAVAILABLE_GM_MSG =
+  'Access Code services are unavailable. Please verify that the Firebase backend has been deployed.';
 
 /** Unambiguous alphabet omitting visually confusing characters (0, O, 1, I). */
 export const ACCESS_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -157,10 +166,127 @@ export function hasSubAreaGrant(
 }
 
 /**
+ * Parses a raw Firestore accessGrants document snapshot safely.
+ */
+export function parseAccessGrantDoc(
+  docId: string,
+  data: Record<string, unknown> | undefined | null
+): AccessGrant | null {
+  if (
+    !data ||
+    (data.destinationType !== 'location' && data.destinationType !== 'subArea') ||
+    typeof data.locationId !== 'string' ||
+    !data.locationId.trim()
+  ) {
+    return null;
+  }
+  return {
+    codeId: typeof data.codeId === 'string' && data.codeId.trim() ? data.codeId : docId,
+    destinationType: data.destinationType,
+    locationId: data.locationId,
+    subAreaId:
+      data.destinationType === 'subArea' && typeof data.subAreaId === 'string' && data.subAreaId.trim()
+        ? data.subAreaId
+        : null,
+    grantedAt: data.grantedAt,
+    runId: typeof data.runId === 'string' && data.runId.trim() ? data.runId.trim() : null,
+  };
+}
+
+/**
+ * Returns only grants belonging to the character's current server-managed runId.
+ * Legacy characters without runId keep full backwards compatibility.
+ */
+export function filterAccessGrantsForRun(
+  grants: AccessGrant[] | null | undefined,
+  character?: Pick<Character, 'runId'> | null
+): AccessGrant[] {
+  if (!Array.isArray(grants) || grants.length === 0) return [];
+  const activeRunId =
+    typeof character?.runId === 'string' && character.runId.trim() ? character.runId.trim() : null;
+  if (!activeRunId) return grants;
+  return grants.filter((g) => g.runId === activeRunId);
+}
+
+/**
+ * Returns only item-based unlockedSubAreas belonging to the character's current runId.
+ * Legacy characters without runId keep full backwards compatibility.
+ */
+export function filterUnlockedSubAreasForRun(
+  unlockedSubAreas: { [key: string]: UnlockedSubArea } | null | undefined,
+  character?: Pick<Character, 'runId'> | null
+): { [key: string]: UnlockedSubArea } | undefined {
+  if (!unlockedSubAreas) return undefined;
+  const activeRunId =
+    typeof character?.runId === 'string' && character.runId.trim() ? character.runId.trim() : null;
+  if (!activeRunId) return unlockedSubAreas;
+  const filtered: { [key: string]: UnlockedSubArea } = {};
+  for (const [key, entry] of Object.entries(unlockedSubAreas)) {
+    if (entry && entry.runId === activeRunId) {
+      filtered[key] = entry;
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Detects whether a Cloud Function call failed because the endpoint is not yet deployed
+ * or temporarily unreachable (404, 501, 503, network/CORS fetch failure).
+ */
+export function isAccessCodeServiceUnavailableError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
+  if (
+    code === 'permission-denied' ||
+    code === 'unimplemented' ||
+    code === 'unavailable' ||
+    code === 'not-found'
+  ) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('status 404') ||
+    lower.includes('status 501') ||
+    lower.includes('status 502') ||
+    lower.includes('status 503') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('cors') ||
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  );
+}
+
+/**
+ * Loads optional accessGrants without ever failing ordinary game loading when
+ * accessGrants rules are not yet deployed or temporarily unreachable.
+ */
+export async function loadOptionalAccessGrants(
+  loader: () => Promise<AccessGrant[]>,
+  character?: Pick<Character, 'runId'> | null
+): Promise<{ grants: AccessGrant[]; unavailable: boolean }> {
+  try {
+    const rawGrants = await loader();
+    return {
+      grants: filterAccessGrantsForRun(rawGrants, character),
+      unavailable: false,
+    };
+  } catch {
+    return {
+      grants: [],
+      unavailable: true,
+    };
+  }
+}
+
+/**
  * Returns the student-facing English message for a redemption response or network failure.
  */
 export function getAccessCodeStudentMessage(
-  result: RedeemAccessCodeResponse | { status: 'network-error' }
+  result: RedeemAccessCodeResponse | { status: 'network-error' | 'service-unavailable' }
 ): { message: string; isSuccess: boolean } {
   switch (result.status) {
     case 'redeemed': {
@@ -184,6 +310,16 @@ export function getAccessCodeStudentMessage(
     case 'destination-unavailable':
       return {
         message: 'This destination is currently unavailable. Please contact your teacher.',
+        isSuccess: false,
+      };
+    case 'service-unavailable':
+      return {
+        message: ACCESS_CODE_SERVICE_UNAVAILABLE_STUDENT_MSG,
+        isSuccess: false,
+      };
+    case 'stale-run':
+      return {
+        message: 'Your character was just reset. Please enter the code again.',
         isSuccess: false,
       };
     case 'network-error':

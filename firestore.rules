@@ -11,8 +11,9 @@ service cloud.firestore {
 
     // --- CHARACTERS ---
     match /characters/{uid} {
-      allow read, update: if isOwner(uid) || isGM();
-      allow create: if isOwner(uid);
+      allow read: if isOwner(uid) || isGM();
+      allow create: if isGM() || (isOwner(uid) && !('runId' in request.resource.data));
+      allow update: if isGM() || (isOwner(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['runId']));
       // Deletion is handled by a server-side function to ensure all related data is cleaned up.
       allow delete: if false; 
 

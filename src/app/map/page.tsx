@@ -16,8 +16,11 @@ import { buildMapPath } from "@/lib/mapPath";
 import { GameIcon } from "@/components/GameIcon";
 import { getEncounterWaveConfigs, getPrimaryFoeId, resolveEncounterDisplay } from "@/lib/encounterDisplay";
 import {
+  ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
   getAccessCodeStudentMessage,
+  isAccessCodeServiceUnavailableError,
   mergeAccessGrant,
+  parseAccessGrantDoc,
   validateAccessCodeInput,
 } from "@/lib/accessCodes";
 import {
@@ -184,6 +187,7 @@ function MapContent() {
   const [character, setCharacter] = useState<Character | null>(null);
   const [unlockedSubAreas, setUnlockedSubAreas] = useState<{ [key: string]: UnlockedSubArea }>({});
   const [accessGrants, setAccessGrants] = useState<AccessGrant[]>([]);
+  const [accessGrantsUnavailable, setAccessGrantsUnavailable] = useState(false);
   
   const [panelSubAreas, setPanelSubAreas] = useState<SubArea[]>([]);
   const [panelEncounters, setPanelEncounters] = useState<EncounterDoc[]>([]);
@@ -252,6 +256,7 @@ function MapContent() {
     try {
       const response = await callApi<RedeemAccessCodeResponse>('redeemAccessCode', {
         code: validated.displayCode,
+        expectedRunId: character?.runId ?? null,
       });
 
       if (response.grant) {
@@ -267,7 +272,10 @@ function MapContent() {
       }
     } catch (error) {
       console.error("Could not validate access code.");
-      const feedback = getAccessCodeStudentMessage({ status: 'network-error' });
+      const status = isAccessCodeServiceUnavailableError(error)
+        ? 'service-unavailable'
+        : 'network-error';
+      const feedback = getAccessCodeStudentMessage({ status });
       setCodeMessageSuccess(feedback.isSuccess);
       setCodeMessage(feedback.message);
     } finally {
@@ -290,6 +298,7 @@ function MapContent() {
         setLocations([]);
         setUnlockedSubAreas({});
         setAccessGrants([]);
+        setAccessGrantsUnavailable(false);
         setPanelSubAreas([]);
         setPanelEncounters([]);
         setSelectedLocation(null);
@@ -332,21 +341,16 @@ function MapContent() {
     const unsubGrants = onSnapshot(collection(db, `characters/${user.uid}/accessGrants`), (snap) => {
       const grants: AccessGrant[] = [];
       snap.forEach(d => {
-        const data = d.data();
-        if (data && (data.destinationType === 'location' || data.destinationType === 'subArea') && typeof data.locationId === 'string') {
-          grants.push({
-            codeId: typeof data.codeId === 'string' ? data.codeId : d.id,
-            destinationType: data.destinationType,
-            locationId: data.locationId,
-            subAreaId: data.destinationType === 'subArea' && typeof data.subAreaId === 'string' ? data.subAreaId : null,
-            grantedAt: data.grantedAt,
-          });
-        }
+        const parsed = parseAccessGrantDoc(d.id, d.data() as Record<string, unknown>);
+        if (parsed) grants.push(parsed);
       });
       setAccessGrants(grants);
+      setAccessGrantsUnavailable(false);
     }, (err) => {
       console.error("Error subscribing to access grants:", err);
+      // Keep ordinary map progression fully usable; do not erase persisted grants in Firestore.
       setAccessGrants([]);
+      setAccessGrantsUnavailable(true);
     });
 
     return () => {
@@ -696,6 +700,15 @@ function MapContent() {
                   <Link href="/character" className={topActionClass}><GameIcon name="character" fallback="🦉" size="md" className="mr-1.5" />Character</Link>
                   <Link href="/" className={topActionClass}><GameIcon name="home" fallback="🏠" size="md" className="mr-1.5" />Home</Link>
                 </div>
+                {accessGrantsUnavailable && !codeMessage && (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    className="text-xs font-medium text-amber-200/90"
+                  >
+                    {ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE}
+                  </p>
+                )}
                 {codeMessage && (
                   <p
                     role="status"

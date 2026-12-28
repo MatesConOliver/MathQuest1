@@ -1220,7 +1220,8 @@ test('B21', 'S61-S68: Direct URL /play & /shop gating, reload/session persistenc
   // shop/page.tsx verifies access via centralized isEncounterReachable and renders Access Locked card.
   assert.ok(shopPageSrc.includes('characters/${u.uid}/accessGrants'));
   assert.ok(shopPageSrc.includes('isEncounterReachable('));
-  assert.ok(shopPageSrc.includes('if (accessDenied)'));
+  assert.ok(shopPageSrc.includes("if (shopStatus !== 'ready')"));
+  assert.ok(shopPageSrc.includes('This store is unavailable.'));
   assert.ok(shopPageSrc.includes('Access Locked'));
 
   // map/page.tsx persists grants via real-time onSnapshot (survives reload / new authenticated session)
@@ -1299,9 +1300,10 @@ test('B22', 'S69-S72: Reset game / delete account removes accessGrants & unlocke
   assert.equal(r2.status, 'redeemed');
   assert.equal(mem.getGrantsForUser('stu_reset').length, 1);
 
-  // Verify functions/src/index.ts invokes cleanupCharacterAccessSubcollections in BOTH newGame and deleteUserAccount.
-  const calls = functionsIndexSrc.match(/cleanupCharacterAccessSubcollections\(/g) || [];
-  assert.ok(calls.length >= 2, 'Expected cleanupCharacterAccessSubcollections in both deleteUserAccount and newGame');
+  // Verify functions/src/index.ts invokes the F1.3-B-R1 atomic reset, post-commit stale-run cleanup, and Auth-first account deletion helpers.
+  assert.ok(functionsIndexSrc.includes('resetCharacterRunCore('), 'Expected resetCharacterRunCore in newGame');
+  assert.ok(functionsIndexSrc.includes('cleanupStaleRunSubcollections('), 'Expected cleanupStaleRunSubcollections in newGame');
+  assert.ok(functionsIndexSrc.includes('deleteUserAccountCore('), 'Expected deleteUserAccountCore in deleteUserAccount');
 });
 
 /* -------------------------------------------------------------------------- */
