@@ -80,17 +80,15 @@ service cloud.firestore {
     match /questions/{questionId} {
       allow read: if signedIn();
       allow write: if isGM();
-      // Allow signed-in students to cache AI generated solutions without modifying question data
-      allow update: if isGM() || (signedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['aiSolution']));
     }
 
-    // --- GAME SETTINGS (Loading tips, global configuration, system icons) ---
-    match /settings/{settingId} {
+    // --- GAME SETTINGS (Only explicitly public configuration documents) ---
+    match /settings/loadingTips {
       allow read: if true;
       allow write: if isGM();
     }
 
-    match /system_settings/{settingId} {
+    match /system_settings/icons {
       allow read: if true;
       allow write: if isGM();
     }

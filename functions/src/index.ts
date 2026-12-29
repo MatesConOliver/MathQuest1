@@ -528,6 +528,11 @@ export const deleteUserAccount = https.onRequest((req, res) => {
       res.status(204).send('');
       return;
     }
+    if (req.method !== 'POST') {
+      res.set('Allow', 'POST, OPTIONS');
+      res.status(405).send({ error: 'Method not allowed.' });
+      return;
+    }
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
       try {
@@ -553,6 +558,11 @@ export const newGame = https.onRequest((req, res) => {
   corsHandler(req, res, () => {
     if (req.method === 'OPTIONS') {
       res.status(204).send('');
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.set('Allow', 'POST, OPTIONS');
+      res.status(405).send({ error: 'Method not allowed.' });
       return;
     }
     authenticate(req, res, async () => {

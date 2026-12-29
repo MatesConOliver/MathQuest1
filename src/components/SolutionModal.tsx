@@ -389,14 +389,15 @@ export function SolutionModal({
       // In-memory cache ensures immediate 0ms reload if the student closes and re-opens in the same battle
       question.aiSolution = aiPayload;
 
-      // Cache to Firestore from client if question has an ID
-      if (cleanSolutionText && question.id) {
+      // Persist AI solution to Firestore only for authorized GMs; students keep the in-memory cache above
+      const isGM = (user?.email || "").toLowerCase() === "oliveru1996@gmail.com";
+      if (isGM && cleanSolutionText && question.id) {
         try {
           await updateDoc(doc(db, "questions", question.id), {
             aiSolution: aiPayload,
           });
         } catch (cacheErr) {
-          console.warn("Client could not cache solution to Firestore:", cacheErr);
+          console.warn("GM could not cache solution to Firestore:", cacheErr);
         }
       }
 
