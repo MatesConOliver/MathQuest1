@@ -1665,8 +1665,12 @@ test('C48', 'useBattle prevents starting a new battle or auto-starting from URL 
 
 test('C49', 'useBattle routes all onLocalError and onAlreadyResolved handlers through recoverCharacterAfterCommittedWrite', () => {
   const matches = useBattleSrc.match(/recoverCharacterAfterCommittedWrite\(/g) || [];
-  // 10 call sites: 5 onLocalError + 5 onAlreadyResolved (initial win, initial loss, retry win, retry loss, escape)
-  assert.equal(matches.length, 10);
+  // 8 call sites: 5 onLocalError (initial win, initial loss, retry win, retry loss, escape)
+  // + 3 authoritative outcome branches inside recoverAuthoritativeResolution (win, loss, escape)
+  assert.equal(matches.length, 8);
+  const authMatches = useBattleSrc.match(/recoverAuthoritativeResolution\(/g) || [];
+  // 5 call sites: 4 onAlreadyResolved (win, loss, retry, escape) + 1 verifyUncertainBattleResult
+  assert.equal(authMatches.length, 5);
 });
 
 test('C50', 'handleRetryCharacterSync never invokes updateDoc or recalculates rewards', () => {

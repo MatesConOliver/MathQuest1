@@ -181,6 +181,7 @@ export default function PlayClient() {
           earnedPkmReward={battle.earnedPkmReward}
           levelUpPkmRewards={battle.levelUpPkmRewards}
           fightAgainDisabled={battle.fightAgainBlocked}
+          confirmedWithoutDetails={battle.victoryWithoutDetails}
         />
       );
     case 'lose':
@@ -224,6 +225,16 @@ export default function PlayClient() {
           retryFailed={false}
           onRetry={battle.handleReturnToMap}
           onReturnToMap={battle.handleReturnToMap}
+        />
+      );
+    case 'checking_result':
+      return (
+        <SaveRecoveryScreen
+          variant="checking_result"
+          outcome={battle.postWriteSyncOutcome || battle.pendingSaveOutcome || 'escape'}
+          isRetrying={battle.isCheckingBattleResult}
+          retryFailed={battle.battleResultCheckFailed}
+          onRetry={battle.handleCheckBattleResult}
         />
       );
     default:

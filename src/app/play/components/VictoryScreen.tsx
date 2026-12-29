@@ -4,6 +4,7 @@ import { Character } from "@/types/game";
 import { GameIcon } from "@/components/GameIcon";
 import { EarnedPkmReward } from "../hooks/useBattle";
 import { FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG } from "@/lib/battleResolution";
+import { BATTLE_VICTORY_SAVED_NO_DETAILS_MSG } from "@/lib/battleLock";
 
 interface VictoryScreenProps {
   character: Character | null;
@@ -18,6 +19,7 @@ interface VictoryScreenProps {
   levelUpPkmRewards?: EarnedPkmReward[];
   fightAgainDisabled?: boolean;
   fightAgainDisabledReason?: string;
+  confirmedWithoutDetails?: boolean;
 }
 
 export function VictoryScreen({
@@ -33,6 +35,7 @@ export function VictoryScreen({
   levelUpPkmRewards = [],
   fightAgainDisabled = false,
   fightAgainDisabledReason = FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG,
+  confirmedWithoutDetails = false,
 }: VictoryScreenProps) {
   const [copiedPkmCode, setCopiedPkmCode] = useState(false);
   const [copiedMilestoneId, setCopiedMilestoneId] = useState<string | null>(null);
@@ -51,6 +54,13 @@ export function VictoryScreen({
           <p className="text-gray-500 dark:text-gray-400 font-bold mt-2 uppercase text-sm tracking-tighter">Level {character?.level || 1}</p>
         </div>
 
+        {confirmedWithoutDetails ? (
+          <div className="bg-yellow-50 dark:bg-yellow-900/20 rounded-xl p-4 border border-yellow-200 dark:border-yellow-700/50 text-center">
+            <p className="font-bold text-gray-700 dark:text-gray-200 text-sm">
+              {BATTLE_VICTORY_SAVED_NO_DETAILS_MSG}
+            </p>
+          </div>
+        ) : (
         <div className="bg-yellow-50 dark:bg-yellow-900/20 rounded-xl p-4 border border-yellow-200 dark:border-yellow-700/50 space-y-2 text-left">
             <div className="font-bold text-yellow-800 dark:text-yellow-200 uppercase text-xs tracking-wider mb-2 text-center">Rewards</div>
             <div className="flex justify-between items-center px-2">
@@ -77,6 +87,7 @@ export function VictoryScreen({
                 </div>
             )}
         </div>
+        )}
 
         {data?.newLvl > data?.oldLvl && (
           <div className="bg-yellow-50 dark:bg-yellow-900/20 rounded-xl p-4 border border-yellow-200 dark:border-yellow-700/50 space-y-3">

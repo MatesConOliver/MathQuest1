@@ -1,4 +1,9 @@
-import type { ActiveBattleLock, Character, LastResolvedBattleMarker } from '@/types/game';
+import type {
+  ActiveBattleLock,
+  Character,
+  InventoryItem,
+  LastResolvedBattleMarker,
+} from '@/types/game';
 import { normalizeRunId, runIdsMatch } from './characterRun';
 import { hasPendingProgression } from './progression';
 
@@ -9,6 +14,15 @@ import { hasPendingProgression } from './progression';
  */
 export const BATTLE_LOCK_RENEW_INTERVAL_MS = 60_000;
 export const BATTLE_LOCK_TTL_MS = 180_000;
+
+/**
+ * Strictly authorized GM-sent gift item IDs that may be preserved when delivered
+ * via `arrayUnion` while a battle is active. Ordinary external items are never merged.
+ */
+export const PRESERVABLE_GM_GIFT_ITEM_IDS = new Set<string>([
+  'gift_gold_bounty',
+  'gift_gm_note',
+]);
 
 /* -------------------------------------------------------------------------- */
 /*  Student-facing English copy (no internal technical jargon)                */
@@ -28,6 +42,15 @@ export const BATTLE_LOCK_VERIFY_ERROR_MSG =
 export const BATTLE_LOCK_PENDING_PROGRESSION_MSG =
   'New progress is waiting on the World Map. Return to the map before starting a battle.';
 export const BATTLE_LOCK_NO_HP_MSG = 'You must heal before starting a new battle!';
+export const BATTLE_RESULT_CHECKING_MSG = 'Checking your battle result...';
+export const BATTLE_RESULT_UNCONFIRMED_MSG =
+  "We couldn't confirm your battle result. Check your connection and try again.";
+export const BATTLE_RESULT_CHECK_AGAIN_LABEL = 'Check again';
+export const BATTLE_ESCAPE_CONFIRMED_MSG = 'You successfully escaped!';
+export const BATTLE_VICTORY_SAVED_NO_DETAILS_MSG =
+  'Your victory was saved. Your character has been updated.';
+export const BATTLE_LOSS_CONFIRMED_GENERIC_MSG =
+  'This battle ended in defeat. Your character has been updated.';
 
 /* -------------------------------------------------------------------------- */
 /*  Identity & timestamp helpers                                              */
@@ -179,6 +202,148 @@ export function isBattleLockOwnedBy(
   if (!lock) return false;
   const normalizedExpected = identity.runId === null ? null : normalizeRunId(identity.runId);
   return lock.battleId === identity.battleId && runIdsMatch(normalizedExpected, lock.runId);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Immutable battle identity & stale-callback verification                   */
+/* -------------------------------------------------------------------------- */
+
+export interface ImmutableBattleIdentity {
+  uid: string;
+  battleId: string;
+  runId: string | null;
+  encounterId: string;
+  sessionId: number;
+  initialGiftInstanceIds: string[];
+}
+
+export function isBattleIdentityCurrent(
+  active: ImmutableBattleIdentity | null,
+  candidate:
+    | Pick<ImmutableBattleIdentity, 'uid' | 'battleId' | 'runId' | 'sessionId'>
+    | null
+    | undefined,
+  guard?: { isActiveSession: (sessionId: number) => boolean }
+): boolean {
+  if (!active || !candidate) return false;
+  if (active.uid !== candidate.uid) return false;
+  if (active.battleId !== candidate.battleId) return false;
+  if (active.sessionId !== candidate.sessionId) return false;
+  if (!runIdsMatch(active.runId, candidate.runId)) return false;
+  if (guard && !guard.isActiveSession(candidate.sessionId)) return false;
+  return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Bounded GM gift preservation (Option B — strictly two gift item IDs)      */
+/* -------------------------------------------------------------------------- */
+
+export function isPreservableGmGiftItem(item: unknown): item is InventoryItem {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const candidate = item as Record<string, unknown>;
+  if (typeof candidate.itemId !== 'string') return false;
+  if (!PRESERVABLE_GM_GIFT_ITEM_IDS.has(candidate.itemId)) return false;
+  if (typeof candidate.instanceId !== 'string' || candidate.instanceId.trim().length === 0) {
+    return false;
+  }
+  return true;
+}
+
+export function extractGmGiftInstanceIds(inventory: unknown): string[] {
+  if (!Array.isArray(inventory)) return [];
+  const ids = new Set<string>();
+  for (const item of inventory) {
+    if (isPreservableGmGiftItem(item)) {
+      ids.add(item.instanceId);
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Pure, non-mutating merger that preserves ONLY newly delivered GM gift items
+ * (`gift_gold_bounty`, `gift_gm_note`) present in the authoritative Firestore
+ * inventory at terminal resolution time.
+ *
+ * - Identifies items strictly by `instanceId` (never deduplicates by `itemId`).
+ * - Never resurrects gifts that already existed at battle start (`initialGiftInstanceIds`)
+ *   and were legitimately removed before resolution.
+ * - Never merges ordinary items, never restores consumed potions, and never
+ *   restores lost weapon durability.
+ * - Preserves `customData`, `obtainedAt`, and every original property verbatim.
+ */
+export function preserveConcurrentGmGifts(params: {
+  targetInventory: InventoryItem[];
+  liveInventory: unknown;
+  initialGiftInstanceIds?: Iterable<string>;
+}): { inventory: InventoryItem[]; preservedGifts: InventoryItem[] } {
+  const { targetInventory, liveInventory, initialGiftInstanceIds } = params;
+  if (!Array.isArray(liveInventory) || liveInventory.length === 0) {
+    return { inventory: targetInventory, preservedGifts: [] };
+  }
+
+  const targetInstanceIds = new Set<string>();
+  for (const item of targetInventory) {
+    if (item && typeof item.instanceId === 'string' && item.instanceId.length > 0) {
+      targetInstanceIds.add(item.instanceId);
+    }
+  }
+
+  const initialGiftSet = new Set<string>(initialGiftInstanceIds || []);
+  const preservedGifts: InventoryItem[] = [];
+
+  for (const liveItem of liveInventory) {
+    if (!isPreservableGmGiftItem(liveItem)) continue;
+    const instanceId = liveItem.instanceId;
+    if (targetInstanceIds.has(instanceId)) continue;
+    if (initialGiftSet.has(instanceId)) continue;
+    targetInstanceIds.add(instanceId);
+    preservedGifts.push(liveItem);
+  }
+
+  if (preservedGifts.length === 0) {
+    return { inventory: targetInventory, preservedGifts: [] };
+  }
+
+  return {
+    inventory: [...targetInventory, ...preservedGifts],
+    preservedGifts,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Authoritative battle status snapshot evaluator                            */
+/* -------------------------------------------------------------------------- */
+
+export type BattleStatusSnapshotResult =
+  | { status: 'already_resolved'; marker: LastResolvedBattleMarker }
+  | { status: 'still_owned'; activeLock: ActiveBattleLock }
+  | { status: 'ownership_lost'; activeLock: ActiveBattleLock | null };
+
+export function evaluateBattleStatusSnapshot(
+  currentData: Record<string, unknown>,
+  params: { battleId: string; expectedRunId: string | null }
+): BattleStatusSnapshotResult {
+  const normalizedRunId =
+    params.expectedRunId === null ? null : normalizeRunId(params.expectedRunId);
+  const lastMarker = parseLastResolvedBattle(currentData.lastResolvedBattle);
+  if (
+    lastMarker &&
+    lastMarker.battleId === params.battleId &&
+    runIdsMatch(normalizedRunId, lastMarker.runId)
+  ) {
+    return { status: 'already_resolved', marker: lastMarker };
+  }
+
+  const parsedLock = parseActiveBattleLock(currentData.activeBattleLock);
+  if (
+    parsedLock &&
+    isBattleLockOwnedBy(parsedLock, { battleId: params.battleId, runId: normalizedRunId })
+  ) {
+    return { status: 'still_owned', activeLock: parsedLock };
+  }
+
+  return { status: 'ownership_lost', activeLock: parsedLock };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -381,6 +546,12 @@ export type RenewBattleLockOutcome =
     }
   | {
       ok: false;
+      reason: 'already_resolved';
+      marker: LastResolvedBattleMarker;
+      activeLock: ActiveBattleLock | null;
+    }
+  | {
+      ok: false;
       reason: 'ownership_lost';
       activeLock: ActiveBattleLock | null;
     };
@@ -389,9 +560,9 @@ export type RenewBattleLockOutcome =
  * Renews `activeBattleLock.renewedAt` strictly if the live document still belongs to
  * `(battleId, expectedRunId)`. Never touches inventory, HP, XP, gold, or progress.
  *
- * Also handles safe revalidation after a prolonged device suspension: if no concurrent
- * operation cleared or replaced the lock, ownership still matches and renewing
- * refreshes the timestamp cleanly.
+ * When the lock is no longer owned, checks `lastResolvedBattle` in the same read so a
+ * committed resolution whose response was lost is recovered instead of being
+ * misclassified as `ownership_lost`.
  */
 export function buildRenewBattleLockTransaction(
   currentData: Record<string, unknown>,
@@ -405,6 +576,19 @@ export function buildRenewBattleLockTransaction(
   const normalizedRunId = expectedRunId === null ? null : normalizeRunId(expectedRunId);
 
   if (!isBattleLockOwnedBy(currentData.activeBattleLock, { battleId, runId: normalizedRunId })) {
+    const lastMarker = parseLastResolvedBattle(currentData.lastResolvedBattle);
+    if (
+      lastMarker &&
+      lastMarker.battleId === battleId &&
+      runIdsMatch(normalizedRunId, lastMarker.runId)
+    ) {
+      return {
+        ok: false,
+        reason: 'already_resolved',
+        marker: lastMarker,
+        activeLock: parseActiveBattleLock(currentData.activeBattleLock),
+      };
+    }
     return {
       ok: false,
       reason: 'ownership_lost',
@@ -458,11 +642,18 @@ export function buildReleaseBattleLockTransaction(
 }
 
 export type BattleResolutionTxResult =
-  | { status: 'committed'; battleId: string; outcome: 'win' | 'loss' | 'escape' }
+  | {
+      status: 'committed';
+      battleId: string;
+      outcome: 'win' | 'loss' | 'escape';
+      effectiveInventory?: InventoryItem[];
+      preservedGifts?: InventoryItem[];
+    }
   | {
       status: 'already_resolved';
       battleId: string;
       marker: LastResolvedBattleMarker;
+      outcomeMatches: boolean;
     }
   | {
       status: 'ownership_lost';
@@ -474,18 +665,30 @@ export type BuildBattleResolutionTxOutcome =
   | {
       ok: true;
       data: Record<string, unknown>;
-      result: { status: 'committed'; battleId: string; outcome: 'win' | 'loss' | 'escape' };
+      result: {
+        status: 'committed';
+        battleId: string;
+        outcome: 'win' | 'loss' | 'escape';
+        effectiveInventory?: InventoryItem[];
+        preservedGifts?: InventoryItem[];
+      };
     }
   | {
       ok: false;
       result:
-        | { status: 'already_resolved'; battleId: string; marker: LastResolvedBattleMarker }
+        | {
+            status: 'already_resolved';
+            battleId: string;
+            marker: LastResolvedBattleMarker;
+            outcomeMatches: boolean;
+          }
         | { status: 'ownership_lost'; battleId: string; activeLock: ActiveBattleLock | null };
     };
 
 /**
  * Atomically verifies battle ownership and idempotency before applying terminal
- * resolution updates, recording `lastResolvedBattle`, and releasing `activeBattleLock`
+ * resolution updates, preserving newly delivered GM gifts (`gift_gold_bounty`,
+ * `gift_gm_note`), recording `lastResolvedBattle`, and releasing `activeBattleLock`
  * in the exact same Firestore transaction.
  */
 export function buildBattleResolutionTransaction(
@@ -495,11 +698,20 @@ export function buildBattleResolutionTransaction(
     expectedRunId: string | null;
     outcome: 'win' | 'loss' | 'escape';
     updates: Record<string, unknown>;
+    initialGiftInstanceIds?: Iterable<string>;
     buildDeleteField: () => unknown;
     serverTimestamp: () => unknown;
   }
 ): BuildBattleResolutionTxOutcome {
-  const { battleId, expectedRunId, outcome, updates, buildDeleteField, serverTimestamp } = params;
+  const {
+    battleId,
+    expectedRunId,
+    outcome,
+    updates,
+    initialGiftInstanceIds,
+    buildDeleteField,
+    serverTimestamp,
+  } = params;
   const normalizedRunId = expectedRunId === null ? null : normalizeRunId(expectedRunId);
 
   const lastMarker = parseLastResolvedBattle(currentData.lastResolvedBattle);
@@ -510,6 +722,7 @@ export function buildBattleResolutionTransaction(
         status: 'already_resolved',
         battleId,
         marker: lastMarker,
+        outcomeMatches: lastMarker.outcome === outcome,
       },
     };
   }
@@ -525,6 +738,26 @@ export function buildBattleResolutionTransaction(
     };
   }
 
+  let effectiveUpdates = updates;
+  let effectiveInventory: InventoryItem[] | undefined;
+  let preservedGifts: InventoryItem[] | undefined;
+
+  if (Array.isArray(updates.inventory)) {
+    const merged = preserveConcurrentGmGifts({
+      targetInventory: updates.inventory as InventoryItem[],
+      liveInventory: currentData.inventory,
+      initialGiftInstanceIds,
+    });
+    effectiveInventory = merged.inventory;
+    preservedGifts = merged.preservedGifts;
+    if (merged.preservedGifts.length > 0) {
+      effectiveUpdates = {
+        ...updates,
+        inventory: merged.inventory,
+      };
+    }
+  }
+
   const marker: LastResolvedBattleMarker = {
     battleId,
     runId: normalizedRunId,
@@ -535,7 +768,7 @@ export function buildBattleResolutionTransaction(
   return {
     ok: true,
     data: {
-      ...updates,
+      ...effectiveUpdates,
       activeBattleLock: buildDeleteField(),
       lastResolvedBattle: marker,
     },
@@ -543,6 +776,8 @@ export function buildBattleResolutionTransaction(
       status: 'committed',
       battleId,
       outcome,
+      ...(effectiveInventory !== undefined ? { effectiveInventory } : {}),
+      ...(preservedGifts !== undefined ? { preservedGifts } : {}),
     },
   };
 }

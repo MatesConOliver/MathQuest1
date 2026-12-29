@@ -2,6 +2,9 @@ import { GameIcon } from '@/components/GameIcon';
 import {
   BATTLE_LOCK_LOST_MSG,
   BATTLE_LOCK_LOST_TITLE,
+  BATTLE_RESULT_CHECK_AGAIN_LABEL,
+  BATTLE_RESULT_CHECKING_MSG,
+  BATTLE_RESULT_UNCONFIRMED_MSG,
 } from '@/lib/battleLock';
 import {
   STALE_RUN_DESCRIPTION,
@@ -11,7 +14,7 @@ import {
 
 interface SaveRecoveryScreenProps {
   outcome: 'win' | 'loss' | 'escape';
-  variant?: 'save_error' | 'sync_error' | 'stale_run' | 'ownership_lost';
+  variant?: 'save_error' | 'sync_error' | 'stale_run' | 'ownership_lost' | 'checking_result';
   isRetrying: boolean;
   retryFailed: boolean;
   onRetry: () => void;
@@ -28,12 +31,13 @@ export function SaveRecoveryScreen({
 }: SaveRecoveryScreenProps) {
   const isStaleRun = variant === 'stale_run';
   const isOwnershipLost = variant === 'ownership_lost';
+  const isCheckingResult = variant === 'checking_result';
   const isSyncError = variant === 'sync_error';
   const isVictory = outcome === 'win';
   const isEscape = outcome === 'escape';
 
   const mainBgClass =
-    isStaleRun || isOwnershipLost
+    isStaleRun || isOwnershipLost || isCheckingResult
       ? 'bg-amber-50 dark:bg-gray-900'
       : isSyncError
       ? 'bg-emerald-50 dark:bg-gray-900'
@@ -41,7 +45,7 @@ export function SaveRecoveryScreen({
       ? 'bg-yellow-50 dark:bg-gray-900'
       : 'bg-red-50 dark:bg-gray-900';
   const cardBorderClass =
-    isStaleRun || isOwnershipLost
+    isStaleRun || isOwnershipLost || isCheckingResult
       ? 'border-amber-500 dark:border-amber-600'
       : isSyncError
       ? 'border-emerald-500 dark:border-emerald-600'
@@ -49,7 +53,7 @@ export function SaveRecoveryScreen({
       ? 'border-yellow-400 dark:border-yellow-600'
       : 'border-red-500 dark:border-red-600';
   const titleColorClass =
-    isStaleRun || isOwnershipLost
+    isStaleRun || isOwnershipLost || isCheckingResult
       ? 'text-amber-700 dark:text-amber-400'
       : isSyncError
       ? 'text-emerald-700 dark:text-emerald-400'
@@ -58,9 +62,69 @@ export function SaveRecoveryScreen({
       : 'text-red-600 dark:text-red-400';
 
   const iconName =
-    isStaleRun || isOwnershipLost ? 'map' : isVictory ? 'victory' : isEscape ? 'escape' : 'defeat';
+    isStaleRun || isOwnershipLost || isCheckingResult
+      ? 'map'
+      : isVictory
+      ? 'victory'
+      : isEscape
+      ? 'escape'
+      : 'defeat';
   const iconFallback =
-    isStaleRun || isOwnershipLost ? '🗺️' : isVictory ? '🏆' : isEscape ? '🏃' : '💀';
+    isStaleRun || isOwnershipLost
+      ? '🗺️'
+      : isCheckingResult
+      ? '⏳'
+      : isVictory
+      ? '🏆'
+      : isEscape
+      ? '🏃'
+      : '💀';
+
+  if (isCheckingResult) {
+    return (
+      <main
+        className={`min-h-screen flex flex-col items-center justify-center p-4 transition-colors ${mainBgClass}`}
+      >
+        <div
+          className={`bg-white dark:bg-gray-800 dark:text-gray-100 p-8 rounded-3xl shadow-xl border-4 text-center max-w-sm w-full space-y-5 animate-in zoom-in duration-300 ${cardBorderClass}`}
+        >
+          <div className="flex justify-center text-6xl">
+            <GameIcon name={iconName} fallback={iconFallback} size={64} />
+          </div>
+
+          <div className="space-y-2">
+            <h1 className={`text-2xl font-black uppercase tracking-wide ${titleColorClass}`}>
+              {isRetrying ? BATTLE_RESULT_CHECKING_MSG : 'Checking battle status'}
+            </h1>
+            <p className="text-sm font-bold text-gray-700 dark:text-gray-200">
+              {isRetrying ? BATTLE_RESULT_CHECKING_MSG : BATTLE_RESULT_UNCONFIRMED_MSG}
+            </p>
+          </div>
+
+          {!isRetrying && retryFailed && (
+            <div className="pt-2">
+              <button
+                type="button"
+                onClick={onRetry}
+                className="w-full bg-gray-900 text-white hover:bg-black dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-lg transition-all shadow-lg flex items-center justify-center gap-2.5"
+              >
+                <span>{BATTLE_RESULT_CHECK_AGAIN_LABEL}</span>
+              </button>
+            </div>
+          )}
+
+          {isRetrying && (
+            <div className="flex justify-center pt-2">
+              <span
+                aria-hidden="true"
+                className="inline-block w-6 h-6 border-2 border-amber-600 border-t-transparent rounded-full animate-spin"
+              />
+            </div>
+          )}
+        </div>
+      </main>
+    );
+  }
 
   if (isStaleRun || isOwnershipLost) {
     const title = isOwnershipLost ? BATTLE_LOCK_LOST_TITLE : STALE_RUN_TITLE;

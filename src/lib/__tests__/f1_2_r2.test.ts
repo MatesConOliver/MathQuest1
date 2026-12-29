@@ -1662,7 +1662,8 @@ test('R2-50', 'PlayClient renders SaveRecoveryScreen on mode save_error', () => 
 test('R2-51', 'useBattle transitions to save_error (never lobby) on win or loss save failure', () => {
   assert.doesNotMatch(useBattleSrc, /Could not save victory progress/);
   assert.doesNotMatch(useBattleSrc, /Error saving character state/);
-  assert.equal((useBattleSrc.match(/setMode\('save_error'\)/g) || []).length, 2);
+  // 3 call sites: win onSaveFailed, loss onSaveFailed, and R5.1 verifyUncertainBattleResult (still_owned for win/loss)
+  assert.equal((useBattleSrc.match(/setMode\('save_error'\)/g) || []).length, 3);
 });
 
 test('R2-52', 'URL auto-start effect returns early during save_error and when pendingResolutionRef is set', () => {
