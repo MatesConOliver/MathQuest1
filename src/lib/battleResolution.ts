@@ -20,6 +20,14 @@ import {
   syncQuestionTimer,
 } from './combatTimer';
 import { isStaleRunError, normalizeRunId, runIdsMatch } from './characterRun';
+import type { BattleResolutionTxResult } from './battleLock';
+
+export type BattleLockPersistFn = (params: {
+  battleId: string;
+  expectedRunId: string | null;
+  outcome: BattleTerminalOutcome;
+  updates: Record<string, unknown>;
+}) => Promise<BattleResolutionTxResult>;
 
 export const ESCAPE_SAVE_ERROR_MSG =
   "We couldn't save your escape. Please check your connection and try again.";
@@ -230,8 +238,16 @@ export interface WinPkmReward {
 export interface WinResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'stale_run' | 'error';
+  alreadyResolved?: boolean;
+  reason?:
+    | 'already_pending'
+    | 'already_resolved'
+    | 'ownership_lost'
+    | 'stale_session'
+    | 'stale_run'
+    | 'error';
   sessionId: number;
+  battleId?: string;
   encounterId: string;
   xpGain: number;
   goldGain: number;
@@ -280,6 +296,7 @@ export type PendingTerminalResolution =
   | {
       outcome: 'win';
       sessionId: number;
+      battleId?: string;
       expectedRunId: string | null;
       encounterId: string;
       storyFlag?: string;
@@ -290,6 +307,7 @@ export type PendingTerminalResolution =
   | {
       outcome: 'loss';
       sessionId: number;
+      battleId?: string;
       expectedRunId: string | null;
       payload: LossPersistencePayload;
       persisted: boolean;
@@ -307,10 +325,14 @@ export interface RunWinResolutionParams {
   playerHp: number;
   buildIncrement: (value: number) => unknown;
   buildArrayUnion: (value: string) => unknown;
+  battleId?: string;
   persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
+  persistWithLock?: BattleLockPersistFn;
   preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: WinPersistencePayload) => void;
   onCommitted?: (payload: WinPersistencePayload, sessionId: number) => void;
+  onAlreadyResolved?: (payload: WinPersistencePayload, sessionId: number) => void;
+  onOwnershipLost?: (sessionId: number, battleId?: string) => void;
   onError?: (error: unknown, sessionId: number) => void;
   onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
   onStaleRun?: (error: unknown, sessionId: number) => void;
@@ -335,10 +357,14 @@ export async function runTerminalWinResolution(
     playerHp,
     buildIncrement,
     buildArrayUnion,
+    battleId,
     persist,
+    persistWithLock,
     preservePendingOnFailure = false,
     onBeforePersist,
     onCommitted,
+    onAlreadyResolved,
+    onOwnershipLost,
     onError,
     onSaveFailed,
     onStaleRun,
@@ -506,8 +532,18 @@ export async function runTerminalWinResolution(
 
   onBeforePersist?.(payload);
 
+  let txResult: BattleResolutionTxResult | null = null;
   try {
-    await persist(updates, expectedRunId);
+    if (persistWithLock && battleId) {
+      txResult = await persistWithLock({
+        battleId,
+        expectedRunId,
+        outcome: 'win',
+        updates,
+      });
+    } else {
+      await persist(updates, expectedRunId);
+    }
   } catch (error) {
     if (isStaleRunError(error)) {
       const marked = guard.markResolved(sessionId);
@@ -546,6 +582,7 @@ export async function runTerminalWinResolution(
       const pendingResolution: PendingTerminalResolution = {
         outcome: 'win',
         sessionId,
+        battleId,
         expectedRunId,
         encounterId,
         storyFlag: storyProgression.queuedStoryFlag,
@@ -616,12 +653,102 @@ export async function runTerminalWinResolution(
     };
   }
 
+  if (txResult && txResult.status === 'ownership_lost') {
+    const marked = guard.markResolved(sessionId);
+    if (marked) {
+      onOwnershipLost?.(sessionId, battleId);
+    }
+    return {
+      executed: true,
+      committed: false,
+      reason: marked ? 'ownership_lost' : 'stale_session',
+      sessionId,
+      battleId,
+      encounterId,
+      xpGain,
+      goldGain,
+      skillsGained,
+      lootDrops,
+      oldLevel,
+      newLevel,
+      newXp,
+      hpGain,
+      pointsGain,
+      resolvedNewHp,
+      updatedInventory,
+      encounterAchievementEntry,
+      missingLevelMilestones,
+      newlyEarnedPkmReward,
+      newlyEarnedLevelPkmRewards,
+      queuedStoryFlag: storyProgression.queuedStoryFlag,
+      blocksFightAgain: storyProgression.blocksFightAgain,
+    };
+  }
+
+  if (txResult && txResult.status === 'already_resolved') {
+    if (!guard.markResolved(sessionId)) {
+      return {
+        executed: true,
+        committed: false,
+        reason: 'stale_session',
+        sessionId,
+        battleId,
+        encounterId,
+        xpGain,
+        goldGain,
+        skillsGained,
+        lootDrops,
+        oldLevel,
+        newLevel,
+        newXp,
+        hpGain,
+        pointsGain,
+        resolvedNewHp,
+        updatedInventory,
+        encounterAchievementEntry,
+        missingLevelMilestones,
+        newlyEarnedPkmReward,
+        newlyEarnedLevelPkmRewards,
+        queuedStoryFlag: storyProgression.queuedStoryFlag,
+        blocksFightAgain: storyProgression.blocksFightAgain,
+      };
+    }
+    onAlreadyResolved?.(payload, sessionId);
+    return {
+      executed: true,
+      committed: true,
+      alreadyResolved: true,
+      reason: 'already_resolved',
+      sessionId,
+      battleId,
+      encounterId,
+      xpGain,
+      goldGain,
+      skillsGained,
+      lootDrops,
+      oldLevel,
+      newLevel,
+      newXp,
+      hpGain,
+      pointsGain,
+      resolvedNewHp,
+      updatedInventory,
+      encounterAchievementEntry,
+      missingLevelMilestones,
+      newlyEarnedPkmReward,
+      newlyEarnedLevelPkmRewards,
+      queuedStoryFlag: storyProgression.queuedStoryFlag,
+      blocksFightAgain: storyProgression.blocksFightAgain,
+    };
+  }
+
   if (!guard.markResolved(sessionId)) {
     return {
       executed: true,
       committed: false,
       reason: 'stale_session',
       sessionId,
+      battleId,
       encounterId,
       xpGain,
       goldGain,
@@ -729,8 +856,16 @@ export interface LossPersistencePayload {
 export interface LossResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: 'already_pending' | 'already_resolved' | 'stale_session' | 'stale_run' | 'error';
+  alreadyResolved?: boolean;
+  reason?:
+    | 'already_pending'
+    | 'already_resolved'
+    | 'ownership_lost'
+    | 'stale_session'
+    | 'stale_run'
+    | 'error';
   sessionId: number;
+  battleId?: string;
   goldLoss: number;
   pendingResolution?: PendingTerminalResolution;
   error?: unknown;
@@ -745,10 +880,14 @@ export interface RunLossResolutionParams {
   restoredHp: number;
   reason: string;
   buildIncrement: (value: number) => unknown;
+  battleId?: string;
   persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
+  persistWithLock?: BattleLockPersistFn;
   preservePendingOnFailure?: boolean;
   onBeforePersist?: (payload: LossPersistencePayload) => void;
   onCommitted?: (payload: LossPersistencePayload, sessionId: number) => void;
+  onAlreadyResolved?: (payload: LossPersistencePayload, sessionId: number) => void;
+  onOwnershipLost?: (sessionId: number, battleId?: string) => void;
   onError?: (error: unknown, sessionId: number) => void;
   onSaveFailed?: (error: unknown, pending: PendingTerminalResolution) => void;
   onStaleRun?: (error: unknown, sessionId: number) => void;
@@ -769,10 +908,14 @@ export async function runTerminalLossResolution(
     restoredHp,
     reason,
     buildIncrement,
+    battleId,
     persist,
+    persistWithLock,
     preservePendingOnFailure = false,
     onBeforePersist,
     onCommitted,
+    onAlreadyResolved,
+    onOwnershipLost,
     onError,
     onSaveFailed,
     onStaleRun,
@@ -815,8 +958,18 @@ export async function runTerminalLossResolution(
 
   onBeforePersist?.(payload);
 
+  let txResult: BattleResolutionTxResult | null = null;
   try {
-    await persist(updates, expectedRunId);
+    if (persistWithLock && battleId) {
+      txResult = await persistWithLock({
+        battleId,
+        expectedRunId,
+        outcome: 'loss',
+        updates,
+      });
+    } else {
+      await persist(updates, expectedRunId);
+    }
   } catch (error) {
     if (isStaleRunError(error)) {
       const marked = guard.markResolved(sessionId);
@@ -838,6 +991,7 @@ export async function runTerminalLossResolution(
       const pendingResolution: PendingTerminalResolution = {
         outcome: 'loss',
         sessionId,
+        battleId,
         expectedRunId,
         payload,
         persisted: false,
@@ -872,12 +1026,51 @@ export async function runTerminalLossResolution(
     };
   }
 
+  if (txResult && txResult.status === 'ownership_lost') {
+    const marked = guard.markResolved(sessionId);
+    if (marked) {
+      onOwnershipLost?.(sessionId, battleId);
+    }
+    return {
+      executed: true,
+      committed: false,
+      reason: marked ? 'ownership_lost' : 'stale_session',
+      sessionId,
+      battleId,
+      goldLoss,
+    };
+  }
+
+  if (txResult && txResult.status === 'already_resolved') {
+    if (!guard.markResolved(sessionId)) {
+      return {
+        executed: true,
+        committed: false,
+        reason: 'stale_session',
+        sessionId,
+        battleId,
+        goldLoss,
+      };
+    }
+    onAlreadyResolved?.(payload, sessionId);
+    return {
+      executed: true,
+      committed: true,
+      alreadyResolved: true,
+      reason: 'already_resolved',
+      sessionId,
+      battleId,
+      goldLoss,
+    };
+  }
+
   if (!guard.markResolved(sessionId)) {
     return {
       executed: true,
       committed: false,
       reason: 'stale_session',
       sessionId,
+      battleId,
       goldLoss,
     };
   }
@@ -903,8 +1096,11 @@ export interface RetryPendingResolutionParams {
   pending: PendingTerminalResolution;
   guard: BattleResolutionGuard;
   persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
+  persistWithLock?: BattleLockPersistFn;
   onBeforePersist?: (pending: PendingTerminalResolution) => void;
   onCommitted?: (pending: PendingTerminalResolution) => void;
+  onAlreadyResolved?: (pending: PendingTerminalResolution) => void;
+  onOwnershipLost?: (pending: PendingTerminalResolution) => void;
   onError?: (error: unknown, pending: PendingTerminalResolution) => void;
   onStaleRun?: (error: unknown, pending: PendingTerminalResolution) => void;
   onLocalError?: (error: unknown, pending: PendingTerminalResolution) => void;
@@ -913,10 +1109,12 @@ export interface RetryPendingResolutionParams {
 export interface RetryPendingResolutionResult {
   executed: boolean;
   committed: boolean;
+  alreadyResolved?: boolean;
   reason?:
     | 'already_persisted'
     | 'already_pending'
     | 'already_resolved'
+    | 'ownership_lost'
     | 'stale_session'
     | 'stale_run'
     | 'error';
@@ -938,7 +1136,19 @@ export interface RetryPendingResolutionResult {
 export async function retryPendingResolution(
   params: RetryPendingResolutionParams
 ): Promise<RetryPendingResolutionResult> {
-  const { pending, guard, persist, onBeforePersist, onCommitted, onError, onStaleRun, onLocalError } = params;
+  const {
+    pending,
+    guard,
+    persist,
+    persistWithLock,
+    onBeforePersist,
+    onCommitted,
+    onAlreadyResolved,
+    onOwnershipLost,
+    onError,
+    onStaleRun,
+    onLocalError,
+  } = params;
 
   if (pending.persisted) {
     return {
@@ -970,8 +1180,18 @@ export async function retryPendingResolution(
 
   onBeforePersist?.(pending);
 
+  let txResult: BattleResolutionTxResult | null = null;
   try {
-    await persist(pending.payload.updates, pending.expectedRunId);
+    if (persistWithLock && pending.battleId) {
+      txResult = await persistWithLock({
+        battleId: pending.battleId,
+        expectedRunId: pending.expectedRunId,
+        outcome: pending.outcome,
+        updates: pending.payload.updates,
+      });
+    } else {
+      await persist(pending.payload.updates, pending.expectedRunId);
+    }
   } catch (error) {
     if (isStaleRunError(error)) {
       const marked = guard.markResolved(pending.sessionId);
@@ -997,6 +1217,43 @@ export async function retryPendingResolution(
       reason: marked ? 'error' : 'stale_session',
       pending,
       error,
+    };
+  }
+
+  if (txResult && txResult.status === 'ownership_lost') {
+    const marked = guard.markResolved(pending.sessionId);
+    if (marked) {
+      onOwnershipLost?.(pending);
+    }
+    return {
+      executed: true,
+      committed: false,
+      reason: marked ? 'ownership_lost' : 'stale_session',
+      pending,
+    };
+  }
+
+  if (txResult && txResult.status === 'already_resolved') {
+    if (!guard.markResolved(pending.sessionId)) {
+      return {
+        executed: true,
+        committed: false,
+        reason: 'stale_session',
+        pending,
+      };
+    }
+    pending.persisted = true;
+    const resolvedPending: PendingTerminalResolution = {
+      ...pending,
+      persisted: true,
+    };
+    onAlreadyResolved?.(resolvedPending);
+    return {
+      executed: true,
+      committed: true,
+      alreadyResolved: true,
+      reason: 'already_resolved',
+      pending: resolvedPending,
     };
   }
 
@@ -1216,8 +1473,10 @@ export interface EscapePersistencePayload {
 export interface EscapeResolutionResult {
   executed: boolean;
   committed: boolean;
-  reason?: EscapeValidationRejectionReason | 'stale_run' | 'error';
+  alreadyResolved?: boolean;
+  reason?: EscapeValidationRejectionReason | 'ownership_lost' | 'stale_run' | 'error';
   sessionId: number;
+  battleId?: string;
   validation?: EscapeValidationResult;
   error?: unknown;
   localError?: unknown;
@@ -1230,12 +1489,16 @@ export interface RunEscapeResolutionParams {
   consumedPotionInstanceIds: string[];
   playerHp: number;
   validation?: EscapeValidationParams;
+  battleId?: string;
   persist: (updates: Record<string, unknown>, expectedRunId: string | null) => Promise<void>;
+  persistWithLock?: BattleLockPersistFn;
   onBeforePersist?: (
     payload: EscapePersistencePayload,
     validation?: EscapeValidationResult
   ) => void;
   onCommitted?: (payload: EscapePersistencePayload, sessionId: number) => void;
+  onAlreadyResolved?: (payload: EscapePersistencePayload, sessionId: number) => void;
+  onOwnershipLost?: (sessionId: number, battleId?: string) => void;
   onError?: (error: unknown, sessionId: number) => void;
   onStaleRun?: (error: unknown, sessionId: number) => void;
   onLocalError?: (error: unknown, payload: EscapePersistencePayload, sessionId: number) => void;
@@ -1256,9 +1519,13 @@ export async function runTerminalEscapeResolution(
     consumedPotionInstanceIds,
     playerHp,
     validation,
+    battleId,
     persist,
+    persistWithLock,
     onBeforePersist,
     onCommitted,
+    onAlreadyResolved,
+    onOwnershipLost,
     onError,
     onStaleRun,
     onLocalError,
@@ -1309,8 +1576,18 @@ export async function runTerminalEscapeResolution(
 
   onBeforePersist?.(payload, validationResult);
 
+  let txResult: BattleResolutionTxResult | null = null;
   try {
-    await persist(updates, expectedRunId);
+    if (persistWithLock && battleId) {
+      txResult = await persistWithLock({
+        battleId,
+        expectedRunId,
+        outcome: 'escape',
+        updates,
+      });
+    } else {
+      await persist(updates, expectedRunId);
+    }
   } catch (error) {
     if (isStaleRunError(error)) {
       const marked = guard.markResolved(sessionId);
@@ -1341,12 +1618,51 @@ export async function runTerminalEscapeResolution(
     };
   }
 
+  if (txResult && txResult.status === 'ownership_lost') {
+    const marked = guard.markResolved(sessionId);
+    if (marked) {
+      onOwnershipLost?.(sessionId, battleId);
+    }
+    return {
+      executed: true,
+      committed: false,
+      reason: marked ? 'ownership_lost' : 'stale_session',
+      sessionId,
+      battleId,
+      validation: validationResult,
+    };
+  }
+
+  if (txResult && txResult.status === 'already_resolved') {
+    if (!guard.markResolved(sessionId)) {
+      return {
+        executed: true,
+        committed: false,
+        reason: 'stale_session',
+        sessionId,
+        battleId,
+        validation: validationResult,
+      };
+    }
+    onAlreadyResolved?.(payload, sessionId);
+    return {
+      executed: true,
+      committed: true,
+      alreadyResolved: true,
+      reason: 'already_resolved',
+      sessionId,
+      battleId,
+      validation: validationResult,
+    };
+  }
+
   if (!guard.markResolved(sessionId)) {
     return {
       executed: true,
       committed: false,
       reason: 'stale_session',
       sessionId,
+      battleId,
       validation: validationResult,
     };
   }

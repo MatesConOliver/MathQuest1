@@ -11,7 +11,7 @@ import {
   StaleRunError,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { doc, onSnapshot, collection, getDocs, increment, runTransaction } from "firebase/firestore";
+import { doc, deleteField, onSnapshot, collection, getDocs, increment, runTransaction } from "firebase/firestore";
 import { GameItem, InventoryItem, Character } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { BlockMath } from 'react-katex';
@@ -35,6 +35,11 @@ import {
   mergePkmAchievements,
   resolveRareCandyProgression,
 } from "@/lib/levelProgression";
+import {
+  BATTLE_LOCK_INVENTORY_BLOCKED_MSG,
+  checkBattleLockForExternalOp,
+  evaluateBattleLock,
+} from "@/lib/battleLock";
 import {
   buildAchievementLogSyncTransaction,
   buildConsumeGiftTransaction,
@@ -212,6 +217,7 @@ const InventoryItemCard = ({
   item, 
   def, 
   isEquipped, 
+  isBattleLocked = false,
   onEquip, 
   onUse, 
   onSell 
@@ -219,6 +225,7 @@ const InventoryItemCard = ({
   item: InventoryItem;
   def: GameItem;
   isEquipped: boolean;
+  isBattleLocked?: boolean;
   onEquip: (i: InventoryItem) => void;
   onUse: (i: InventoryItem) => void;
   onSell: (i: InventoryItem) => void;
@@ -324,19 +331,21 @@ const InventoryItemCard = ({
       <div className="flex gap-2 mt-auto pt-1">
           <button 
             onClick={isAchievementLog ? () => onUse(item) : (isGear ? () => onEquip(item) : () => onUse(item))}
-            disabled={!isAchievementLog && (isEquipped || (isGear && isBroken))}
+            disabled={!isAchievementLog && (isBattleLocked || isEquipped || (isGear && isBroken))}
             className={`flex-1 py-1.5 text-xs rounded-lg font-bold transition-all active:scale-95 ${
-              isGoldPouch
-                ? "bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-black font-black shadow-md"
-                : isEquipped || (isGear && isBroken)
+              !isAchievementLog && (isBattleLocked || isEquipped || (isGear && isBroken))
                 ? "bg-gray-100 text-gray-400 dark:bg-gray-700 dark:text-gray-500 cursor-not-allowed"
+                : isGoldPouch
+                ? "bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-black font-black shadow-md"
                 : "bg-blue-100 text-blue-700 hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-300 dark:hover:bg-blue-900/50"
             }`}
           >
-            {isGoldPouch
-              ? `Open Pouch (+${goldAmount}G)`
-              : isAchievementLog
+            {isAchievementLog
               ? "View Codes"
+              : isBattleLocked
+              ? "In Battle"
+              : isGoldPouch
+              ? `Open Pouch (+${goldAmount}G)`
               : isEquipped
               ? "Equipped"
               : isGear && isBroken
@@ -349,9 +358,9 @@ const InventoryItemCard = ({
           {!isProtected && (
             <button 
               onClick={() => onSell(item)}
-              disabled={isEquipped}
+              disabled={isEquipped || isBattleLocked}
               className={`px-3 py-1.5 text-xs rounded-lg font-bold border transition-colors ${
-                isEquipped 
+                isEquipped || isBattleLocked
                   ? "bg-gray-100 text-gray-300 border-gray-200 dark:bg-gray-700 dark:text-gray-500 dark:border-gray-600 cursor-not-allowed"
                   : "bg-red-50 text-red-600 border-red-100 hover:bg-red-100 dark:bg-red-900/20 dark:text-red-300 dark:border-red-900/40 dark:hover:bg-red-900/40"
               }`}
@@ -428,7 +437,7 @@ function StatUpgradeBox({
 }
 
 // Equipped Gear Row: Shows item image, slot, name, durability bar with health bar colors, and stats on hover only
-function EquipRow({ slotName, slotKey, equippedId, gameItems, inventory, onUnequip }: any) {
+function EquipRow({ slotName, slotKey, equippedId, gameItems, inventory, onUnequip, isBattleLocked = false }: any) {
   const instance = equippedId && inventory 
       ? inventory.find((i: any) => i.instanceId === equippedId) 
       : null;
@@ -503,8 +512,13 @@ function EquipRow({ slotName, slotKey, equippedId, gameItems, inventory, onUnequ
       {/* UNEQUIP BUTTON */}
       {def && (
         <button 
-          onClick={onUnequip} 
-          className="text-xs text-red-600 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300 font-bold px-2.5 py-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/30 transition-colors shrink-0"
+          onClick={onUnequip}
+          disabled={isBattleLocked}
+          className={`text-xs font-bold px-2.5 py-1.5 rounded-lg transition-colors shrink-0 ${
+            isBattleLocked
+              ? "text-gray-400 dark:text-gray-500 cursor-not-allowed"
+              : "text-red-600 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-50 dark:hover:bg-red-900/30"
+          }`}
         >
           Unequip
         </button>
@@ -598,12 +612,94 @@ export default function CharacterPage() {
   const [previewX, setPreviewX] = useState(1);
   const [showAchievementLogModal, setShowAchievementLogModal] = useState(false);
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
+  const [uiClockMs, setUiClockMs] = useState(() => Date.now());
   const rareCandyInFlightRef = useRef<Set<string>>(new Set());
   const inventoryActionInFlightRef = useRef(false);
+  const deferredLogSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const battleLockEval = useMemo(
+    () => evaluateBattleLock(char?.activeBattleLock, uiClockMs),
+    [char?.activeBattleLock, uiClockMs]
+  );
+  const isBattleLocked = battleLockEval.status === 'active';
 
   useEffect(() => {
+    if (!isBattleLocked || battleLockEval.remainingMs <= 0) return;
+    const waitMs = Math.min(battleLockEval.remainingMs + 250, 2147483647);
+    const timer = setTimeout(() => {
+      setUiClockMs(Date.now());
+    }, waitMs);
+    return () => clearTimeout(timer);
+  }, [isBattleLocked, battleLockEval.remainingMs]);
+
+  useEffect(() => {
+    const clearDeferredSync = () => {
+      if (deferredLogSyncTimerRef.current) {
+        clearTimeout(deferredLogSyncTimerRef.current);
+        deferredLogSyncTimerRef.current = null;
+      }
+    };
+
+    const runAchievementLogSync = (uid: string, charData: Character) => {
+      if (!charData.pkmStudentId && !(charData.pkmAchievements && Object.keys(charData.pkmAchievements).length > 0)) {
+        clearDeferredSync();
+        return;
+      }
+      const hasLog = charData.inventory?.some(i => i.itemId === ACHIEVEMENT_LOG_ITEM_ID);
+      const missingMilestones = charData.pkmStudentId
+        ? getMissingLevelMilestoneAchievements(
+            charData.level || 1,
+            charData.pkmStudentId,
+            charData.pkmAchievements || {}
+          )
+        : {};
+      const hasMissingMilestones = Object.keys(missingMilestones).length > 0;
+      if (hasLog && !hasMissingMilestones) {
+        clearDeferredSync();
+        return;
+      }
+
+      const lockEval = evaluateBattleLock(charData.activeBattleLock, Date.now());
+      if (lockEval.status === 'active') {
+        // Silently defer background Achievement Log sync while a battle is active.
+        clearDeferredSync();
+        const waitMs = Math.min(Math.max(1000, lockEval.remainingMs + 500), 2147483647);
+        deferredLogSyncTimerRef.current = setTimeout(() => {
+          deferredLogSyncTimerRef.current = null;
+          runAchievementLogSync(uid, charData);
+        }, waitMs);
+        return;
+      }
+
+      clearDeferredSync();
+      const syncRunId = normalizeRunId(charData.runId);
+      const outcomeBox: { current: { reason?: string; remainingMs?: number } | null } = { current: null };
+      updateCharacterIfRunMatches(uid, syncRunId, (currentData) => {
+        const step = buildAchievementLogSyncTransaction(currentData, {
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
+        });
+        if (!step.ok) {
+          outcomeBox.current = { reason: step.reason };
+          return null;
+        }
+        outcomeBox.current = null;
+        return { data: step.data, result: step.result };
+      })
+        .then((res) => {
+          if (!res.applied && outcomeBox.current?.reason === 'battle_in_progress') {
+            setUiClockMs(Date.now());
+          }
+        })
+        .catch((syncErr) => {
+          if (!isStaleRunError(syncErr)) {
+            console.error(syncErr);
+          }
+        });
+    };
+
     const unsub = onAuthStateChanged(auth, (u) => {
       if (!u) {
+        clearDeferredSync();
         setLoading(false);
         // Optional: redirect to login if you have a router setup
         // router.push('/login'); 
@@ -614,30 +710,9 @@ export default function CharacterPage() {
       const unsubChar = onSnapshot(doc(db, "characters", u.uid), async (charSnap) => {
         if (charSnap.exists()) {
           const charData = charSnap.data() as Character;
-          if (charData.pkmStudentId || (charData.pkmAchievements && Object.keys(charData.pkmAchievements).length > 0)) {
-            const hasLog = charData.inventory?.some(i => i.itemId === ACHIEVEMENT_LOG_ITEM_ID);
-            const missingMilestones = charData.pkmStudentId
-              ? getMissingLevelMilestoneAchievements(
-                  charData.level || 1,
-                  charData.pkmStudentId,
-                  charData.pkmAchievements || {}
-                )
-              : {};
-            const hasMissingMilestones = Object.keys(missingMilestones).length > 0;
-
-            if (!hasLog || hasMissingMilestones) {
-              const syncRunId = normalizeRunId(charData.runId);
-              updateCharacterIfRunMatches(u.uid, syncRunId, (currentData) => {
-                const step = buildAchievementLogSyncTransaction(currentData);
-                return step.ok ? { data: step.data, result: step.result } : null;
-              }).catch((syncErr) => {
-                if (!isStaleRunError(syncErr)) {
-                  console.error(syncErr);
-                }
-              });
-            }
-          }
+          runAchievementLogSync(u.uid, charData);
           setChar(charData);
+          setUiClockMs(Date.now());
         } else {
           // This handles the case where the character document might not be created yet.
           console.log("Character document not found.");
@@ -645,7 +720,10 @@ export default function CharacterPage() {
         setLoading(false);
       });
 
-      return () => unsubChar();
+      return () => {
+        clearDeferredSync();
+        unsubChar();
+      };
     });
 
     // Separately load game items once.
@@ -659,7 +737,10 @@ export default function CharacterPage() {
     };
     fetchItems();
 
-    return () => unsub();
+    return () => {
+      clearDeferredSync();
+      unsub();
+    };
   }, []);
 
   // --- STATS CALCULATION ---
@@ -782,6 +863,7 @@ export default function CharacterPage() {
         const step = buildEquipItemTransaction(currentData, {
           instanceId: item.instanceId,
           gameItems,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
@@ -790,13 +872,16 @@ export default function CharacterPage() {
         const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
         if (rejected?.reason === 'invalid_slot') {
           alert(rejected.message);
+        } else if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
         } else if (rejected?.message) {
           setMsg(rejected.message);
         }
         return;
       }
       const committed = res.result;
-      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp } : prev);
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp, activeBattleLock: null } : prev);
       setMsg(`⚔️ Equipped ${committed.itemName}!`);
     } catch (e) {
       setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error equipping item.");
@@ -815,19 +900,23 @@ export default function CharacterPage() {
         const step = buildUnequipItemTransaction(currentData, {
           slot: slot as EquipmentSlotKey,
           gameItems,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
       });
       if (!res.applied || !res.result) {
         const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
-        if (rejected?.message && rejected.reason !== 'already_empty') {
+        if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
+        } else if (rejected?.message && rejected.reason !== 'already_empty') {
           setMsg(rejected.message);
         }
         return;
       }
       const committed = res.result;
-      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp } : prev);
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, equipment: committed.newEquipment, hp: committed.newHp, activeBattleLock: null } : prev);
       setMsg(`Un-equipped item from ${slot}.`);
     } catch (e) {
       setMsg(isStaleRunError(e) ? STALE_RUN_ACTION_MSG : "Error unequipping item.");
@@ -857,18 +946,25 @@ export default function CharacterPage() {
           instanceId: item.instanceId,
           gameItems,
           requireDefinition: true,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
       });
       if (!res.applied || !res.result) {
         const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
+          setTimeout(() => setMsg(""), 4000);
+          return;
+        }
         setMsg(rejected?.reason === 'policy_blocked' ? `⚠️ ${rejected.message}` : (rejected?.message || "Error selling item."));
         setTimeout(() => setMsg(""), 2500);
         return;
       }
       const committed = res.result;
-      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, gold: committed.newGold } : prev);
+      setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, gold: committed.newGold, activeBattleLock: null } : prev);
       playSfx("/item-sold.mp3");
       setMsg(`💰 Sold ${committed.itemName}${committed.isBroken ? ' (Broken)' : ''} for ${committed.sellPrice} G!`);
       setTimeout(() => setMsg(""), 2500);
@@ -913,18 +1009,22 @@ export default function CharacterPage() {
               instanceId: item.instanceId,
               itemId: item.itemId,
               gameItems,
+              battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
             });
             outcomeBox.current = step;
             return step.ok ? { data: step.data, result: step.result } : null;
           });
           if (!res.applied || !res.result) {
             const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+            if (rejected?.reason === 'battle_in_progress') {
+              setUiClockMs(Date.now());
+            }
             setMsg(rejected?.message || "Could not open item. Please try again.");
             setTimeout(() => setMsg(""), 4000);
             return;
           }
           const committed = res.result;
-          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, gold: committed.newGold, inventory: committed.newInventory } : prev);
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, gold: committed.newGold, inventory: committed.newInventory, activeBattleLock: null } : prev);
           playSfx("/item-sold.mp3");
           if (committed.goldAmt > 0) {
             setMsg(`💰 Opened ${committed.title}! Claimed +${committed.goldAmt} Gold!${committed.gmNote}`);
@@ -966,6 +1066,13 @@ export default function CharacterPage() {
             if (!runIdsMatch(expectedRunId, actualRunId)) {
               throw new StaleRunError('stale_run', expectedRunId, actualRunId);
             }
+            const lockCheck = checkBattleLockForExternalOp(
+              currentData as unknown as Record<string, unknown>,
+              { nowMs: Date.now(), buildDeleteField: () => deleteField() }
+            );
+            if (!lockCheck.allowed) {
+              return { blocked: true as const, message: lockCheck.message };
+            }
             const currentInv = Array.isArray(currentData.inventory) ? currentData.inventory : [];
             if (!currentInv.some(i => i.instanceId === item.instanceId)) {
               return null;
@@ -1002,6 +1109,7 @@ export default function CharacterPage() {
             );
 
             const candyUpdates: Record<string, unknown> = {
+              ...lockCheck.cleanupFields,
               level: progression.newLevel,
               xp: progression.newXp,
               maxHp: progression.newBaseMaxHp,
@@ -1016,6 +1124,7 @@ export default function CharacterPage() {
             tx.update(charRef, candyUpdates);
 
             return {
+              blocked: false as const,
               progression,
               nextInventory,
               hasNewMilestone,
@@ -1024,6 +1133,12 @@ export default function CharacterPage() {
           });
 
           if (!committed) {
+            return;
+          }
+          if (committed.blocked) {
+            setUiClockMs(Date.now());
+            setMsg(committed.message);
+            setTimeout(() => setMsg(""), 4000);
             return;
           }
 
@@ -1037,6 +1152,7 @@ export default function CharacterPage() {
               hp: committed.progression.newHp,
               unspentPoints: committed.progression.newUnspentPoints,
               inventory: committed.nextInventory,
+              activeBattleLock: null,
               ...(committed.updatedAchievements
                 ? { pkmAchievements: committed.updatedAchievements }
                 : {}),
@@ -1078,18 +1194,22 @@ export default function CharacterPage() {
             const step = buildConsumePotionTransaction(currentData, {
               instanceId: item.instanceId,
               gameItems,
+              battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
             });
             outcomeBox.current = step;
             return step.ok ? { data: step.data, result: step.result } : null;
           });
           if (!res.applied || !res.result) {
             const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+            if (rejected?.reason === 'battle_in_progress') {
+              setUiClockMs(Date.now());
+            }
             setMsg(rejected?.message || "Could not use potion. Please try again.");
-            setTimeout(() => setMsg(""), rejected?.reason === 'combat_only' ? 3500 : 2500);
+            setTimeout(() => setMsg(""), rejected?.reason === 'combat_only' || rejected?.reason === 'battle_in_progress' ? 4000 : 2500);
             return;
           }
           const committed = res.result;
-          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, hp: committed.newHp } : prev);
+          setChar(prev => prev && normalizeRunId(prev.runId) === expectedRunId ? { ...prev, inventory: committed.newInventory, hp: committed.newHp, activeBattleLock: null } : prev);
           playSfx("/potion-drink.mp3");
           setMsg(`🧪 Drank ${committed.itemName}! Restored health to ${committed.newHp}/${committed.effectiveMaxHp} HP`);
           setTimeout(() => setMsg(""), 3000);
@@ -1201,6 +1321,22 @@ export default function CharacterPage() {
 
       {/* STATUS MESSAGE POPUP */}
       {msg && <div className="bg-blue-50 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 p-3 rounded-xl text-center font-bold animate-pulse border border-blue-200 dark:border-blue-800">{msg}</div>}
+
+      {isBattleLocked && (
+        <div
+          role="status"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+        >
+          <span>{BATTLE_LOCK_INVENTORY_BLOCKED_MSG}</span>
+          <button
+            type="button"
+            onClick={() => setUiClockMs(Date.now())}
+            className="shrink-0 rounded-lg border border-amber-400 bg-amber-100 px-3 py-1.5 text-[11px] font-bold text-amber-900 hover:bg-amber-200 dark:border-amber-600 dark:bg-amber-900/60 dark:text-amber-100 dark:hover:bg-amber-800/70"
+          >
+            Check again
+          </button>
+        </div>
+      )}
 
       <div className="grid md:grid-cols-2 gap-8">
         
@@ -1358,10 +1494,10 @@ export default function CharacterPage() {
               <GameIcon name="equippedGear" fallback="🎒" size="md" /> Equipped Gear
             </h2>
             <div className="space-y-2">
-            <EquipRow slotName="Main Hand" slotKey="mainHand" equippedId={char.equipment?.mainHand} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('mainHand')} />
-            <EquipRow slotName="Off Hand" slotKey="offHand" equippedId={char.equipment?.offHand} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('offHand')} />
-            <EquipRow slotName="Armor" slotKey="armor" equippedId={char.equipment?.armor} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('armor')} />
-            <EquipRow slotName="Head" slotKey="head" equippedId={char.equipment?.head} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('head')} />
+            <EquipRow slotName="Main Hand" slotKey="mainHand" equippedId={char.equipment?.mainHand} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('mainHand')} isBattleLocked={isBattleLocked} />
+            <EquipRow slotName="Off Hand" slotKey="offHand" equippedId={char.equipment?.offHand} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('offHand')} isBattleLocked={isBattleLocked} />
+            <EquipRow slotName="Armor" slotKey="armor" equippedId={char.equipment?.armor} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('armor')} isBattleLocked={isBattleLocked} />
+            <EquipRow slotName="Head" slotKey="head" equippedId={char.equipment?.head} gameItems={gameItems} inventory={char.inventory} onUnequip={() => handleUnequip('head')} isBattleLocked={isBattleLocked} />
             </div>
           </section>
         </div>
@@ -1399,6 +1535,7 @@ export default function CharacterPage() {
                             item={item}
                             def={def}
                             isEquipped={isEquipped}
+                            isBattleLocked={isBattleLocked}
                             onEquip={handleEquip}
                             onUse={handleUse}
                             onSell={handleSell}

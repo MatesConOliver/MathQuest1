@@ -10,7 +10,7 @@ import {
   withTimeout,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { doc, getDoc, getDocs, collection } from "firebase/firestore";
+import { doc, deleteField, getDoc, getDocs, collection } from "firebase/firestore";
 import { AccessGrant, Character, GameItem, GameLocation, EncounterDoc, InventoryItem, SubArea, UnlockedSubArea } from "@/types/game";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAudio } from "@/context/AudioContext";
@@ -33,6 +33,10 @@ import {
   isWeaponItem,
   resolveItemDurability,
 } from "@/lib/gameStats";
+import {
+  BATTLE_LOCK_INVENTORY_BLOCKED_MSG,
+  evaluateBattleLock,
+} from "@/lib/battleLock";
 import {
   buildBuyItemTransaction,
   buildRepairItemTransaction,
@@ -111,7 +115,41 @@ function ShopContent() {
   const [selectedSellInstanceId, setSelectedSellInstanceId] = useState<string | null>(null);
   const [selectedRepairInstanceId, setSelectedRepairInstanceId] = useState<string | null>(null);
   const [isActionBusy, setIsActionBusy] = useState(false);
+  const [uiClockMs, setUiClockMs] = useState(() => Date.now());
+  const [isRecheckingLock, setIsRecheckingLock] = useState(false);
   const shopActionInFlightRef = useRef(false);
+
+  const battleLockEval = useMemo(
+    () => evaluateBattleLock(character?.activeBattleLock, uiClockMs),
+    [character?.activeBattleLock, uiClockMs]
+  );
+  const isBattleLocked = battleLockEval.status === 'active';
+
+  useEffect(() => {
+    if (!isBattleLocked || battleLockEval.remainingMs <= 0) return;
+    const waitMs = Math.min(battleLockEval.remainingMs + 250, 2147483647);
+    const timer = setTimeout(() => {
+      setUiClockMs(Date.now());
+    }, waitMs);
+    return () => clearTimeout(timer);
+  }, [isBattleLocked, battleLockEval.remainingMs]);
+
+  const handleRecheckBattleStatus = async () => {
+    setUiClockMs(Date.now());
+    if (!user || isRecheckingLock) return;
+    setIsRecheckingLock(true);
+    try {
+      const snap = await getDoc(doc(db, "characters", user.uid));
+      if (snap.exists()) {
+        setCharacter(snap.data() as Character);
+      }
+      setUiClockMs(Date.now());
+    } catch (err) {
+      console.error("Error refreshing battle status:", err);
+    } finally {
+      setIsRecheckingLock(false);
+    }
+  };
 
   const returnMapUrl = locationIdParam 
     ? `/map?locationId=${locationIdParam}`
@@ -462,7 +500,11 @@ function ShopContent() {
 
     try {
       const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
-        const step = buildBuyItemTransaction(currentData, { item, newItem });
+        const step = buildBuyItemTransaction(currentData, {
+          item,
+          newItem,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
+        });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
       });
@@ -472,6 +514,12 @@ function ShopContent() {
         if (rejected?.reason === 'pending_progression') {
           setMsg(PENDING_PROGRESSION_SHOP_MSG);
           router.replace('/map');
+          return;
+        }
+        if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
+          setTimeout(() => setMsg(""), 4000);
           return;
         }
         setMsg(rejected?.message || "Purchase failed");
@@ -484,6 +532,7 @@ function ShopContent() {
         ...prev,
         gold: committed.newGold,
         inventory: committed.newInventory,
+        activeBattleLock: null,
       }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
@@ -529,6 +578,7 @@ function ShopContent() {
           instanceId: invItem.instanceId,
           gameItems: allItemsMap,
           checkPendingProgression: true,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
@@ -541,6 +591,12 @@ function ShopContent() {
           router.replace('/map');
           return;
         }
+        if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
+          setTimeout(() => setMsg(""), 4000);
+          return;
+        }
         setMsg(rejected?.message || "Failed to sell item");
         setTimeout(() => setMsg(""), 2500);
         return;
@@ -551,6 +607,7 @@ function ShopContent() {
         ...prev,
         gold: committed.newGold,
         inventory: committed.newInventory,
+        activeBattleLock: null,
       }) : prev);
 
       if (playSfx) playSfx("/item-sold.mp3");
@@ -617,6 +674,7 @@ function ShopContent() {
           instanceId: invItem.instanceId,
           gameItems: allItemsMap,
           checkPendingProgression: true,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;
         return step.ok ? { data: step.data, result: step.result } : null;
@@ -629,6 +687,12 @@ function ShopContent() {
           router.replace('/map');
           return;
         }
+        if (rejected?.reason === 'battle_in_progress') {
+          setUiClockMs(Date.now());
+          setMsg(rejected.message || BATTLE_LOCK_INVENTORY_BLOCKED_MSG);
+          setTimeout(() => setMsg(""), 4000);
+          return;
+        }
         setMsg(rejected?.message || "Failed to repair item");
         setTimeout(() => setMsg(""), 2500);
         return;
@@ -639,6 +703,7 @@ function ShopContent() {
         ...prev,
         gold: committed.newGold,
         inventory: committed.newInventory,
+        activeBattleLock: null,
       }) : prev);
 
       if (playSfx) playSfx("/upgrade-sfx.mp3");
@@ -841,6 +906,26 @@ function ShopContent() {
             </span>
           </button>
         </div>
+
+        {isBattleLocked && (
+          <div
+            role="status"
+            className="mt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-950/60 px-4 py-2.5 text-xs text-amber-100 backdrop-blur-md"
+          >
+            <span className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              <span>{BATTLE_LOCK_INVENTORY_BLOCKED_MSG}</span>
+            </span>
+            <button
+              type="button"
+              onClick={handleRecheckBattleStatus}
+              disabled={isRecheckingLock}
+              className="shrink-0 rounded-lg border border-amber-300/40 bg-amber-400/15 px-3 py-1.5 text-[11px] font-bold text-amber-200 transition-colors hover:bg-amber-400/25 disabled:opacity-60"
+            >
+              {isRecheckingLock ? 'Checking...' : 'Check again'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* =========================================================================
@@ -957,15 +1042,21 @@ function ShopContent() {
 
                   <button
                     onClick={() => handleBuy(selectedBuyItem)}
-                    disabled={isActionBusy || (character?.gold || 0) < selectedBuyItem.price}
+                    disabled={isActionBusy || isBattleLocked || (character?.gold || 0) < selectedBuyItem.price}
                     className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                      !isActionBusy && (character?.gold || 0) >= selectedBuyItem.price
+                      !isActionBusy && !isBattleLocked && (character?.gold || 0) >= selectedBuyItem.price
                         ? 'bg-amber-400 hover:bg-amber-300 text-gray-950 shadow-md active:scale-98'
                         : 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                     }`}
                   >
                     <span className="flex items-center gap-1.5"><GameIcon name="gold" fallback="🪙" size="sm" /> {selectedBuyItem.price} G</span>
-                    <span>{(character?.gold || 0) >= selectedBuyItem.price ? '— Acquire Ware' : '— Not Enough Gold'}</span>
+                    <span>
+                      {isBattleLocked
+                        ? '— Unavailable During Battle'
+                        : (character?.gold || 0) >= selectedBuyItem.price
+                        ? '— Acquire Ware'
+                        : '— Not Enough Gold'}
+                    </span>
                   </button>
                 </div>
               )}
@@ -1147,15 +1238,21 @@ function ShopContent() {
 
                       <button
                         onClick={() => handleSell(selectedSellItem)}
-                        disabled={isActionBusy || Boolean(equippedSlot)}
+                        disabled={isActionBusy || isBattleLocked || Boolean(equippedSlot)}
                         className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
-                          isActionBusy || equippedSlot
+                          isActionBusy || isBattleLocked || equippedSlot
                             ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                             : 'bg-emerald-400 hover:bg-emerald-300 text-gray-950 shadow-md active:scale-98'
                         }`}
                       >
                         <Coins className="w-4 h-4" />
-                        <span>{equippedSlot ? 'Unequip to Sell' : `Sell Item (+${sellPrice} Gold)`}</span>
+                        <span>
+                          {isBattleLocked
+                            ? 'Unavailable During Battle'
+                            : equippedSlot
+                            ? 'Unequip to Sell'
+                            : `Sell Item (+${sellPrice} Gold)`}
+                        </span>
                       </button>
                     </div>
                   );
@@ -1368,15 +1465,21 @@ function ShopContent() {
                       {broken ? (
                         <button
                           onClick={() => handleSell(selectedRepairItem)}
-                          disabled={isActionBusy || Boolean(equippedSlot)}
+                          disabled={isActionBusy || isBattleLocked || Boolean(equippedSlot)}
                           className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
-                            isActionBusy || equippedSlot
+                            isActionBusy || isBattleLocked || equippedSlot
                               ? 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                               : 'bg-red-600 hover:bg-red-500 text-white shadow-md active:scale-98'
                           }`}
                         >
                           <Coins className="w-4 h-4" />
-                          <span>{equippedSlot ? 'Unequip to Sell' : `Sell for Scrap (+${scrapPrice} Gold)`}</span>
+                          <span>
+                            {isBattleLocked
+                              ? 'Unavailable During Battle'
+                              : equippedSlot
+                              ? 'Unequip to Sell'
+                              : `Sell for Scrap (+${scrapPrice} Gold)`}
+                          </span>
                         </button>
                       ) : isPristine ? (
                         <button
@@ -1389,15 +1492,21 @@ function ShopContent() {
                       ) : (
                         <button
                           onClick={() => handleRepair(selectedRepairItem)}
-                          disabled={isActionBusy || !canAfford}
+                          disabled={isActionBusy || isBattleLocked || !canAfford}
                           className={`w-full py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 ${
-                            !isActionBusy && canAfford
+                            !isActionBusy && !isBattleLocked && canAfford
                               ? 'bg-indigo-400 hover:bg-indigo-300 text-gray-950 shadow-md active:scale-98'
                               : 'bg-white/5 text-gray-500 border border-white/10 cursor-not-allowed'
                           }`}
                         >
                           <Wrench className="w-4 h-4" />
-                          <span>{canAfford ? `Repair to Full (${repairCost} Gold)` : 'Insufficient Gold for Repair'}</span>
+                          <span>
+                            {isBattleLocked
+                              ? 'Unavailable During Battle'
+                              : canAfford
+                              ? `Repair to Full (${repairCost} Gold)`
+                              : 'Insufficient Gold for Repair'}
+                          </span>
                         </button>
                       )}
                     </div>

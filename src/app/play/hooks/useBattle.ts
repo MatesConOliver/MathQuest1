@@ -11,8 +11,29 @@ import {
   InventoryItem,
 } from '@/types/game';
 import { getDoc, getDocServer, updateCharacterIfRunMatches, db } from '@/lib/firebase';
-import { normalizeRunId } from '@/lib/characterRun';
-import { arrayUnion, collection, getDocs as getFirebaseDocs, query, where, orderBy, increment } from 'firebase/firestore';
+import { isStaleRunError, normalizeRunId } from '@/lib/characterRun';
+import {
+  arrayUnion,
+  collection,
+  deleteField,
+  getDocs as getFirebaseDocs,
+  query,
+  where,
+  orderBy,
+  increment,
+  serverTimestamp,
+} from 'firebase/firestore';
+import {
+  BATTLE_LOCK_RENEW_INTERVAL_MS,
+  BATTLE_LOCK_VERIFY_ERROR_MSG,
+  buildAcquireBattleLockTransaction,
+  buildBattleResolutionTransaction,
+  buildReleaseBattleLockTransaction,
+  buildRenewBattleLockTransaction,
+  generateBattleId,
+  type AcquireBattleLockOutcome,
+  type BattleResolutionTxResult,
+} from '@/lib/battleLock';
 import { useAudio } from '@/context/AudioContext';
 import { getEncounterWaveConfigs } from '@/lib/encounterDisplay';
 import {
@@ -116,7 +137,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const audio = useAudio();
   const playSfx = useCallback((s: string) => audio?.playSfx(s), [audio]);
 
-  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error' | 'sync_error' | 'stale_run'>('lobby');
+  const [mode, setMode] = useState<'lobby' | 'intro' | 'battle' | 'win' | 'lose' | 'save_error' | 'sync_error' | 'stale_run' | 'ownership_lost'>('lobby');
   const [currentEncounter, setCurrentEncounter] = useState<EncounterDoc | null>(null);
   const [waves, setWaves] = useState<ResolvedBattleWave[]>([]);
   const [currentWaveIndex, setCurrentWaveIndex] = useState(0);
@@ -151,6 +172,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const escapeConfirmSeqRef = useRef(0);
   const pendingResolutionRef = useRef<PendingTerminalResolution | null>(null);
   const postWriteSyncInFlightRef = useRef(false);
+  const activeBattleLockRef = useRef<{
+    battleId: string;
+    runId: string | null;
+    encounterId: string;
+  } | null>(null);
+  const battleStartInFlightRef = useRef(false);
+  const lockRenewTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lockRenewInFlightRef = useRef(false);
   const pendingTimeoutPrefixRef = useRef<string | null>(null);
   const consumedPotionIdsRef = useRef<Set<string>>(new Set());
   const battleInventoryRef = useRef<InventoryItem[]>([]);
@@ -250,8 +279,24 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         clearTimeout(escapeRedirectTimerRef.current);
         escapeRedirectTimerRef.current = null;
       }
+      if (lockRenewTimerRef.current) {
+        clearInterval(lockRenewTimerRef.current);
+        lockRenewTimerRef.current = null;
+      }
     };
   }, []);
+
+  const stopLockRenewal = useCallback(() => {
+    if (lockRenewTimerRef.current) {
+      clearInterval(lockRenewTimerRef.current);
+      lockRenewTimerRef.current = null;
+    }
+  }, []);
+
+  const clearBattleOwnership = useCallback(() => {
+    stopLockRenewal();
+    activeBattleLockRef.current = null;
+  }, [stopLockRenewal]);
 
   const clearPendingSpecialFightTimer = useCallback(() => {
     if (specialFightTimeoutRef.current) {
@@ -276,6 +321,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       options?: {
         encounter?: EncounterDoc | null;
         inventory?: InventoryItem[];
+        equipment?: Character['equipment'];
         isPhase2?: boolean;
       }
     ) => {
@@ -286,9 +332,11 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           : battleInventoryRef.current.length > 0
           ? battleInventoryRef.current
           : character?.inventory || [];
+      const equipToUse =
+        options?.equipment !== undefined ? options.equipment : character?.equipment;
       const phase2Active = options?.isPhase2 !== undefined ? options.isPhase2 : isPhase2;
 
-      const timeMods = calculateEquipmentTimeModifiers(character?.equipment, invToUse, gameItems);
+      const timeMods = calculateEquipmentTimeModifiers(equipToUse, invToUse, gameItems);
       const effectiveTime = calculateEffectiveQuestionTime(
         question.timeLimit,
         enc?.timeMultiplier,
@@ -431,6 +479,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setPendingSaveOutcome(null);
       setSaveRetryFailed(false);
       setIsRetryingSave(false);
+      clearBattleOwnership();
       clearPendingSpecialFightTimer();
       resetBattleConsumedState();
       setIsResolvingBattle(false);
@@ -438,7 +487,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setIsBattleOver(true);
       setMode('win');
     },
-    [setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState]
+    [setCharacter, clearBattleOwnership, clearPendingSpecialFightTimer, resetBattleConsumedState]
   );
 
   const targetLocationId = useMemo(() => {
@@ -521,6 +570,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setIsSyncingCharacter(false);
     setSyncCharacterFailed(false);
     setPostWriteExpectedRunId(null);
+    clearBattleOwnership();
     clearPendingSpecialFightTimer();
     resetBattleConsumedState();
     setIsResolvingBattle(false);
@@ -530,7 +580,169 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setShowInventory(false);
     setFightAgainBlocked(false);
     setMode('stale_run');
-  }, [clearPendingSpecialFightTimer, resetBattleConsumedState, clearEscapeConfirm]);
+  }, [clearBattleOwnership, clearPendingSpecialFightTimer, resetBattleConsumedState, clearEscapeConfirm]);
+
+  const enterOwnershipLostMode = useCallback(() => {
+    pendingResolutionRef.current = null;
+    setPendingSaveOutcome(null);
+    setSaveRetryFailed(false);
+    setIsRetryingSave(false);
+    setPostWriteSyncOutcome(null);
+    setIsSyncingCharacter(false);
+    setSyncCharacterFailed(false);
+    setPostWriteExpectedRunId(null);
+    clearBattleOwnership();
+    clearPendingSpecialFightTimer();
+    resetBattleConsumedState();
+    setIsResolvingBattle(false);
+    setResolvingOutcome(null);
+    setIsBattleOver(true);
+    clearEscapeConfirm();
+    setShowInventory(false);
+    setFightAgainBlocked(false);
+    setMode('ownership_lost');
+
+    if (user) {
+      void getDocServer<Character>('characters', user.uid)
+        .then((fresh) => {
+          if (fresh) {
+            setCharacter(fresh);
+          }
+        })
+        .catch((err) => {
+          console.error('Error reloading character after battle ownership loss:', err);
+        });
+    }
+  }, [user, setCharacter, clearBattleOwnership, clearPendingSpecialFightTimer, resetBattleConsumedState, clearEscapeConfirm]);
+
+  const persistBattleResolutionAtomically = useCallback(
+    async (params: {
+      battleId: string;
+      expectedRunId: string | null;
+      outcome: BattleTerminalOutcome;
+      updates: Record<string, unknown>;
+    }): Promise<BattleResolutionTxResult> => {
+      if (!user) {
+        throw new Error('User session unavailable.');
+      }
+      const outcomeBox: { current: BattleResolutionTxResult | null } = { current: null };
+      const res = await updateCharacterIfRunMatches<BattleResolutionTxResult>(
+        user.uid,
+        params.expectedRunId,
+        (currentData) => {
+          const step = buildBattleResolutionTransaction(currentData, {
+            battleId: params.battleId,
+            expectedRunId: params.expectedRunId,
+            outcome: params.outcome,
+            updates: params.updates,
+            buildDeleteField: () => deleteField(),
+            serverTimestamp: () => serverTimestamp(),
+          });
+          outcomeBox.current = step.result;
+          return step.ok ? { data: step.data, result: step.result } : null;
+        }
+      );
+      if (res.result) {
+        return res.result;
+      }
+      if (outcomeBox.current) {
+        return outcomeBox.current;
+      }
+      return {
+        status: 'ownership_lost',
+        battleId: params.battleId,
+        activeLock: null,
+      };
+    },
+    [user]
+  );
+
+  const releaseBattleLockIfOwned = useCallback(
+    async (identity: { battleId: string; runId: string | null }) => {
+      if (!user) return;
+      try {
+        await updateCharacterIfRunMatches(user.uid, identity.runId, (currentData) => {
+          const step = buildReleaseBattleLockTransaction(currentData, {
+            battleId: identity.battleId,
+            expectedRunId: identity.runId,
+            buildDeleteField: () => deleteField(),
+          });
+          return step.ok ? { data: step.data, result: step.result } : null;
+        });
+      } catch (releaseErr) {
+        console.error('Error releasing battle lock after setup failure:', releaseErr);
+      }
+    },
+    [user]
+  );
+
+  const renewActiveBattleLock = useCallback(async () => {
+    const owned = activeBattleLockRef.current;
+    if (!user || !owned || lockRenewInFlightRef.current) return;
+    lockRenewInFlightRef.current = true;
+    try {
+      const outcomeBox: { current: 'renewed' | 'ownership_lost' | null } = { current: null };
+      const res = await updateCharacterIfRunMatches(user.uid, owned.runId, (currentData) => {
+        const step = buildRenewBattleLockTransaction(currentData, {
+          battleId: owned.battleId,
+          expectedRunId: owned.runId,
+          serverTimestamp: () => serverTimestamp(),
+        });
+        outcomeBox.current = step.ok ? 'renewed' : 'ownership_lost';
+        return step.ok ? { data: step.data, result: step.result } : null;
+      });
+      if (activeBattleLockRef.current?.battleId !== owned.battleId) {
+        return;
+      }
+      if (!res.applied && outcomeBox.current === 'ownership_lost') {
+        enterOwnershipLostMode();
+      }
+    } catch (renewErr) {
+      if (activeBattleLockRef.current?.battleId !== owned.battleId) {
+        return;
+      }
+      if (isStaleRunError(renewErr)) {
+        enterStaleRunMode();
+        return;
+      }
+      // Transient renewal failure: keep the active battle alive and retry on the next tick.
+      console.error('Battle lock renewal failed transiently:', renewErr);
+    } finally {
+      lockRenewInFlightRef.current = false;
+    }
+  }, [user, enterOwnershipLostMode, enterStaleRunMode]);
+
+  useEffect(() => {
+    const shouldRenew =
+      (mode === 'intro' || mode === 'battle' || mode === 'save_error') &&
+      activeBattleLockRef.current !== null;
+    if (!shouldRenew) {
+      stopLockRenewal();
+      return;
+    }
+
+    if (lockRenewTimerRef.current === null) {
+      lockRenewTimerRef.current = setInterval(() => {
+        void renewActiveBattleLock();
+      }, BATTLE_LOCK_RENEW_INTERVAL_MS);
+    }
+
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void renewActiveBattleLock();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+      stopLockRenewal();
+    };
+  }, [mode, renewActiveBattleLock, stopLockRenewal]);
 
   const recoverCharacterAfterCommittedWrite = useCallback(
     async (
@@ -671,9 +883,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     const sourceInventory =
       battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
+    const owned = activeBattleLockRef.current;
+    const resolutionCharacter =
+      owned ? { ...character, runId: owned.runId ?? undefined } : character;
+
     await runTerminalWinResolution({
       guard: resolutionGuardRef.current,
-      character,
+      character: resolutionCharacter,
       encounter: encounterWithId,
       primaryFoe: waves[0]?.foe || foe,
       gameItems,
@@ -683,12 +899,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           ? Array.from(consumedPotionIdsRef.current)
           : consumedPotionInstanceIds,
       playerHp,
+      battleId: owned?.battleId,
       buildIncrement: (v) => increment(v),
       buildArrayUnion: (v) => arrayUnion(v),
       preservePendingOnFailure: true,
       persist: async (updates, expectedRunId) => {
         await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
       },
+      persistWithLock: owned ? persistBattleResolutionAtomically : undefined,
       onBeforePersist: (payload) => {
         setIsResolvingBattle(true);
         setResolvingOutcome('win');
@@ -701,6 +919,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onCommitted: (payload) => {
         finalizeCommittedWin(payload, encounterId, payload.queuedStoryFlag);
+      },
+      onAlreadyResolved: (payload) => {
+        clearBattleOwnership();
+        void recoverCharacterAfterCommittedWrite('win', {
+          winPayload: payload,
+          expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
+        });
+      },
+      onOwnershipLost: () => {
+        enterOwnershipLostMode();
       },
       onSaveFailed: (error, pending) => {
         console.error('Error updating character on win:', error);
@@ -719,9 +947,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onLocalError: (error, payload) => {
         console.error('Post-write local error on win:', error);
+        clearBattleOwnership();
         void recoverCharacterAfterCommittedWrite('win', {
           winPayload: payload,
-          expectedRunId: normalizeRunId(character.runId),
+          expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
         });
       },
     });
@@ -735,9 +964,12 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     playerHp,
     consumedPotionInstanceIds,
     battleInventory,
+    persistBattleResolutionAtomically,
     finalizeCommittedWin,
+    clearBattleOwnership,
     clearEscapeConfirm,
     enterStaleRunMode,
+    enterOwnershipLostMode,
     recoverCharacterAfterCommittedWrite,
   ]);
 
@@ -768,6 +1000,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setPendingSaveOutcome(null);
       setSaveRetryFailed(false);
       setIsRetryingSave(false);
+      clearBattleOwnership();
       clearPendingSpecialFightTimer();
       resetBattleConsumedState();
       setIsResolvingBattle(false);
@@ -778,7 +1011,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setIsBattleOver(true);
       setMode('lose');
     },
-    [setCharacter, clearPendingSpecialFightTimer, resetBattleConsumedState, router]
+    [setCharacter, clearBattleOwnership, clearPendingSpecialFightTimer, resetBattleConsumedState, router]
   );
 
   const handleLoss = useCallback(
@@ -789,9 +1022,13 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       const sourceInventory =
         battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
+      const owned = activeBattleLockRef.current;
+      const resolutionCharacter =
+        owned ? { ...character, runId: owned.runId ?? undefined } : character;
+
       await runTerminalLossResolution({
         guard: resolutionGuardRef.current,
-        character,
+        character: resolutionCharacter,
         battleInventory: sourceInventory,
         consumedPotionInstanceIds:
           consumedPotionIdsRef.current.size > 0
@@ -799,17 +1036,29 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             : consumedPotionInstanceIds,
         restoredHp: battleStats.maxHp,
         reason,
+        battleId: owned?.battleId,
         buildIncrement: (v) => increment(v),
         preservePendingOnFailure: true,
         persist: async (updates, expectedRunId) => {
           await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
         },
+        persistWithLock: owned ? persistBattleResolutionAtomically : undefined,
         onBeforePersist: () => {
           setIsResolvingBattle(true);
           setResolvingOutcome('loss');
         },
         onCommitted: (payload) => {
           finalizeCommittedLoss(payload);
+        },
+        onAlreadyResolved: (payload) => {
+          clearBattleOwnership();
+          void recoverCharacterAfterCommittedWrite('loss', {
+            lossReason: payload.finalReason,
+            expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
+          });
+        },
+        onOwnershipLost: () => {
+          enterOwnershipLostMode();
         },
         onSaveFailed: (error, pending) => {
           console.error('Error updating character on loss: ', error);
@@ -828,9 +1077,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         },
         onLocalError: (error, payload) => {
           console.error('Post-write local error on loss:', error);
+          clearBattleOwnership();
           void recoverCharacterAfterCommittedWrite('loss', {
             lossReason: payload.finalReason,
-            expectedRunId: normalizeRunId(character.runId),
+            expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
           });
         },
       });
@@ -841,9 +1091,12 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       battleStats,
       consumedPotionInstanceIds,
       battleInventory,
+      persistBattleResolutionAtomically,
       finalizeCommittedLoss,
+      clearBattleOwnership,
       clearEscapeConfirm,
       enterStaleRunMode,
+      enterOwnershipLostMode,
       recoverCharacterAfterCommittedWrite,
     ]
   );
@@ -858,6 +1111,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       persist: async (updates, expectedRunId) => {
         await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
       },
+      persistWithLock: pending.battleId ? persistBattleResolutionAtomically : undefined,
       onBeforePersist: () => {
         setIsRetryingSave(true);
         setSaveRetryFailed(false);
@@ -875,6 +1129,23 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           finalizeCommittedLoss(committedPending.payload);
         }
       },
+      onAlreadyResolved: (resolvedPending) => {
+        clearBattleOwnership();
+        if (resolvedPending.outcome === 'win') {
+          void recoverCharacterAfterCommittedWrite('win', {
+            winPayload: resolvedPending.payload,
+            expectedRunId: resolvedPending.expectedRunId,
+          });
+        } else {
+          void recoverCharacterAfterCommittedWrite('loss', {
+            lossReason: resolvedPending.payload.finalReason,
+            expectedRunId: resolvedPending.expectedRunId,
+          });
+        }
+      },
+      onOwnershipLost: () => {
+        enterOwnershipLostMode();
+      },
       onError: (error) => {
         console.error('Retry save failed:', error);
         setIsRetryingSave(false);
@@ -887,6 +1158,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onLocalError: (error, committedPending) => {
         console.error('Post-write local error during retry:', error);
+        clearBattleOwnership();
         if (committedPending.outcome === 'win') {
           void recoverCharacterAfterCommittedWrite('win', {
             winPayload: committedPending.payload,
@@ -900,7 +1172,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         }
       },
     });
-  }, [user, finalizeCommittedWin, finalizeCommittedLoss, enterStaleRunMode, recoverCharacterAfterCommittedWrite]);
+  }, [
+    user,
+    persistBattleResolutionAtomically,
+    finalizeCommittedWin,
+    finalizeCommittedLoss,
+    clearBattleOwnership,
+    enterStaleRunMode,
+    enterOwnershipLostMode,
+    recoverCharacterAfterCommittedWrite,
+  ]);
 
   // Draws a new random question from the eligible starter pool for the target wave.
   // If it belongs to a group, fetches and queues up the rest of that group's parts in order.
@@ -1203,14 +1484,24 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
   const handleStartEncounter = useCallback(
     (encounter: EncounterDoc) => {
-      if (mode === 'sync_error' || mode === 'save_error') {
+      if (
+        mode === 'sync_error' ||
+        mode === 'save_error' ||
+        mode === 'stale_run' ||
+        mode === 'ownership_lost' ||
+        battleStartInFlightRef.current
+      ) {
         return;
       }
-      if (!character || character.hp <= 0) {
+      if (!user || !character) {
+        return;
+      }
+      if (character.hp <= 0) {
         setMsg('You must heal before starting a new battle!');
         return;
       }
 
+      battleStartInFlightRef.current = true;
       setIsBattleOver(false);
 
       const setupBattle = async (enc: EncounterDoc) => {
@@ -1321,86 +1612,156 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             }
           }
 
-          const startingInventory = character?.inventory || [];
-          battleInventoryRef.current = startingInventory;
-          setBattleInventory(startingInventory);
-          clearPendingSpecialFightTimer();
-          resetBattleConsumedState();
-          // Start a fresh resolution session for this new battle/retry so prior
-          // completed or late-resolving operations cannot collide with it.
-          resolutionGuardRef.current.startNewBattle();
-          pendingResolutionRef.current = null;
-          escapeConfirmRef.current = null;
-          setActiveEscapeConfirm(null);
-          pendingTimeoutPrefixRef.current = null;
-          setShowEscapeConfirm(false);
-          setPendingSaveOutcome(null);
-          setIsRetryingSave(false);
-          setSaveRetryFailed(false);
-          setPostWriteSyncOutcome(null);
-          setIsSyncingCharacter(false);
-          setSyncCharacterFailed(false);
-          setPostWriteLossReason('');
-          setPostWriteEscapeSessionId(null);
-          setIsQuestionResolved(false);
-          setIsResolvingBattle(false);
-          setResolvingOutcome(null);
-          setIsEscaping(false);
-          setFightAgainBlocked(false);
-
-          const startingEffectiveMaxHp = calculateEffectiveBattleStats(
-            character,
-            startingInventory,
-            gameItems
-          ).maxHp;
-
-          setWaves(resolvedWaves);
-          setCurrentWaveIndex(0);
-          setFoe(resolvedWaves[0].foe);
-          setQuestions(questionData);
-          setCurrentEncounter(enc);
-          setFoeHp(resolvedWaves[0].foe.maxHp);
-          if (character) {
-            setPlayerHp(clampHpToEffectiveMax(character.hp, startingEffectiveMaxHp));
+          const encounterId = enc.id || '';
+          if (!encounterId) {
+            setMsg('Encounter is missing an identifier.');
+            setMode('lobby');
+            return;
           }
 
-          setCurrentQIndex(0);
-          setQuestionQueue(starterQueue);
-          const initialUsed = starter.id ? [starter.id] : [];
-          usedQuestionIdsRef.current = initialUsed;
-          setUsedQuestionIds(initialUsed);
-          setShowSubquestionMenu(false);
-          setIsPaused(false);
-          setSelectedChoice(null);
-          setCombatEffect(null);
-          setSpecialFightActive(false);
-          setSpecialFightTriggered(false);
-          setActiveSpecialFightId(null);
-          setIsPhase2(false);
-          beginQuestion(starter, {
-            encounter: enc,
-            inventory: startingInventory,
-            isPhase2: false,
-          });
-          setLevelUpData(null);
-          setLootDrops([]);
-          setSkillGains(null);
-          setEarnedPkmReward(null);
-          setMode('intro');
+          const battleId = generateBattleId();
+          const expectedRunId = normalizeRunId(character.runId);
+          const acquireBox: { current: AcquireBattleLockOutcome | null } = { current: null };
+
+          let acquireRes;
+          try {
+            acquireRes = await updateCharacterIfRunMatches<
+              Extract<AcquireBattleLockOutcome, { ok: true }>['result']
+            >(user.uid, expectedRunId, (currentData) => {
+              const step = buildAcquireBattleLockTransaction(currentData, {
+                battleId,
+                encounterId,
+                expectedRunId,
+                serverTimestamp: () => serverTimestamp(),
+                nowMs: Date.now(),
+              });
+              acquireBox.current = step;
+              return step.ok ? { data: step.data, result: step.result } : null;
+            });
+          } catch (lockErr) {
+            if (isStaleRunError(lockErr)) {
+              enterStaleRunMode();
+              return;
+            }
+            console.error('Error acquiring battle lock:', lockErr);
+            setMsg(BATTLE_LOCK_VERIFY_ERROR_MSG);
+            setMode('lobby');
+            return;
+          }
+
+          if (!acquireRes.applied || !acquireRes.result) {
+            const rejected =
+              acquireBox.current && !acquireBox.current.ok ? acquireBox.current : null;
+            setMsg(rejected?.message || BATTLE_LOCK_VERIFY_ERROR_MSG);
+            setMode('lobby');
+            return;
+          }
+
+          const acquired = acquireRes.result;
+          activeBattleLockRef.current = {
+            battleId: acquired.battleId,
+            runId: acquired.runId,
+            encounterId: acquired.encounterId,
+          };
+
+          let enteredIntro = false;
+          try {
+            // Strictly use the authoritative character snapshot read inside the lock transaction.
+            const authoritativeChar = acquired.characterSnapshot;
+            const startingInventory = authoritativeChar.inventory || [];
+            setCharacter(authoritativeChar);
+            battleInventoryRef.current = startingInventory;
+            setBattleInventory(startingInventory);
+            clearPendingSpecialFightTimer();
+            resetBattleConsumedState();
+            // Start a fresh resolution session for this new battle/retry so prior
+            // completed or late-resolving operations cannot collide with it.
+            resolutionGuardRef.current.startNewBattle();
+            pendingResolutionRef.current = null;
+            escapeConfirmRef.current = null;
+            setActiveEscapeConfirm(null);
+            pendingTimeoutPrefixRef.current = null;
+            setShowEscapeConfirm(false);
+            setPendingSaveOutcome(null);
+            setIsRetryingSave(false);
+            setSaveRetryFailed(false);
+            setPostWriteSyncOutcome(null);
+            setIsSyncingCharacter(false);
+            setSyncCharacterFailed(false);
+            setPostWriteLossReason('');
+            setPostWriteEscapeSessionId(null);
+            setIsQuestionResolved(false);
+            setIsResolvingBattle(false);
+            setResolvingOutcome(null);
+            setIsEscaping(false);
+            setFightAgainBlocked(false);
+
+            const startingEffectiveMaxHp = calculateEffectiveBattleStats(
+              authoritativeChar,
+              startingInventory,
+              gameItems
+            ).maxHp;
+
+            setWaves(resolvedWaves);
+            setCurrentWaveIndex(0);
+            setFoe(resolvedWaves[0].foe);
+            setQuestions(questionData);
+            setCurrentEncounter(enc);
+            setFoeHp(resolvedWaves[0].foe.maxHp);
+            setPlayerHp(clampHpToEffectiveMax(authoritativeChar.hp, startingEffectiveMaxHp));
+
+            setCurrentQIndex(0);
+            setQuestionQueue(starterQueue);
+            const initialUsed = starter.id ? [starter.id] : [];
+            usedQuestionIdsRef.current = initialUsed;
+            setUsedQuestionIds(initialUsed);
+            setShowSubquestionMenu(false);
+            setIsPaused(false);
+            setSelectedChoice(null);
+            setCombatEffect(null);
+            setSpecialFightActive(false);
+            setSpecialFightTriggered(false);
+            setActiveSpecialFightId(null);
+            setIsPhase2(false);
+            beginQuestion(starter, {
+              encounter: enc,
+              inventory: startingInventory,
+              equipment: authoritativeChar.equipment,
+              isPhase2: false,
+            });
+            setLevelUpData(null);
+            setLootDrops([]);
+            setSkillGains(null);
+            setEarnedPkmReward(null);
+            setMode('intro');
+            enteredIntro = true;
+          } catch (postAcquireError) {
+            if (!enteredIntro) {
+              activeBattleLockRef.current = null;
+              await releaseBattleLockIfOwned({
+                battleId: acquired.battleId,
+                runId: acquired.runId,
+              });
+            }
+            throw postAcquireError;
+          }
         } catch (error) {
           console.error('Error setting up battle:', error);
           setMsg('An error occurred preparing for battle.');
           setMode('lobby');
         } finally {
+          battleStartInFlightRef.current = false;
           setIsLoading(false);
         }
       };
 
-      setupBattle(encounter);
+      void setupBattle(encounter);
     },
     [
       mode,
+      user,
       character,
+      setCharacter,
       gameItems,
       fetchGroupQuestions,
       foes,
@@ -1408,6 +1769,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       beginQuestion,
       clearPendingSpecialFightTimer,
       resetBattleConsumedState,
+      enterStaleRunMode,
+      releaseBattleLockIfOwned,
     ]
   );
 
@@ -1524,6 +1887,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       mode === 'intro' ||
       mode === 'save_error' ||
       mode === 'sync_error' ||
+      mode === 'stale_run' ||
+      mode === 'ownership_lost' ||
+      battleStartInFlightRef.current ||
       pendingResolutionRef.current !== null
     ) {
       return;
@@ -1623,7 +1989,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   const skipQuestion = () => handleAnswer(-2);
 
   const handleFightAgain = () => {
-    if (mode === 'sync_error' || mode === 'save_error' || mode === 'stale_run' || fightAgainBlocked) return;
+    if (
+      mode === 'sync_error' ||
+      mode === 'save_error' ||
+      mode === 'stale_run' ||
+      mode === 'ownership_lost' ||
+      fightAgainBlocked ||
+      battleStartInFlightRef.current
+    ) {
+      return;
+    }
     if (currentEncounter) {
       handleStartEncounter(currentEncounter);
     }
@@ -1646,15 +2021,20 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     const sourceInventory =
       battleInventoryRef.current.length > 0 ? battleInventoryRef.current : battleInventory;
 
+    const owned = activeBattleLockRef.current;
+    const resolutionCharacter =
+      owned ? { ...character, runId: owned.runId ?? undefined } : character;
+
     const result = await runTerminalEscapeResolution({
       guard: resolutionGuardRef.current,
-      character,
+      character: resolutionCharacter,
       battleInventory: sourceInventory,
       consumedPotionInstanceIds:
         consumedPotionIdsRef.current.size > 0
           ? Array.from(consumedPotionIdsRef.current)
           : consumedPotionInstanceIds,
       playerHp,
+      battleId: owned?.battleId,
       validation: {
         guard: resolutionGuardRef.current,
         confirmContext: boundConfirmContext,
@@ -1668,6 +2048,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       persist: async (updates, expectedRunId) => {
         await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
       },
+      persistWithLock: owned ? persistBattleResolutionAtomically : undefined,
       onBeforePersist: (_payload, validation) => {
         const paused = pauseQuestionTimer(
           validation ? validation.timerState : timerStateRef.current,
@@ -1688,6 +2069,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             ? { ...prev, hp: payload.playerHp, inventory: payload.finalInventory }
             : null
         );
+        clearBattleOwnership();
         clearPendingSpecialFightTimer();
         resetBattleConsumedState();
         setIsResolvingBattle(false);
@@ -1703,6 +2085,16 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           const dest = buildReturnMapUrl();
           router.push(dest);
         }, 2000);
+      },
+      onAlreadyResolved: (_payload, sessionId) => {
+        clearBattleOwnership();
+        void recoverCharacterAfterCommittedWrite('escape', {
+          escapeSessionId: sessionId,
+          expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
+        });
+      },
+      onOwnershipLost: () => {
+        enterOwnershipLostMode();
       },
       onError: (error) => {
         console.error('Error saving escape:', error);
@@ -1728,9 +2120,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       },
       onLocalError: (error, _payload, sessionId) => {
         console.error('Post-write local error during escape:', error);
+        clearBattleOwnership();
         void recoverCharacterAfterCommittedWrite('escape', {
           escapeSessionId: sessionId,
-          expectedRunId: normalizeRunId(character.runId),
+          expectedRunId: owned ? owned.runId : normalizeRunId(character.runId),
         });
       },
     });

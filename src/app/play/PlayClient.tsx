@@ -215,6 +215,17 @@ export default function PlayClient() {
           onReturnToMap={battle.handleReturnToMap}
         />
       );
+    case 'ownership_lost':
+      return (
+        <SaveRecoveryScreen
+          variant="ownership_lost"
+          outcome={battle.pendingSaveOutcome || battle.postWriteSyncOutcome || 'win'}
+          isRetrying={false}
+          retryFailed={false}
+          onRetry={battle.handleReturnToMap}
+          onReturnToMap={battle.handleReturnToMap}
+        />
+      );
     default:
       return (
         <Lobby

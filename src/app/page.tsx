@@ -9,7 +9,7 @@ import {
   STALE_RUN_ACTION_MSG,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
-import { doc, arrayUnion, onSnapshot, Unsubscribe } from "firebase/firestore";
+import { doc, arrayUnion, deleteField, onSnapshot, Unsubscribe } from "firebase/firestore";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Settings, Moon, Sun, Lock, Unlock, Check, ShieldAlert } from "lucide-react";
@@ -17,7 +17,8 @@ import { StoryPlayer } from "@/components/StoryPlayer";
 import { LoadingScreen } from "@/components/LoadingScreen";
 import { GameIcon } from "@/components/GameIcon";
 import { Character, StoryEvent } from "@/types/game";
-import { recalculateAllPkmCodes, ensureAchievementLogItem, isValidPkmId, getMissingLevelMilestoneAchievements } from "@/lib/pkm";
+import { isValidPkmId } from "@/lib/pkm";
+import { buildSavePkmIdTransaction, type TxBuildOutcome } from "@/lib/shopTransactions";
 import {
   hasPendingProgression,
   isSameStoryOrigin,
@@ -402,25 +403,31 @@ export default function HomePage() {
     setIsSavingPkmId(true);
     setSettingsMsg("");
     try {
-      const oldAchievements = character.pkmAchievements || {};
-      const recalculatedAchievements = recalculateAllPkmCodes(oldAchievements, cleanId);
-      const missingMilestones = getMissingLevelMilestoneAchievements(
-        character.level || 1,
-        cleanId,
-        recalculatedAchievements
-      );
-      const updatedAchievements = {
-        ...recalculatedAchievements,
-        ...missingMilestones,
-      };
-      const updatedInventory = ensureAchievementLogItem(character.inventory || []);
-
       const expectedRunId = normalizeRunId(character.runId);
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, {
-        pkmStudentId: cleanId,
-        pkmAchievements: updatedAchievements,
-        inventory: updatedInventory,
+      const outcomeBox: {
+        current: TxBuildOutcome<
+          ReturnType<typeof buildSavePkmIdTransaction> extends infer U
+            ? U extends { ok: true; result: infer R }
+              ? R
+              : never
+            : never
+        > | null;
+      } = { current: null };
+
+      const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
+        const step = buildSavePkmIdTransaction(currentData, {
+          pkmStudentId: cleanId,
+          battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
+        });
+        outcomeBox.current = step;
+        return step.ok ? { data: step.data, result: step.result } : null;
       });
+
+      if (!res.applied || !res.result) {
+        const rejected = outcomeBox.current && !outcomeBox.current.ok ? outcomeBox.current : null;
+        setSettingsMsg(rejected?.message || "❌ Failed to save. Please try again.");
+        return;
+      }
 
       setSettingsMsg("✅ Pokemáticos Public ID saved! All past codes have been synchronized.");
       setTimeout(() => {

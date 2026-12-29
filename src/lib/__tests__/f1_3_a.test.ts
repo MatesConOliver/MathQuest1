@@ -1657,15 +1657,16 @@ test('C47', 'PlayClient wires mode === "sync_error" to SaveRecoveryScreen varian
 });
 
 test('C48', 'useBattle prevents starting a new battle or auto-starting from URL while in sync_error', () => {
-  assert.ok(useBattleSrc.includes("if (mode === 'sync_error' || mode === 'save_error')"));
   assert.ok(useBattleSrc.includes("mode === 'sync_error' ||"));
+  assert.ok(useBattleSrc.includes("mode === 'save_error' ||"));
+  assert.ok(useBattleSrc.includes("mode === 'ownership_lost' ||"));
   assert.ok(useBattleSrc.includes("mode === 'lobby' || mode === 'win' || mode === 'lose'"));
 });
 
-test('C49', 'useBattle routes all five onLocalError handlers through recoverCharacterAfterCommittedWrite', () => {
+test('C49', 'useBattle routes all onLocalError and onAlreadyResolved handlers through recoverCharacterAfterCommittedWrite', () => {
   const matches = useBattleSrc.match(/recoverCharacterAfterCommittedWrite\(/g) || [];
-  // 5 call sites: initial win, initial loss, retry win, retry loss, escape
-  assert.equal(matches.length, 5);
+  // 10 call sites: 5 onLocalError + 5 onAlreadyResolved (initial win, initial loss, retry win, retry loss, escape)
+  assert.equal(matches.length, 10);
 });
 
 test('C50', 'handleRetryCharacterSync never invokes updateDoc or recalculates rewards', () => {

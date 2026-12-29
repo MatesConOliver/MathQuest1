@@ -99,6 +99,23 @@ export interface Character {
   pkmStudentId?: string; // Pokemáticos Public Identifier
   pkmAchievements?: Record<string, PkmAchievementEntry>; // Saved achievement codes keyed by activityId
   runId?: string; // Server-managed character generation ID for safe New Game isolation
+  activeBattleLock?: ActiveBattleLock | null; // Optional temporary ownership lock during active battle
+  lastResolvedBattle?: LastResolvedBattleMarker | null; // Bounded idempotency marker for last committed battle
+}
+
+export interface ActiveBattleLock {
+  battleId: string;
+  runId: string | null;
+  encounterId: string;
+  acquiredAt: any;
+  renewedAt: any;
+}
+
+export interface LastResolvedBattleMarker {
+  battleId: string;
+  runId: string | null;
+  outcome: 'win' | 'loss' | 'escape';
+  resolvedAt: any;
 }
 
 export interface Monster {

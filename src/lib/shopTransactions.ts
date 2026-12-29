@@ -22,7 +22,12 @@ import {
   ACHIEVEMENT_LOG_ITEM_ID,
   ensureAchievementLogItem,
   getMissingLevelMilestoneAchievements,
+  recalculateAllPkmCodes,
 } from './pkm';
+import {
+  BattleLockCheckContext,
+  checkBattleLockForExternalOp,
+} from './battleLock';
 
 export const PENDING_PROGRESSION_SHOP_MSG =
   'New progress is waiting on the World Map. Return to the map to continue before trading.';
@@ -30,6 +35,7 @@ export const PENDING_PROGRESSION_SHOP_MSG =
 export type EquipmentSlotKey = keyof NonNullable<Character['equipment']>;
 
 export type ShopTxRejectionReason =
+  | 'battle_in_progress'
   | 'pending_progression'
   | 'policy_blocked'
   | 'insufficient_gold'
@@ -43,6 +49,7 @@ export type ShopTxRejectionReason =
   | 'insufficient_hp'
   | 'combat_only'
   | 'full_hp'
+  | 'invalid_pkm_id'
   | 'no_changes';
 
 export type TxBuildOutcome<TResult> =
@@ -113,9 +120,17 @@ export interface BuyItemTxResult {
 
 export function buildBuyItemTransaction(
   currentData: Record<string, unknown>,
-  params: { item: GameItem; newItem: InventoryItem }
+  params: { item: GameItem; newItem: InventoryItem; battleLock?: BattleLockCheckContext }
 ): TxBuildOutcome<BuyItemTxResult> {
-  const { item, newItem } = params;
+  const { item, newItem, battleLock } = params;
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
   if (hasPendingProgression(currentData as unknown as Character)) {
     return {
       ok: false,
@@ -152,6 +167,7 @@ export function buildBuyItemTransaction(
     data: {
       gold: newGold,
       inventory: newInventory,
+      ...lockCheck.cleanupFields,
     },
     result: {
       newGold,
@@ -178,6 +194,7 @@ export function buildSellItemTransaction(
     gameItems: Record<string, GameItem>;
     checkPendingProgression?: boolean;
     requireDefinition?: boolean;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<SellItemTxResult> {
   const {
@@ -185,7 +202,17 @@ export function buildSellItemTransaction(
     gameItems,
     checkPendingProgression = false,
     requireDefinition = false,
+    battleLock,
   } = params;
+
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
 
   if (checkPendingProgression && hasPendingProgression(currentData as unknown as Character)) {
     return {
@@ -235,6 +262,7 @@ export function buildSellItemTransaction(
     data: {
       gold: newGold,
       inventory: newInventory,
+      ...lockCheck.cleanupFields,
     },
     result: {
       newGold,
@@ -261,9 +289,19 @@ export function buildRepairItemTransaction(
     instanceId: string;
     gameItems: Record<string, GameItem>;
     checkPendingProgression?: boolean;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<RepairItemTxResult> {
-  const { instanceId, gameItems, checkPendingProgression = false } = params;
+  const { instanceId, gameItems, checkPendingProgression = false, battleLock } = params;
+
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
 
   if (checkPendingProgression && hasPendingProgression(currentData as unknown as Character)) {
     return {
@@ -346,6 +384,7 @@ export function buildRepairItemTransaction(
     data: {
       gold: newGold,
       inventory: newInventory,
+      ...lockCheck.cleanupFields,
     },
     result: {
       newGold,
@@ -380,9 +419,19 @@ export function buildEquipItemTransaction(
   params: {
     instanceId: string;
     gameItems: Record<string, GameItem>;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<EquipItemTxResult> {
-  const { instanceId, gameItems } = params;
+  const { instanceId, gameItems, battleLock } = params;
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
   const currentInventory = readInventory(currentData);
   const target = currentInventory.find((i) => i.instanceId === instanceId);
   if (!target) {
@@ -442,6 +491,7 @@ export function buildEquipItemTransaction(
     data: {
       [`equipment.${slot}`]: target.instanceId,
       hp: hpResult.proposedHp,
+      ...lockCheck.cleanupFields,
     },
     result: {
       slot,
@@ -463,9 +513,19 @@ export function buildUnequipItemTransaction(
   params: {
     slot: EquipmentSlotKey;
     gameItems: Record<string, GameItem>;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<UnequipItemTxResult> {
-  const { slot, gameItems } = params;
+  const { slot, gameItems, battleLock } = params;
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
   const currentInventory = readInventory(currentData);
   const currentEquipment = readEquipment(currentData);
   if (!currentEquipment[slot]) {
@@ -498,6 +558,7 @@ export function buildUnequipItemTransaction(
     data: {
       [`equipment.${slot}`]: null,
       hp: hpResult.proposedHp,
+      ...lockCheck.cleanupFields,
     },
     result: {
       slot,
@@ -520,9 +581,19 @@ export function buildConsumePotionTransaction(
   params: {
     instanceId: string;
     gameItems: Record<string, GameItem>;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<ConsumePotionTxResult> {
-  const { instanceId, gameItems } = params;
+  const { instanceId, gameItems, battleLock } = params;
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
   const currentInventory = readInventory(currentData);
   const target = currentInventory.find((i) => i.instanceId === instanceId);
   if (!target) {
@@ -579,6 +650,7 @@ export function buildConsumePotionTransaction(
     data: {
       hp: newHp,
       inventory: newInventory,
+      ...lockCheck.cleanupFields,
     },
     result: {
       newHp,
@@ -604,9 +676,19 @@ export function buildConsumeGiftTransaction(
     instanceId?: string;
     itemId: string;
     gameItems: Record<string, GameItem>;
+    battleLock?: BattleLockCheckContext;
   }
 ): TxBuildOutcome<ConsumeGiftTxResult> {
-  const { instanceId, itemId, gameItems } = params;
+  const { instanceId, itemId, gameItems, battleLock } = params;
+  const lockCheck = checkBattleLockForExternalOp(currentData, battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
   const currentInventory = readInventory(currentData);
   const targetIdx = currentInventory.findIndex((i) =>
     instanceId ? i.instanceId === instanceId : i.itemId === itemId
@@ -632,6 +714,7 @@ export function buildConsumeGiftTransaction(
     data: {
       ...(goldAmt > 0 ? { gold: newGold } : {}),
       inventory: newInventory,
+      ...lockCheck.cleanupFields,
     },
     result: {
       newGold,
@@ -649,8 +732,18 @@ export interface AchievementLogSyncTxResult {
 }
 
 export function buildAchievementLogSyncTransaction(
-  currentData: Record<string, unknown>
+  currentData: Record<string, unknown>,
+  params?: { battleLock?: BattleLockCheckContext }
 ): TxBuildOutcome<AchievementLogSyncTxResult> {
+  const lockCheck = checkBattleLockForExternalOp(currentData, params?.battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
   const charData = currentData as Partial<Character>;
   const existingAchievements = charData.pkmAchievements || {};
   const hasPkmContext =
@@ -674,7 +767,9 @@ export function buildAchievementLogSyncTransaction(
     return { ok: false, reason: 'no_changes', message: '' };
   }
 
-  const data: Record<string, unknown> = {};
+  const data: Record<string, unknown> = {
+    ...lockCheck.cleanupFields,
+  };
   let newInventory: InventoryItem[] | undefined;
   if (!hasLog) {
     newInventory = ensureAchievementLogItem(currentInventory);
@@ -692,6 +787,72 @@ export function buildAchievementLogSyncTransaction(
     result: {
       newInventory,
       missingMilestones,
+    },
+  };
+}
+
+export interface SavePkmIdTxResult {
+  pkmStudentId: string;
+  pkmAchievements: Record<string, PkmAchievementEntry>;
+  newInventory: InventoryItem[];
+}
+
+/**
+ * Authoritatively updates a character's Pokemáticos Public ID, recalculates all saved
+ * codes from the live transaction snapshot, and ensures the Achievement Log item is
+ * present without overwriting concurrent inventory changes or bypassing an active battle lock.
+ */
+export function buildSavePkmIdTransaction(
+  currentData: Record<string, unknown>,
+  params: {
+    pkmStudentId: string;
+    battleLock?: BattleLockCheckContext;
+  }
+): TxBuildOutcome<SavePkmIdTxResult> {
+  const cleanId = typeof params.pkmStudentId === 'string' ? params.pkmStudentId.trim() : '';
+  if (!cleanId) {
+    return {
+      ok: false,
+      reason: 'invalid_pkm_id',
+      message: 'Please enter a valid Pokemáticos Public ID.',
+    };
+  }
+
+  const lockCheck = checkBattleLockForExternalOp(currentData, params.battleLock);
+  if (!lockCheck.allowed) {
+    return {
+      ok: false,
+      reason: 'battle_in_progress',
+      message: lockCheck.message,
+    };
+  }
+
+  const charData = currentData as Partial<Character>;
+  const oldAchievements = charData.pkmAchievements || {};
+  const recalculatedAchievements = recalculateAllPkmCodes(oldAchievements, cleanId);
+  const missingMilestones = getMissingLevelMilestoneAchievements(
+    charData.level || 1,
+    cleanId,
+    recalculatedAchievements
+  );
+  const updatedAchievements: Record<string, PkmAchievementEntry> = {
+    ...recalculatedAchievements,
+    ...missingMilestones,
+  };
+  const updatedInventory = ensureAchievementLogItem(readInventory(currentData));
+
+  return {
+    ok: true,
+    data: {
+      pkmStudentId: cleanId,
+      pkmAchievements: updatedAchievements,
+      inventory: updatedInventory,
+      ...lockCheck.cleanupFields,
+    },
+    result: {
+      pkmStudentId: cleanId,
+      pkmAchievements: updatedAchievements,
+      newInventory: updatedInventory,
     },
   };
 }

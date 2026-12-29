@@ -1,0 +1,975 @@
+FASE F1.3-B-R5 — Protección transaccional del inventario durante combates y recuperación de bloqueos abandonados
+
+Proyecto: MathQuest — Dungeons and Papers.
+
+Trabaja sobre el estado actual del proyecto, que ya incluye F1.3-B-R4.1.
+
+Esta fase aborda exclusivamente la incidencia de sobrescritura del inventario entre pestañas durante los combates, identificada en el apartado 23 del informe F1.3-B-R4 y reproducida posteriormente mediante una auditoría independiente.
+
+No iniciar F1.4.
+No realizar refactorizaciones generales.
+No introducir nuevas mecánicas de juego.
+
+Antes de modificar código, lee íntegramente este prompt y analiza las rutas reales de inicio, resolución, persistencia y recuperación de combates.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+1. PROBLEMA CONFIRMADO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Actualmente, el inventario utilizado durante un combate procede del estado inicial del personaje y evoluciona localmente durante la batalla.
+
+Al finalizar, las siguientes funciones pueden escribir el inventario completo construido desde ese estado:
+
+- runTerminalWinResolution
+- runTerminalLossResolution
+- runTerminalEscapeResolution
+- retryPendingResolution
+
+Archivo principal:
+
+src/lib/battleResolution.ts
+
+También deben revisarse sus consumidores, especialmente:
+
+src/app/play/hooks/useBattle.ts
+
+Esto permite el siguiente escenario:
+
+1. El jugador inicia un combate en la pestaña A.
+2. El personaje dispone de una armadura y tres pociones.
+3. En la pestaña B, el jugador vende la armadura.
+4. En la pestaña B, compra una nueva poción.
+5. En la pestaña A, termina el combate.
+6. La resolución escribe el inventario construido desde el estado anterior.
+7. Puede desaparecer la poción comprada y reaparecer la armadura vendida.
+
+El problema se ha reproducido independientemente en:
+
+- Victoria.
+- Derrota.
+- Retirada.
+- Reintento de guardado.
+
+Las protecciones actuales mediante runId son necesarias, pero insuficientes para este problema, porque ambas pestañas pertenecen a la misma aventura.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+2. DECISIÓN DE DISEÑO CONFIRMADA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+El propietario ha elegido expresamente la OPCIÓN A.
+
+Mientras exista un combate activo, impedir modificaciones externas del inventario del mismo personaje y la misma aventura.
+
+No implementar un sistema general de reconciliación de inventarios entre pestañas.
+
+El jugador debe poder:
+
+- Consultar su personaje.
+- Consultar su inventario.
+- Consultar la tienda.
+- Consultar información de objetos.
+- Consultar sus logros.
+- Continuar normalmente el combate propietario.
+- Utilizar objetos durante ese combate conforme a las reglas actuales.
+
+Durante ese combate, desde otra pestaña o sesión concurrente, impedir:
+
+- Comprar objetos.
+- Vender objetos.
+- Reparar objetos.
+- Equipar objetos.
+- Desequipar objetos.
+- Consumir objetos fuera del combate.
+- Utilizar Rare Candy fuera del combate.
+- Modificar el inventario mediante operaciones indirectas.
+- Iniciar un segundo combate simultáneo con el mismo personaje.
+
+El bloqueo debe proteger únicamente las operaciones incompatibles.
+
+No bloquear indiscriminadamente toda la aplicación ni todas las escrituras del personaje.
+
+No introducir penalizaciones por tener varias pestañas abiertas.
+
+No modificar las reglas de retirada, derrota, victoria o repetición de encuentros.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+3. AUDITORÍA PREVIA OBLIGATORIA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Antes de implementar, localizar todas las rutas que puedan modificar directamente o indirectamente:
+
+- inventory
+- equipment
+- Durabilidad.
+- Unidades consumidas.
+- Objetos obtenidos como recompensa.
+- Objetos especiales.
+- Achievement Log.
+- Rare Candy.
+
+Revisar, como mínimo:
+
+- src/lib/battleResolution.ts
+- src/lib/characterRun.ts
+- src/lib/firebase.ts
+- src/lib/shopTransactions.ts
+- src/lib/itemPolicy.ts
+- src/lib/levelProgression.ts
+- src/lib/progression.ts
+- src/lib/pkm.ts
+- src/app/play/hooks/useBattle.ts
+- src/app/play/hooks/useGameData.ts
+- src/app/play/PlayClient.tsx
+- src/app/play/components/SaveRecoveryScreen.tsx
+- src/app/shop/page.tsx
+- src/app/character/page.tsx
+- src/app/page.tsx
+- src/app/map/page.tsx
+- src/types/game.ts
+- functions/src/index.ts
+- functions/src/accessCodes.ts
+- firestore.rules
+
+Prestar especial atención a:
+
+A. handleSavePkmId en src/app/page.tsx, que actualmente puede escribir un inventario completo para añadir el Achievement Log.
+
+B. La sincronización automática de Achievement Log en src/app/character/page.tsx.
+
+C. La transacción específica de Rare Candy, que utiliza directamente runTransaction.
+
+D. Las operaciones que utilizan updateCharacterIfRunMatches.
+
+E. Las operaciones de combate que utilizan guardas locales de resolución.
+
+F. Las rutas alternativas de acceso a combates, incluidos enlaces directos y Fight Again.
+
+G. Cualquier otra escritura de inventario encontrada durante la búsqueda.
+
+Analizar asimismo el uso actual de activeEncounters/{uid}.
+
+No asumir que está libre, obsoleto o disponible para reutilización sin comprobarlo.
+
+Si existen modificaciones externas distintas del inventario que puedan provocar inconsistencias relacionadas, documentarlas. No ampliar automáticamente el alcance a mecánicas independientes.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+4. ARQUITECTURA DEL BLOQUEO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Implementar un mecanismo de propiedad temporal de combate, persistido en Firestore y compatible con el sistema actual de runId.
+
+La arquitectura preferida es un campo opcional en el documento existente del personaje:
+
+characters/{uid}
+
+Por ejemplo:
+
+activeBattleLock?: {
+  battleId: string;
+  runId: string | null;
+  encounterId: string;
+  acquiredAt: Timestamp;
+  renewedAt: Timestamp;
+}
+
+La estructura exacta puede adaptarse al código real, manteniendo las garantías funcionales solicitadas.
+
+Se podrá añadir un marcador acotado de última resolución confirmada si resulta necesario para garantizar la idempotencia.
+
+Requisitos:
+
+- Identificador de combate único e impredecible.
+- Generarlo mediante crypto.randomUUID() o equivalente adecuado.
+- Identificar inequívocamente una instancia concreta de combate.
+- No utilizar únicamente encounterId como identificador.
+- No utilizar únicamente uid.
+- No utilizar únicamente runId.
+- No reutilizar un identificador de combate anterior.
+- No compartir automáticamente la propiedad mediante localStorage.
+- No asumir que sessionStorage identifica inequívocamente una pestaña duplicada.
+- Mantener la identidad de la instancia propietaria en memoria durante su ciclo de vida.
+- Compatibilidad con personajes antiguos sin activeBattleLock.
+- Compatibilidad con personajes antiguos cuyo runId sea null conforme a las reglas actuales.
+- No realizar migraciones masivas.
+- No crear una colección nueva si no resulta estrictamente necesario.
+- No introducir dependencias adicionales.
+- No introducir servicios externos.
+
+Un campo opcional nuevo en Character queda autorizado expresamente para esta fase.
+
+Preferir una solución pequeña, centralizada y comprensible.
+
+No construir una infraestructura genérica de bloqueo distribuido para toda la aplicación.
+
+IMPORTANTE:
+
+La coordinación debe funcionar entre pestañas, ventanas y dispositivos que utilicen la aplicación actualizada.
+
+BroadcastChannel, Web Locks API, localStorage o eventos de navegador pueden utilizarse opcionalmente como optimizaciones de interfaz, pero no como única garantía de consistencia.
+
+La garantía de consistencia debe proceder de comprobaciones transaccionales sobre Firestore.
+
+Esta fase protege frente a concurrencia accidental entre clientes normales de la aplicación.
+
+No se pretende implementar un sistema antitrampas ni garantizar protección frente a clientes deliberadamente manipulados.
+
+No presentar un bloqueo aplicado desde el cliente como una restricción de seguridad del servidor.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+5. ADQUISICIÓN TRANSACCIONAL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+La adquisición debe realizarse mediante una transacción.
+
+Antes de iniciar efectivamente el combate:
+
+1. Leer el documento actual del personaje dentro de la transacción.
+
+2. Verificar que existe.
+
+3. Verificar que pertenece al runId esperado utilizando las reglas actuales.
+
+4. Verificar que no existe otro bloqueo vigente incompatible.
+
+5. Verificar que no existe progresión obligatoria pendiente que impida empezar el combate.
+
+6. Verificar las condiciones necesarias para comenzar el combate utilizando el estado actualizado del personaje.
+
+7. Registrar la propiedad del nuevo combate.
+
+8. Obtener de esa misma lectura transaccional el estado inicial autorizado para el combate.
+
+ESPECIALMENTE IMPORTANTE:
+
+No adquirir el bloqueo y después utilizar character.inventory procedente de un estado React anterior.
+
+El inventario inicial, equipamiento, HP y demás datos necesarios deben proceder del estado actualizado y coherente con la adquisición.
+
+Ejemplo:
+
+- La pestaña A muestra una armadura.
+- La pestaña B vende la armadura antes de que A consiga el bloqueo.
+- La adquisición de A tiene éxito.
+- A debe iniciar el combate sin esa armadura.
+
+Si una operación de tienda y una adquisición de combate compiten:
+
+- Si la tienda confirma primero, el combate utiliza el inventario actualizado.
+- Si el combate confirma primero, la tienda queda bloqueada.
+
+Nunca deben confirmarse ambas operaciones ignorando mutuamente sus cambios.
+
+Revisar especialmente handleStartEncounter y setupBattle.
+
+Evitar adquirir el bloqueo antes de cargar y validar recursos cuando todavía pueda fallar la preparación del encuentro, siempre que sea compatible con las garantías anteriores.
+
+El bloqueo debe existir antes de fijar el inventario inicial definitivo y antes de permitir cualquier acción efectiva de combate.
+
+Si falla la preparación después de adquirirlo, realizar una liberación condicionada a la propiedad correspondiente.
+
+Proteger también frente a:
+
+- Doble clic en iniciar combate.
+- Dos accesos simultáneos mediante URL.
+- Dos instancias React.
+- Efectos repetidos por React Strict Mode.
+- Resoluciones asíncronas tardías.
+- Inicio repetido mediante Fight Again.
+
+Una operación antigua nunca debe liberar ni sustituir un combate posterior.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+6. RENOVACIÓN Y CADUCIDAD
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+El bloqueo no puede ser permanente.
+
+Implementar un mecanismo sencillo de renovación temporal mientras el combate está realmente activo.
+
+Valores iniciales propuestos para esta fase:
+
+- Renovación cada 60 segundos.
+- Caducidad tras 180 segundos sin renovación confirmada.
+
+Centralizar estos valores en constantes claramente identificadas y documentadas.
+
+No utilizar estos tiempos como duración máxima de un combate.
+
+Un combate puede durar todo el tiempo necesario mientras conserve su propiedad.
+
+La renovación debe:
+
+- Comprobar uid, runId y battleId.
+- Verificar la propiedad dentro de una transacción.
+- Actualizar únicamente los metadatos necesarios del bloqueo.
+- No sobrescribir inventario.
+- No sobrescribir HP, experiencia, oro ni progreso.
+- No generar recompensas.
+- No provocar reinicios del combate.
+- No provocar reinicios del temporizador de preguntas.
+- No reiniciar animaciones.
+- Evitar renovaciones simultáneas innecesarias.
+- Detenerse cuando corresponda.
+
+Utilizar marcas temporales del servidor cuando sea posible.
+
+No confiar ciegamente en Date.now() de un dispositivo para autorizar una escritura antigua o invalidar arbitrariamente el combate de otro dispositivo.
+
+Documentar cómo se gestiona la referencia temporal y cualquier limitación real de precisión o desfase de reloj.
+
+Si una referencia temporal fiable no puede obtenerse con la arquitectura actual, utilizar una estrategia conservadora y explicar sus limitaciones.
+
+No introducir una Cloud Function adicional sin autorización previa.
+
+Mantener un coste razonable de lecturas y escrituras:
+
+- No renovar cada segundo.
+- No renovar en cada render.
+- No renovar en cada actualización del temporizador.
+- No mantener renovaciones cuando ya no existe combate activo.
+- No introducir polling permanente en todas las páginas.
+
+Calcular en el informe el coste aproximado en lecturas y escrituras adicionales para un combate de 5, 10 y 20 minutos.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+7. RECUPERACIÓN DE BLOQUEOS ABANDONADOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Contemplar específicamente:
+
+- Cierre accidental de la pestaña.
+- Cierre del navegador.
+- Recarga de la página.
+- Pérdida temporal de Internet.
+- Suspensión de un dispositivo.
+- Cambio de pestaña.
+- Pestaña en segundo plano.
+- Bloqueo de pantalla.
+- Navegación accidental fuera del combate.
+- Cierre de sesión.
+- Desmontaje del componente.
+- Fallos durante la preparación del encuentro.
+
+No depender exclusivamente de beforeunload, unload o pagehide.
+
+Estos eventos no garantizan la finalización de escrituras asíncronas.
+
+La caducidad debe permitir recuperar automáticamente el acceso aunque la pestaña propietaria desaparezca sin ejecutar ninguna limpieza.
+
+Cuando un bloqueo haya caducado:
+
+- Una nueva operación legítima podrá recuperar el acceso de manera transaccional.
+- Una nueva batalla podrá adquirir una propiedad diferente.
+- Una operación externa de inventario que aproveche la caducidad deberá invalidar atómicamente la propiedad antigua.
+- La sesión anterior no podrá volver a escribir su inventario después de esa invalidación.
+
+No es suficiente ignorar temporalmente un bloqueo caducado y dejar que el propietario antiguo pueda utilizarlo después.
+
+Si el propietario vuelve tras una suspensión y nadie ha tomado el control ni ha modificado los datos protegidos, permitir una revalidación segura de la propiedad original cuando sea posible.
+
+Evitar perder innecesariamente una batalla por haber cambiado de pestaña o suspendido temporalmente el dispositivo.
+
+Si entretanto otra operación ha invalidado o sustituido la propiedad, impedir toda resolución antigua.
+
+Una falta de conexión no equivale por sí misma a una pérdida confirmada de propiedad.
+
+Distinguir entre:
+
+- Propiedad confirmada.
+- Propiedad temporalmente no verificable.
+- Propiedad definitivamente perdida.
+
+No borrar el progreso del personaje por un error de red.
+
+No añadir penalizaciones por desconexión.
+
+No implementar una nueva funcionalidad de reanudación completa de combates tras recargar el navegador.
+
+Mantener el comportamiento previo del juego respecto a combates abandonados, salvo las protecciones necesarias para evitar sobrescrituras.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+8. PROTECCIÓN DE OPERACIONES EXTERNAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Todas las operaciones incompatibles de inventario deben comprobar el bloqueo vigente dentro de la misma transacción que realiza la modificación.
+
+No utilizar únicamente una comprobación visual.
+
+No utilizar únicamente un onSnapshot.
+
+No utilizar una lectura previa separada de la escritura.
+
+No confiar únicamente en el estado React.
+
+Revisar como mínimo:
+
+TIENDA
+
+- Comprar.
+- Vender.
+- Reparar, individualmente o mediante cualquier modalidad existente.
+
+PERSONAJE
+
+- Equipar.
+- Desequipar.
+- Vender.
+- Reparar.
+- Consumir objetos.
+- Utilizar Rare Candy.
+- Cualquier otra operación existente que modifique inventory o equipment.
+
+POKEMÁTICOS
+
+- Guardado o modificación del Public ID cuando implique modificar inventario o logros afectados por la resolución.
+- Sincronización del Achievement Log.
+- Cualquier inserción automática de ese objeto.
+
+OTRAS RUTAS
+
+- Cualquier escritura adicional de inventario detectada durante la auditoría.
+
+Si una operación está bloqueada:
+
+- No descontar oro.
+- No entregar oro.
+- No consumir objetos.
+- No modificar durabilidad.
+- No modificar equipamiento.
+- No conceder experiencia o niveles.
+- No recalcular recompensas de manera parcial.
+- No aplicar optimismo visual incorrecto.
+- No mostrar mensajes de éxito.
+
+Para procesos automáticos de sincronización:
+
+- Posponerlos silenciosamente si existe un bloqueo.
+- Evitar bucles de escrituras o reintentos.
+- Permitir que vuelvan a ejecutarse cuando resulte seguro, incluyendo después de una caducidad sin nuevos snapshots.
+- No perder permanentemente la sincronización pendiente.
+
+ATENCIÓN PARTICULAR A handleSavePkmId:
+
+Esta ruta no debe reconstruir un inventario desde una copia antigua de React.
+
+La modificación del inventario y los cálculos que dependan del personaje deben utilizar el estado autoritativo leído dentro de la transacción.
+
+Conservar intactas las reglas actuales de generación y recuperación de códigos Pokemáticos.
+
+No cambiar el algoritmo de códigos.
+
+No bloquear operaciones de consulta o escrituras independientes que no entren en conflicto con el combate.
+
+No impedir que el propietario utilice los consumibles permitidos dentro de su combate.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+9. RESOLUCIÓN ATÓMICA DEL COMBATE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Este es uno de los requisitos más importantes de la fase.
+
+Aplicar la protección a:
+
+- Victoria.
+- Derrota.
+- Retirada.
+- Retry Save.
+- Cualquier otro camino de persistencia terminal existente.
+
+La transacción de resolución debe verificar:
+
+1. El personaje continúa existiendo.
+2. El runId coincide con el capturado al comenzar.
+3. El battleId corresponde a la instancia propietaria.
+4. La propiedad no fue sustituida ni invalidada por otra operación.
+5. La resolución no fue aplicada anteriormente.
+
+Dentro de esa misma transacción:
+
+- Aplicar las actualizaciones de resolución existentes.
+- Persistir el inventario final correspondiente.
+- Aplicar las recompensas o consecuencias existentes.
+- Registrar la resolución confirmada si resulta necesario.
+- Liberar el bloqueo correspondiente.
+
+La escritura del resultado y la liberación del bloqueo deben ser atómicas.
+
+No liberar el bloqueo antes de confirmar la resolución.
+
+No realizar una liberación independiente que permita una compra o venta entre la liberación y la escritura final.
+
+No realizar una escritura de inventario si la propiedad no existe o no corresponde al combate esperado, salvo la ruta estrictamente verificada de recuperación de una resolución previamente confirmada, que no debe volver a escribir las recompensas.
+
+Una comprobación local de resolutionGuard no sustituye la verificación transaccional.
+
+Mantener las guardas locales útiles que ya existen.
+
+No recalcular botín aleatorio dentro de callbacks que Firestore pueda reejecutar.
+
+No reproducir animaciones, sonidos, llamadas externas ni modificaciones React dentro de callbacks transaccionales reintentables.
+
+Conservar íntegramente:
+
+- Fórmulas de daño.
+- Experiencia.
+- Oro.
+- HP.
+- Durabilidad.
+- Consumo de objetos.
+- Habilidades.
+- Botín.
+- Recompensas.
+- Pokemáticos.
+- encounterWins.
+- storyFlags.
+- pendingProgressionFlags.
+- Progresión narrativa.
+
+No modificar sus reglas de negocio.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+10. RETRY SAVE, SYNC ERROR E IDEMPOTENCIA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Preservar las garantías de las fases F1.2 y F1.3 anteriores.
+
+Una resolución pendiente debe mantener referencia inmutable al menos a:
+
+- uid original.
+- runId original.
+- battleId original.
+- Resultado original.
+- Payload original necesario para reintentar.
+
+No sustituir estos identificadores por los últimos disponibles en React.
+
+ESCENARIO A — Fallo antes de confirmar la escritura
+
+- Mantener Retry Save.
+- Mantener la propiedad mientras sea posible.
+- Continuar renovando el bloqueo durante la recuperación cuando corresponda.
+- Reutilizar el resultado original.
+- No volver a generar botín.
+
+ESCENARIO B — Escritura confirmada, pero respuesta perdida
+
+- El reintento debe poder reconocer que el combate ya fue guardado.
+- No conceder dos veces experiencia.
+- No conceder dos veces oro.
+- No conceder dos veces objetos.
+- No incrementar dos veces encounterWins.
+- No consumir dos veces objetos.
+- No duplicar progresión.
+- Recuperar el estado actualizado del personaje.
+- No confundir automáticamente la ausencia de bloqueo con una confirmación exitosa.
+
+Se permite utilizar un marcador persistente y acotado de última resolución confirmada, vinculado a battleId y runId.
+
+Evitar historiales ilimitados.
+
+Si el marcador ya fue reemplazado por un combate posterior, no volver a aplicar nunca el resultado antiguo ni asumir sin pruebas que fue guardado.
+
+ESCENARIO C — Escritura confirmada, pero falla la sincronización local
+
+- Mantener la recuperación de sincronización existente.
+- No volver a ejecutar la escritura terminal.
+- No mantener innecesariamente el bloqueo de un combate ya confirmado.
+- Sincronizar desde el estado autoritativo más reciente.
+
+ESCENARIO D — Otro combate adquirió la propiedad
+
+- Impedir que el combate anterior escriba datos.
+- No liberar el bloqueo nuevo.
+- No permitir reintentos infinitos.
+- Mostrar un mensaje comprensible.
+- Permitir volver al mapa o recargar el personaje de forma segura.
+
+ESCENARIO E — Se reinició la aventura
+
+- Mantener las protecciones de stale_run.
+- No modificar el personaje de la nueva aventura.
+- No eliminar sus bloqueos.
+- No reutilizar resultados de la aventura anterior.
+
+Distinguir claramente un error temporal de guardado de una pérdida definitiva de propiedad.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+11. FIGHT AGAIN Y PROGRESIÓN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Mantener exactamente la decisión aprobada en F1.3-B-R4.
+
+Fight Again se bloquea por progresión narrativa únicamente en la primera victoria que genera progresión obligatoria pendiente, conforme a la lógica existente.
+
+Una vez completada esa progresión, el jugador puede repetir el encuentro tantas veces como quiera.
+
+No convertir el nuevo bloqueo temporal en una restricción permanente de revancha.
+
+Requisitos:
+
+- Una resolución confirmada libera su propiedad.
+- Fight Again inicia una instancia nueva.
+- La instancia nueva recibe un battleId diferente.
+- La nueva batalla utiliza el inventario actualizado.
+- Una renovación tardía del combate anterior no modifica el nuevo bloqueo.
+- Una limpieza tardía del combate anterior no libera el nuevo bloqueo.
+- Un Retry Save antiguo no puede escribir sobre la nueva batalla.
+- Mantener el comportamiento de historias y desbloqueos de F1.3-B-R4 y F1.3-B-R4.1.
+
+No modificar getStoryForTrigger.
+
+No modificar la distinción entre JSON null legítimo y respuestas HTTP inválidas.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+12. INTERFAZ Y EXPERIENCIA DEL ALUMNADO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Toda la interfaz visible debe permanecer en inglés.
+
+Los mensajes deben ser breves y comprensibles para estudiantes.
+
+No mostrar términos técnicos como:
+
+- Lock.
+- Lease.
+- Transaction.
+- Firestore.
+- runId.
+- battleId.
+- Stale session.
+- Concurrent write.
+
+Cuando se intente modificar el inventario desde otra pestaña:
+
+"Your character is in battle. Finish the battle before making changes to your inventory."
+
+Cuando se intente iniciar otro combate:
+
+"You already have a battle in progress. Finish it before starting another one."
+
+Cuando la pestaña original pudiera haberse cerrado:
+
+"If you closed the battle tab, you may need to wait up to 3 minutes before trying again."
+
+Cuando la propiedad se haya perdido definitivamente:
+
+"This battle is no longer active. Your latest character data will be loaded."
+
+Si el resultado no pudo confirmarse, no afirmar que se guardó ni que las recompensas se conservaron.
+
+Cuando exista un problema temporal de verificación:
+
+"We couldn't check your battle status. Check your connection and try again."
+
+Adaptar mínimamente estos mensajes al contexto real.
+
+Reutilizar los componentes, mensajes y estilos existentes.
+
+No introducir una nueva pantalla compleja si no resulta necesaria.
+
+Desactivar visualmente las acciones incompatibles cuando el estado disponible permita conocer el bloqueo.
+
+Ofrecer una forma de volver a comprobar la disponibilidad sin obligar al estudiante a recargar toda la aplicación.
+
+No dejar botones desactivados indefinidamente cuando el bloqueo haya caducado y no se produzca otro snapshot de Firestore.
+
+No reproducir mensajes de error repetitivos por procesos automáticos.
+
+No modificar el diseño general.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+13. RESTRICCIONES DE ALCANCE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+AUTORIZADO:
+
+- Crear un módulo pequeño y específico para gestionar la propiedad temporal del combate.
+- Añadir campos opcionales estrictamente necesarios al tipo Character.
+- Adaptar funciones transaccionales existentes.
+- Adaptar la preparación, resolución y recuperación de combates.
+- Adaptar las operaciones de inventario afectadas.
+- Añadir mensajes mínimos en inglés.
+- Crear pruebas de regresión.
+- Actualizar pruebas anteriores cuando sea estrictamente necesario para incorporar la identidad del combate, conservando sus garantías originales.
+
+NO AUTORIZADO:
+
+- Modificar reglas de Firestore.
+- Modificar Cloud Functions.
+- Modificar getStoryForTrigger.
+- Cambiar autenticación o permisos.
+- Añadir índices de Firestore.
+- Añadir dependencias.
+- Cambiar package.json o archivos lock.
+- Modificar public/.
+- Modificar el contenido de preguntas.
+- Modificar objetos existentes.
+- Modificar estadísticas o fórmulas.
+- Modificar balance.
+- Modificar Rare Candy.
+- Cambiar la lógica de generación de códigos Pokemáticos.
+- Modificar códigos de acceso a regiones.
+- Modificar el GM Dashboard.
+- Modificar el Export Center.
+- Añadir penalizaciones por abandonar.
+- Implementar guardado completo de batallas en curso.
+- Implementar reconciliación general de inventarios.
+- Realizar migraciones.
+- Acceder a datos reales de estudiantes.
+- Ejecutar despliegues.
+- Realizar commits o pushes.
+- Iniciar F1.4.
+
+La obligación de proteger las operaciones de Rare Candy y Pokemáticos autoriza añadir las comprobaciones transaccionales necesarias, pero no cambiar sus respectivas mecánicas.
+
+Si la arquitectura existente impide garantizar una propiedad segura sin modificar Cloud Functions o reglas de Firestore, explicar el impedimento concreto antes de ampliar el alcance.
+
+No simular garantías de consistencia que el código no proporciona.
+
+Ante cualquier duda sobre si una mecánica es intencionada, conservarla y comunicar la duda en el informe.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+14. PRUEBAS DE REGRESIÓN OBLIGATORIAS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Crear pruebas funcionales específicas de esta fase.
+
+Utilizar un reloj controlable, datos sintéticos, simulación transaccional y versiones concurrentes de un mismo personaje.
+
+No depender de esperas reales de tres minutos para probar la caducidad.
+
+Simular reintentos de transacciones y operaciones intercaladas.
+
+Cuando sea posible, ejecutar los handlers reales y las rutas reales de persistencia.
+
+No limitarse a comprobar que existe una función de bloqueo.
+
+GRUPO A — Adquisición
+
+A01. Personaje sin bloqueo puede iniciar combate.
+A02. Personaje antiguo sin campos nuevos puede iniciar combate.
+A03. Personaje compatible con runId null puede iniciar combate.
+A04. Dos pestañas intentan iniciar combate simultáneamente y solo una obtiene la propiedad.
+A05. Doble clic no crea dos combates.
+A06. Otro personaje distinto no queda bloqueado.
+A07. runId incorrecto impide adquirir propiedad.
+A08. Progresión obligatoria pendiente impide iniciar combate.
+A09. Compra confirmada antes de adquirir el bloqueo aparece en el inventario inicial.
+A10. Venta confirmada antes de adquirir el bloqueo no reaparece.
+A11. Error durante la preparación no deja bloqueo permanente.
+A12. Una preparación antigua no invalida una posterior.
+
+GRUPO B — Inventario protegido
+
+B01. Compra bloqueada durante combate.
+B02. Venta bloqueada durante combate.
+B03. Reparación bloqueada durante combate.
+B04. Equipar bloqueado durante combate.
+B05. Desequipar bloqueado durante combate.
+B06. Consumir poción exterior bloqueado.
+B07. Rare Candy bloqueado sin consumir objeto ni modificar XP.
+B08. Achievement Log automático se pospone de manera segura.
+B09. Vinculación de Pokemáticos incompatible se impide sin escritura parcial.
+B10. La consulta del inventario sigue disponible.
+B11. La consulta de tienda sigue disponible.
+B12. Una operación basada en React obsoleto queda igualmente protegida.
+B13. Operaciones de tienda y adquisición concurrentes conservan un resultado coherente.
+B14. El propietario puede seguir utilizando consumibles dentro del combate.
+B15. No se descuentan ni entregan recursos por operaciones rechazadas.
+B16. Una sincronización automática pospuesta puede completarse posteriormente sin sobrescribir inventario.
+
+GRUPO C — Renovación y caducidad
+
+C01. Una renovación válida mantiene el combate activo.
+C02. Una renovación con battleId incorrecto se rechaza.
+C03. Una renovación de un runId anterior se rechaza.
+C04. Una renovación antigua no renueva el combate nuevo.
+C05. Un combate de duración prolongada conserva su propiedad.
+C06. Un bloqueo abandonado caduca correctamente.
+C07. Una nueva batalla puede adquirir un bloqueo caducado.
+C08. Una operación de tienda puede recuperar el acceso tras caducidad.
+C09. Esa operación invalida definitivamente la escritura antigua.
+C10. La pestaña antigua no puede recuperar una propiedad sustituida.
+C11. Una suspensión breve no provoca pérdida innecesaria del combate.
+C12. Una suspensión prolongada sin operaciones concurrentes permite recuperación segura cuando sea posible.
+C13. Un fallo temporal de renovación no se confunde con pérdida definitiva.
+C14. No existen intervalos duplicados ni renovaciones después de terminar.
+C15. Las renovaciones no reinician el temporizador matemático.
+C16. La interfaz externa recupera las acciones tras caducidad incluso sin nuevos snapshots.
+
+GRUPO D — Resolución
+
+D01. Victoria válida guarda el resultado y libera el bloqueo atómicamente.
+D02. Derrota válida guarda el resultado y libera el bloqueo atómicamente.
+D03. Retirada válida guarda el resultado y libera el bloqueo atómicamente.
+D04. Una victoria antigua no sobrescribe inventario actualizado.
+D05. Una derrota antigua no sobrescribe inventario actualizado.
+D06. Una retirada antigua no sobrescribe inventario actualizado.
+D07. Un combate antiguo no libera el bloqueo del nuevo.
+D08. El consumo de objetos dentro del combate se conserva.
+D09. La durabilidad final se conserva.
+D10. El botín legítimo de victoria se conserva.
+D11. Una resolución concurrente con una compra no produce pérdidas ni duplicaciones.
+D12. Una resolución duplicada no duplica recompensas.
+D13. Una transacción reejecutada no regenera botín.
+D14. Una operación externa confirmada tras la victoria no es sobrescrita por callbacks tardíos.
+
+GRUPO E — Recuperación
+
+E01. Fallo de escritura antes del commit mantiene Retry Save.
+E02. Retry Save válido guarda el resultado original.
+E03. Retry Save conserva el battleId original.
+E04. Retry Save conserva el runId original.
+E05. Retry Save no regenera recompensas.
+E06. Commit confirmado con respuesta perdida no duplica la victoria.
+E07. Commit confirmado con respuesta perdida no duplica penalizaciones de derrota.
+E08. Commit confirmado con respuesta perdida no duplica consumo en retirada.
+E09. Fallo de sincronización posterior no vuelve a escribir.
+E10. Retry Save de un combate sustituido no modifica el personaje.
+E11. Retry Save de una aventura anterior no modifica la nueva.
+E12. Una pérdida definitiva de propiedad no genera un bucle infinito de reintentos.
+E13. El fallo temporal de Internet no elimina el resultado pendiente.
+E14. Un marcador antiguo reemplazado no permite reaplicar una resolución previa.
+
+GRUPO F — Regresiones de mecánicas
+
+F01. Primera victoria con progresión pendiente conserva la restricción de Fight Again.
+F02. Segunda victoria permite Fight Again cuando corresponde.
+F03. Tercera victoria permite Fight Again cuando corresponde.
+F04. Fight Again adquiere un battleId nuevo.
+F05. Fight Again utiliza el inventario actualizado.
+F06. Una limpieza tardía anterior no afecta a Fight Again.
+F07. Rare Candy fuera de combate continúa funcionando y deja XP a cero.
+F08. Una derrota no desbloquea progresión.
+F09. Una retirada no concede recompensas de victoria.
+F10. Los códigos Pokemáticos mantienen su funcionamiento.
+F11. Las historias inexistentes continúan resolviéndose correctamente.
+F12. Los reintentos gratuitos de encuentros especiales se conservan.
+F13. The Twin Altars mantiene sus reglas actuales.
+F14. El temporizador mantiene las reglas de F1.1.
+
+Estos casos constituyen el mínimo funcional solicitado.
+
+Se permite agrupar comprobaciones relacionadas en pruebas parametrizadas, pero el informe debe indicar claramente qué casos están cubiertos.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+15. VERIFICACIONES GENERALES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Ejecutar:
+
+1. Las 527 pruebas existentes de las fases anteriores.
+
+2. Las nuevas pruebas de F1.3-B-R5.
+
+3. Comprobación TypeScript del frontend.
+
+4. Lint.
+
+5. Compilación del frontend.
+
+6. Compilación de Cloud Functions para conservar las pruebas HTTP de F1.3-B-R4.1.
+
+No reducir la cobertura anterior.
+
+No eliminar pruebas que fallen.
+
+No debilitar aserciones anteriores.
+
+Si una prueba anterior necesita incorporar el nuevo contexto de propiedad para seguir representando un combate válido, modificar únicamente su preparación y explicar el cambio.
+
+Distinguir claramente:
+
+- Pruebas funcionales.
+- Simulaciones transaccionales en memoria.
+- Comprobaciones estáticas.
+- Pruebas reales de componentes o handlers.
+- Pruebas en navegador.
+- Pruebas en Firebase Emulator.
+- Verificaciones pendientes por limitaciones del entorno.
+
+No afirmar que se han probado dos pestañas reales si se han utilizado exclusivamente simulaciones en memoria.
+
+No conectar las pruebas a Firebase de producción.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+16. INFORME FINAL OBLIGATORIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Entregar un informe estructurado en español con:
+
+1. Resumen ejecutivo.
+
+2. Causa raíz confirmada.
+
+3. Inventario completo de rutas de escritura detectadas.
+
+4. Tabla de operaciones protegidas y operaciones que siguen permitidas.
+
+5. Archivos creados, modificados y eliminados, con líneas aproximadas.
+
+6. Arquitectura elegida para la propiedad temporal.
+
+7. Campos nuevos y compatibilidad con personajes antiguos.
+
+8. Adquisición transaccional y obtención del inventario inicial.
+
+9. Renovación y caducidad.
+
+10. Referencia temporal utilizada y limitaciones de reloj.
+
+11. Recuperación tras cierre de pestaña, suspensión o desconexión.
+
+12. Protección de tienda, equipamiento y consumibles.
+
+13. Protección específica de Rare Candy.
+
+14. Protección específica de Achievement Log y Pokemáticos.
+
+15. Resolución atómica de victoria, derrota y retirada.
+
+16. Gestión de Retry Save.
+
+17. Gestión de sync_error.
+
+18. Idempotencia ante respuestas perdidas.
+
+19. Protección frente a callbacks tardíos y aventuras anteriores.
+
+20. Conservación de Fight Again y progresión narrativa.
+
+21. Mensajes visibles para el alumnado.
+
+22. Coste adicional estimado de Firestore para combates de 5, 10 y 20 minutos.
+
+23. Resultado individual de todos los casos A01–F14 solicitados.
+
+24. Resultado de las 527 pruebas anteriores.
+
+25. Número total de pruebas y fallos.
+
+26. Resultado de TypeScript, lint y compilaciones.
+
+27. Diferenciación entre pruebas reales, simuladas y pendientes.
+
+28. Limitaciones reales de la implementación, incluida la compatibilidad con pestañas que todavía ejecuten versiones antiguas de la aplicación.
+
+29. Posibles incidencias adicionales detectadas fuera del alcance, sin corregirlas automáticamente.
+
+30. Confirmación de que no se han modificado mecánicas ni balance.
+
+31. Confirmación de que no se han modificado Cloud Functions, reglas de Firestore, dependencias ni public/.
+
+32. Confirmación de ausencia de despliegues, migraciones y modificaciones de datos reales.
+
+33. Confirmación de ausencia de commits y pushes.
+
+34. Comprobaciones manuales recomendadas en dos pestañas reales.
+
+Si alguna garantía solicitada no se ha conseguido, indicarlo expresamente.
+
+No ocultar limitaciones mediante afirmaciones genéricas de que todo funciona.
+
+Detener el trabajo al finalizar F1.3-B-R5.
+
+No iniciar F1.4.

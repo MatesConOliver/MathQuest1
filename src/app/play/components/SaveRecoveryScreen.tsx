@@ -1,5 +1,9 @@
 import { GameIcon } from '@/components/GameIcon';
 import {
+  BATTLE_LOCK_LOST_MSG,
+  BATTLE_LOCK_LOST_TITLE,
+} from '@/lib/battleLock';
+import {
   STALE_RUN_DESCRIPTION,
   STALE_RUN_RETURN_LABEL,
   STALE_RUN_TITLE,
@@ -7,7 +11,7 @@ import {
 
 interface SaveRecoveryScreenProps {
   outcome: 'win' | 'loss' | 'escape';
-  variant?: 'save_error' | 'sync_error' | 'stale_run';
+  variant?: 'save_error' | 'sync_error' | 'stale_run' | 'ownership_lost';
   isRetrying: boolean;
   retryFailed: boolean;
   onRetry: () => void;
@@ -23,36 +27,44 @@ export function SaveRecoveryScreen({
   onReturnToMap,
 }: SaveRecoveryScreenProps) {
   const isStaleRun = variant === 'stale_run';
+  const isOwnershipLost = variant === 'ownership_lost';
   const isSyncError = variant === 'sync_error';
   const isVictory = outcome === 'win';
   const isEscape = outcome === 'escape';
 
-  const mainBgClass = isStaleRun
-    ? 'bg-amber-50 dark:bg-gray-900'
-    : isSyncError
-    ? 'bg-emerald-50 dark:bg-gray-900'
-    : isVictory
-    ? 'bg-yellow-50 dark:bg-gray-900'
-    : 'bg-red-50 dark:bg-gray-900';
-  const cardBorderClass = isStaleRun
-    ? 'border-amber-500 dark:border-amber-600'
-    : isSyncError
-    ? 'border-emerald-500 dark:border-emerald-600'
-    : isVictory
-    ? 'border-yellow-400 dark:border-yellow-600'
-    : 'border-red-500 dark:border-red-600';
-  const titleColorClass = isStaleRun
-    ? 'text-amber-700 dark:text-amber-400'
-    : isSyncError
-    ? 'text-emerald-700 dark:text-emerald-400'
-    : isVictory
-    ? 'text-yellow-700 dark:text-yellow-400'
-    : 'text-red-600 dark:text-red-400';
+  const mainBgClass =
+    isStaleRun || isOwnershipLost
+      ? 'bg-amber-50 dark:bg-gray-900'
+      : isSyncError
+      ? 'bg-emerald-50 dark:bg-gray-900'
+      : isVictory
+      ? 'bg-yellow-50 dark:bg-gray-900'
+      : 'bg-red-50 dark:bg-gray-900';
+  const cardBorderClass =
+    isStaleRun || isOwnershipLost
+      ? 'border-amber-500 dark:border-amber-600'
+      : isSyncError
+      ? 'border-emerald-500 dark:border-emerald-600'
+      : isVictory
+      ? 'border-yellow-400 dark:border-yellow-600'
+      : 'border-red-500 dark:border-red-600';
+  const titleColorClass =
+    isStaleRun || isOwnershipLost
+      ? 'text-amber-700 dark:text-amber-400'
+      : isSyncError
+      ? 'text-emerald-700 dark:text-emerald-400'
+      : isVictory
+      ? 'text-yellow-700 dark:text-yellow-400'
+      : 'text-red-600 dark:text-red-400';
 
-  const iconName = isStaleRun ? 'map' : isVictory ? 'victory' : isEscape ? 'escape' : 'defeat';
-  const iconFallback = isStaleRun ? '🗺️' : isVictory ? '🏆' : isEscape ? '🏃' : '💀';
+  const iconName =
+    isStaleRun || isOwnershipLost ? 'map' : isVictory ? 'victory' : isEscape ? 'escape' : 'defeat';
+  const iconFallback =
+    isStaleRun || isOwnershipLost ? '🗺️' : isVictory ? '🏆' : isEscape ? '🏃' : '💀';
 
-  if (isStaleRun) {
+  if (isStaleRun || isOwnershipLost) {
+    const title = isOwnershipLost ? BATTLE_LOCK_LOST_TITLE : STALE_RUN_TITLE;
+    const description = isOwnershipLost ? BATTLE_LOCK_LOST_MSG : STALE_RUN_DESCRIPTION;
     return (
       <main
         className={`min-h-screen flex flex-col items-center justify-center p-4 transition-colors ${mainBgClass}`}
@@ -66,17 +78,17 @@ export function SaveRecoveryScreen({
 
           <div className="space-y-2">
             <h1 className={`text-2xl font-black uppercase tracking-wide ${titleColorClass}`}>
-              {STALE_RUN_TITLE}
+              {title}
             </h1>
             <p className="text-sm font-bold text-gray-700 dark:text-gray-200">
-              {STALE_RUN_DESCRIPTION}
+              {description}
             </p>
           </div>
 
           <div className="pt-2">
             <button
               type="button"
-              onClick={onReturnToMap}
+              onClick={onReturnToMap || onRetry}
               className="w-full bg-gray-900 text-white hover:bg-black dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-lg transition-all shadow-lg flex items-center justify-center gap-2.5"
             >
               <span>{STALE_RUN_RETURN_LABEL}</span>
