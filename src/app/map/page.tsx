@@ -24,27 +24,32 @@ import { GameIcon } from "@/components/GameIcon";
 import { getEncounterWaveConfigs, getPrimaryFoeId, resolveEncounterDisplay } from "@/lib/encounterDisplay";
 import {
   ACCESS_CODE_TEMP_UNAVAILABLE_MAP_NOTICE,
-  getAccessCodeStudentMessage,
   isAccessCodeServiceUnavailableError,
   mergeAccessGrant,
   parseAccessGrantDoc,
   validateAccessCodeInput,
 } from "@/lib/accessCodes";
+import { normalizeFlag } from "@/lib/flagLogic";
 import {
   buildPendingProgressionFlagTransactionUpdate,
-  CodeRedemptionMode,
+  CODE_MSG_ACCEPTED,
+  CODE_MSG_ALREADY_UNLOCKED,
+  CODE_MSG_CONNECTION_ERROR,
+  CODE_MSG_INVALID,
+  CODE_MSG_STALE_RUN,
   createProgressionCodeCache,
   getProgressionCodeStudentMessage,
   MAX_PROGRESSION_ENCOUNTER_DOCS,
   PendingProgressionQueueOutcome,
-  PROGRESSION_CODE_MODE_DESCRIPTION,
-  PROGRESSION_CODE_MODE_LABEL,
   redeemProgressionCodeCore,
-  TEACHER_CODE_MODE_DESCRIPTION,
-  TEACHER_CODE_MODE_LABEL,
+  UNIFIED_CODE_ARIA_LABEL,
+  UNIFIED_CODE_BUTTON_LABEL,
+  UNIFIED_CODE_CHECKING_LABEL,
+  UNIFIED_CODE_PLACEHOLDER,
 } from "@/lib/progressionCodes";
 import {
   applyFinalizedProgressionToCharacter,
+  applyManualProgressionFlagToCharacter,
   applyPendingFlagToCharacter,
   executeStoryRecoveryRetry,
   fetchMandatoryProgressionStory,
@@ -223,11 +228,11 @@ function MapContent() {
   const [panelLoading, setPanelLoading] = useState(false);
 
   const [mapMounted, setMapMounted] = useState(false);
-  const [codeMode, setCodeMode] = useState<CodeRedemptionMode>("progression");
   const [codeInput, setCodeInput] = useState("");
   const [codeMessage, setCodeMessage] = useState("");
   const [codeMessageSuccess, setCodeMessageSuccess] = useState(false);
   const [isRedeeming, setIsRedeeming] = useState(false);
+  const [isStoryLookupPending, setIsStoryLookupPending] = useState(false);
   const [activeStory, setActiveStory] = useState<StoryEvent | null>(null);
   const [activeStoryOrigin, setActiveStoryOrigin] = useState<StoryOrigin | null>(null);
   const [storyRecovery, setStoryRecovery] = useState<StoryRecoveryState | null>(null);
@@ -248,11 +253,37 @@ function MapContent() {
   const storyRetryInFlightRef = useRef(false);
   const animatedFlagsRef = useRef<Set<string>>(new Set());
   const redeemingRef = useRef(false);
+  const codeMessageTimerRef = useRef<number | null>(null);
   const progressionCodeCacheRef = useRef(createProgressionCodeCache());
   const restoredSubAreaParamRef = useRef<string | null>(null);
   const hasExplicitlyClosedLocationRef = useRef(false);
   
   const selectedLocationMeta = selectedLocation ? getMapMetaForLocation(selectedLocation.id) : null;
+
+  const clearCodeMessageTimer = useCallback(() => {
+    if (codeMessageTimerRef.current !== null) {
+      window.clearTimeout(codeMessageTimerRef.current);
+      codeMessageTimerRef.current = null;
+    }
+  }, []);
+
+  const showCodeFeedback = useCallback(
+    (message: string, isSuccess: boolean, autoClearMs?: number) => {
+      clearCodeMessageTimer();
+      setCodeMessageSuccess(isSuccess);
+      setCodeMessage(message);
+      if (autoClearMs && autoClearMs > 0) {
+        codeMessageTimerRef.current = window.setTimeout(() => {
+          setCodeMessage("");
+          setCodeMessageSuccess(false);
+          codeMessageTimerRef.current = null;
+        }, autoClearMs);
+      }
+    },
+    [clearCodeMessageTimer]
+  );
+
+  useEffect(() => clearCodeMessageTimer, [clearCodeMessageTimer]);
 
   const invalidateNarrativeState = useCallback(() => {
     progressionGenRef.current += 1;
@@ -263,6 +294,7 @@ function MapContent() {
     processingOriginRef.current = null;
     storyOriginRef.current = null;
     animatedFlagsRef.current.clear();
+    setIsStoryLookupPending(false);
     setActiveStory(null);
     setActiveStoryOrigin(null);
     setStoryRecovery(null);
@@ -319,23 +351,30 @@ function MapContent() {
     setAccessGrantsRetryNonce((n) => n + 1);
   }, []);
 
-  const handleCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (isRedeeming || redeemingRef.current || !user) return;
+  const getTeacherCodeShortFeedback = (
+    status: RedeemAccessCodeResponse['status'] | 'service-unavailable' | 'network-error'
+  ): { message: string; isSuccess: boolean } => {
+    switch (status) {
+      case 'redeemed':
+        return { message: CODE_MSG_ACCEPTED, isSuccess: true };
+      case 'already-redeemed':
+        return { message: CODE_MSG_ALREADY_UNLOCKED, isSuccess: true };
+      case 'stale-run':
+        return { message: CODE_MSG_STALE_RUN, isSuccess: false };
+      case 'service-unavailable':
+      case 'network-error':
+        return { message: CODE_MSG_CONNECTION_ERROR, isSuccess: false };
+      default:
+        return { message: CODE_MSG_INVALID, isSuccess: false };
+    }
+  };
 
-    const validated = validateAccessCodeInput(codeInput);
+  const redeemTeacherAccessCode = async (rawInput: string, requestRunId: string | null) => {
+    const validated = validateAccessCodeInput(rawInput);
     if (!validated.valid) {
-      setCodeMessageSuccess(false);
-      setCodeMessage(getAccessCodeStudentMessage({ status: 'invalid' }).message);
+      showCodeFeedback(CODE_MSG_INVALID, false);
       return;
     }
-
-    redeemingRef.current = true;
-    setIsRedeeming(true);
-    setCodeMessage("");
-    setCodeMessageSuccess(false);
-
-    const requestRunId = activeRunIdRef.current;
 
     try {
       const response = await callApi<RedeemAccessCodeResponse>('redeemAccessCode', {
@@ -348,9 +387,8 @@ function MapContent() {
         setAccessGrants((prev) => mergeAccessGrant(prev, response.grant));
       }
 
-      const feedback = getAccessCodeStudentMessage(response);
-      setCodeMessageSuccess(feedback.isSuccess);
-      setCodeMessage(feedback.message);
+      const feedback = getTeacherCodeShortFeedback(response.status);
+      showCodeFeedback(feedback.message, feedback.isSuccess, feedback.isSuccess ? 3500 : undefined);
 
       if (response.status === 'redeemed' || response.status === 'already-redeemed') {
         setCodeInput("");
@@ -360,30 +398,52 @@ function MapContent() {
       const status = isAccessCodeServiceUnavailableError(error)
         ? 'service-unavailable'
         : 'network-error';
-      const feedback = getAccessCodeStudentMessage({ status });
-      setCodeMessageSuccess(feedback.isSuccess);
-      setCodeMessage(feedback.message);
+      const feedback = getTeacherCodeShortFeedback(status);
+      showCodeFeedback(feedback.message, feedback.isSuccess);
+    }
+  };
+
+  const handleCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (isRedeeming || redeemingRef.current || !user) return;
+
+    redeemingRef.current = true;
+    setIsRedeeming(true);
+    clearCodeMessageTimer();
+    setCodeMessage("");
+    setCodeMessageSuccess(false);
+
+    try {
+      await redeemTeacherAccessCode(codeInput, activeRunIdRef.current);
     } finally {
       redeemingRef.current = false;
       setIsRedeeming(false);
     }
   };
 
-  const handleProgressionCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleUnifiedCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isRedeeming || redeemingRef.current || !user || !character) return;
 
+    if (codeInput.trim().length === 0) {
+      showCodeFeedback(CODE_MSG_INVALID, false);
+      return;
+    }
+
     redeemingRef.current = true;
     setIsRedeeming(true);
+    clearCodeMessageTimer();
     setCodeMessage("");
     setCodeMessageSuccess(false);
 
+    const submittedInput = codeInput;
     const requestUid = user.uid;
     const requestRunId = activeRunIdRef.current;
 
     try {
+      // 1. Check configured encounter progression flags first (normal enemies and bosses).
       const result = await redeemProgressionCodeCore({
-        rawInput: codeInput,
+        rawInput: submittedInput,
         uid: requestUid,
         expectedRunId: requestRunId,
         cache: progressionCodeCacheRef.current,
@@ -439,12 +499,31 @@ function MapContent() {
         return;
       }
 
+      // 2. Only when NOT an encounter progression flag, fall through to teacher access codes.
+      //    Never execute both redemption paths for a legitimate progression flag or on errors.
+      if (result.status === "invalid") {
+        await redeemTeacherAccessCode(submittedInput, requestRunId);
+        return;
+      }
+
+      if (
+        (result.status === "queued" || result.status === "granted-manual-access") &&
+        result.canonicalFlag &&
+        activeRunIdRef.current === requestRunId
+      ) {
+        const acceptedFlag = result.canonicalFlag;
+        setCharacter((prev) => {
+          if (!prev || normalizeRunId(prev.runId) !== requestRunId) return prev;
+          return applyManualProgressionFlagToCharacter(prev, acceptedFlag);
+        });
+      }
+
       const feedback = getProgressionCodeStudentMessage(result);
-      setCodeMessageSuccess(feedback.isSuccess);
-      setCodeMessage(feedback.message);
+      showCodeFeedback(feedback.message, feedback.isSuccess, feedback.isSuccess ? 3500 : undefined);
 
       if (
         result.status === "queued" ||
+        result.status === "granted-manual-access" ||
         result.status === "already-unlocked" ||
         result.status === "already-pending"
       ) {
@@ -469,6 +548,7 @@ function MapContent() {
         activeCharOriginRef.current = null;
         activeRunIdRef.current = null;
         progressionCodeCacheRef.current.invalidate();
+        clearCodeMessageTimer();
         setCodeMessage("");
         setCodeMessageSuccess(false);
         setCodeInput("");
@@ -489,7 +569,7 @@ function MapContent() {
       }
     });
     return () => unsubscribe();
-  }, [invalidateNarrativeState]);
+  }, [clearCodeMessageTimer, invalidateNarrativeState]);
 
   // Real-time synchronization for Character, Locations, and Unlocked Sub-Areas
   useEffect(() => {
@@ -724,7 +804,13 @@ function MapContent() {
         await processNextPendingMapProgression({
           character,
           locations,
+          autoRetryTransientErrors: true,
           skipUnlockAnimation: animatedFlagsRef.current.has(pendingFlag),
+          onLookupStatusChange: (pending) => {
+            if (!isStale()) {
+              setIsStoryLookupPending(pending);
+            }
+          },
           onUnlockAnimation: async (newlyUnlocked) => {
             animatedFlagsRef.current.add(pendingFlag);
             await new Promise(resolve => window.setTimeout(resolve, 1000));
@@ -749,7 +835,7 @@ function MapContent() {
             storyAbortRef.current = controller;
             try {
               return await fetchMandatoryProgressionStory<StoryEvent>({
-                timeoutMs: LOAD_TIMEOUTS.STORY_MS,
+                timeoutMs: LOAD_TIMEOUTS.PROGRESSION_STORY_MS,
                 label: 'Progression story lookup',
                 isStale,
                 fetchStory: (signal) => {
@@ -767,7 +853,7 @@ function MapContent() {
                     },
                     {
                       signal: controller.signal,
-                      timeoutMs: LOAD_TIMEOUTS.STORY_MS,
+                      timeoutMs: LOAD_TIMEOUTS.PROGRESSION_STORY_MS,
                       rejectEmptyResponse: true,
                     }
                   ).finally(() => {
@@ -914,33 +1000,33 @@ function MapContent() {
           storyAbortRef.current?.abort();
           storyAbortRef.current = controller;
           try {
-            return await fetchMandatoryProgressionStory<StoryEvent>({
-              timeoutMs: LOAD_TIMEOUTS.STORY_MS,
-              label: 'Progression story retry',
-              isStale,
-              fetchStory: (signal) => {
-                const onOuterAbort = () => controller.abort(signal.reason);
-                if (signal.aborted) {
-                  controller.abort(signal.reason);
-                } else {
-                  signal.addEventListener('abort', onOuterAbort, { once: true });
-                }
-                return callApi<StoryEvent | null>(
-                  'getStoryForTrigger',
-                  {
-                    trigger: 'ON_OBJECT_CONDITIONS',
-                    triggerCondition: flag,
-                  },
-                  {
-                    signal: controller.signal,
-                    timeoutMs: LOAD_TIMEOUTS.STORY_MS,
-                    rejectEmptyResponse: true,
+              return await fetchMandatoryProgressionStory<StoryEvent>({
+                timeoutMs: LOAD_TIMEOUTS.PROGRESSION_STORY_MS,
+                label: 'Progression story retry',
+                isStale,
+                fetchStory: (signal) => {
+                  const onOuterAbort = () => controller.abort(signal.reason);
+                  if (signal.aborted) {
+                    controller.abort(signal.reason);
+                  } else {
+                    signal.addEventListener('abort', onOuterAbort, { once: true });
                   }
-                ).finally(() => {
-                  signal.removeEventListener('abort', onOuterAbort);
-                });
-              },
-            });
+                  return callApi<StoryEvent | null>(
+                    'getStoryForTrigger',
+                    {
+                      trigger: 'ON_OBJECT_CONDITIONS',
+                      triggerCondition: flag,
+                    },
+                    {
+                      signal: controller.signal,
+                      timeoutMs: LOAD_TIMEOUTS.PROGRESSION_STORY_MS,
+                      rejectEmptyResponse: true,
+                    }
+                  ).finally(() => {
+                    signal.removeEventListener('abort', onOuterAbort);
+                  });
+                },
+              });
           } finally {
             if (storyAbortRef.current === controller) {
               storyAbortRef.current = null;
@@ -1160,13 +1246,17 @@ function MapContent() {
   }
 
   if (storyRecovery) {
+    const recoveryKey = normalizeFlag(storyRecovery.flag);
+    const isManualFlag = (character.manualProgressionFlags || []).some(
+      (flag) => typeof flag === 'string' && normalizeFlag(flag) === recoveryKey
+    );
     return (
       <StoryRecoveryModal
         kind={storyRecovery.kind}
         hasStoryId={Boolean(storyRecovery.storyId)}
         isRetrying={storyRecovery.isRetrying}
         retryFailed={storyRecovery.retryFailed}
-        hasVictoryContext
+        hasVictoryContext={!isManualFlag}
         onRetry={() => void handleRetryStoryRecovery()}
         onLogout={() => void handleLogoutFromRecovery()}
         isGM={user?.email === "oliveru1996@gmail.com"}
@@ -1227,83 +1317,22 @@ function MapContent() {
               </div>
               <div className="flex flex-col items-start gap-2 lg:items-end">
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex flex-col gap-1.5">
-                    <div
-                      role="tablist"
-                      aria-label="Code type"
-                      className="inline-flex w-fit rounded-lg border border-gray-700 bg-gray-900 p-0.5"
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={codeMode === "progression"}
-                        disabled={isRedeeming}
-                        onClick={() => {
-                          setCodeMode("progression");
-                          setCodeMessage("");
-                          setCodeMessageSuccess(false);
-                        }}
-                        className={classNames(
-                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
-                          codeMode === "progression"
-                            ? "bg-blue-600 text-white"
-                            : "text-gray-300 hover:text-white"
-                        )}
-                      >
-                        {PROGRESSION_CODE_MODE_LABEL}
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={codeMode === "teacher"}
-                        disabled={isRedeeming}
-                        onClick={() => {
-                          setCodeMode("teacher");
-                          setCodeMessage("");
-                          setCodeMessageSuccess(false);
-                        }}
-                        className={classNames(
-                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
-                          codeMode === "teacher"
-                            ? "bg-blue-600 text-white"
-                            : "text-gray-300 hover:text-white"
-                        )}
-                      >
-                        {TEACHER_CODE_MODE_LABEL}
-                      </button>
-                    </div>
-                    <form
-                      onSubmit={
-                        codeMode === "teacher" ? handleCodeSubmit : handleProgressionCodeSubmit
-                      }
-                      className="flex min-w-0 gap-2"
-                    >
-                      <input
-                        aria-label={
-                          codeMode === "teacher"
-                            ? TEACHER_CODE_MODE_LABEL
-                            : PROGRESSION_CODE_MODE_LABEL
-                        }
-                        autoComplete="off"
-                        value={codeInput}
-                        onChange={event => setCodeInput(event.target.value)}
-                        placeholder={
-                          codeMode === "teacher"
-                            ? "Enter your access code"
-                            : "Enter a progression code"
-                        }
-                        className="h-10 w-44 rounded-lg border border-gray-700 bg-gray-800 px-3 text-sm text-white placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:w-52"
-                      />
-                      <button type="submit" disabled={isRedeeming} className={`${topActionClass} disabled:cursor-wait disabled:opacity-60`}>
-                        {isRedeeming ? "Checking..." : "Unlock"}
-                      </button>
-                    </form>
-                    <p className="max-w-xs text-[11px] text-gray-400 sm:max-w-sm">
-                      {codeMode === "teacher"
-                        ? TEACHER_CODE_MODE_DESCRIPTION
-                        : PROGRESSION_CODE_MODE_DESCRIPTION}
-                    </p>
-                  </div>
+                  <form
+                    onSubmit={handleUnifiedCodeSubmit}
+                    className="flex min-w-0 gap-2"
+                  >
+                    <input
+                      aria-label={UNIFIED_CODE_ARIA_LABEL}
+                      autoComplete="off"
+                      value={codeInput}
+                      onChange={event => setCodeInput(event.target.value)}
+                      placeholder={UNIFIED_CODE_PLACEHOLDER}
+                      className="h-10 w-44 rounded-lg border border-gray-700 bg-gray-800 px-3 text-sm text-white placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:w-52"
+                    />
+                    <button type="submit" disabled={isRedeeming} className={`${topActionClass} disabled:cursor-wait disabled:opacity-60`}>
+                      {isRedeeming ? UNIFIED_CODE_CHECKING_LABEL : UNIFIED_CODE_BUTTON_LABEL}
+                    </button>
+                  </form>
                   <Link href="/character" className={topActionClass}><GameIcon name="character" fallback="🦉" size="md" className="mr-1.5" />Character</Link>
                   <Link href="/" className={topActionClass}><GameIcon name="home" fallback="🏠" size="md" className="mr-1.5" />Home</Link>
                 </div>
@@ -1323,6 +1352,11 @@ function MapContent() {
                       {isRetryingAccessGrants ? "Retrying..." : "Try again"}
                     </button>
                   </div>
+                )}
+                {isStoryLookupPending && !codeMessage && (
+                  <p role="status" aria-live="polite" className="text-xs font-medium text-gray-300">
+                    Updating your map...
+                  </p>
                 )}
                 {codeMessage && (
                   <p

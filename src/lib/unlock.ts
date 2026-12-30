@@ -3,11 +3,12 @@ import {
   Character,
   CharacterSkills,
   EncounterDoc,
+  FlagLogic,
   GameLocation,
   SubArea,
   UnlockedSubArea,
 } from "@/types/game";
-import { evaluateFlagLogic } from "@/lib/flagLogic";
+import { evaluateFlagLogic, normalizeFlag } from "@/lib/flagLogic";
 import {
   filterAccessGrantsForRun,
   filterUnlockedSubAreasForRun,
@@ -20,6 +21,59 @@ export type UnlockStatus =
     | { locked: false }
     | { locked: true; reason: 'story'; }
     | { locked: true; reason: 'skills'; missing: { skill: keyof CharacterSkills, required: number }[] };
+
+function extractReferencedFlags(
+  logic: FlagLogic | string | string[] | undefined | null
+): Set<string> {
+  const referenced = new Set<string>();
+  if (!logic) return referenced;
+
+  const addFromExpression = (expr: string) => {
+    const tokens = expr
+      .replace(/\(/g, ' ')
+      .replace(/\)/g, ' ')
+      .replace(/&&/g, ' ')
+      .replace(/\|\|/g, ' ')
+      .replace(/,/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const token of tokens) {
+      const upper = token.toUpperCase();
+      if (upper === 'AND' || upper === 'OR') continue;
+      const normalized = normalizeFlag(token);
+      if (normalized) referenced.add(normalized);
+    }
+  };
+
+  if (Array.isArray(logic)) {
+    for (const flag of logic) {
+      const normalized = normalizeFlag(flag);
+      if (normalized) referenced.add(normalized);
+    }
+    return referenced;
+  }
+
+  if (typeof logic === 'string') {
+    addFromExpression(logic);
+    return referenced;
+  }
+
+  if (typeof logic === 'object') {
+    if (Array.isArray(logic.groups) && logic.groups.length > 0) {
+      for (const group of logic.groups) {
+        if (!Array.isArray(group?.flags)) continue;
+        for (const flag of group.flags) {
+          const normalized = normalizeFlag(flag);
+          if (normalized) referenced.add(normalized);
+        }
+      }
+    } else if (typeof logic.expressionText === 'string' && logic.expressionText.trim()) {
+      addFromExpression(logic.expressionText);
+    }
+  }
+
+  return referenced;
+}
 
 export function isValidShopEncounter(
   encounter: Pick<EncounterDoc, 'encounterType'> | null | undefined
@@ -59,6 +113,19 @@ export function getUnlockStatus(
     const passesFlags = evaluateFlagLogic(targetLogic, playerFlags);
     if (!passesFlags) {
       return { locked: true, reason: 'story' };
+    }
+
+    // Exceptional manual code access (locations only): once story logic is satisfied
+    // (preserving compound AND/OR rules), a directly referenced manual progression flag
+    // bypasses that location's mathematical skill requirements without affecting sub-areas.
+    if (!('locationId' in item) && Array.isArray(character.manualProgressionFlags) && character.manualProgressionFlags.length > 0) {
+      const referencedFlags = extractReferencedFlags(targetLogic);
+      const hasMatchingManualFlag = character.manualProgressionFlags.some(
+        (flag) => typeof flag === 'string' && referencedFlags.has(normalizeFlag(flag))
+      );
+      if (hasMatchingManualFlag) {
+        return { locked: false };
+      }
     }
   }
 

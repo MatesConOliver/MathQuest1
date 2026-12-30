@@ -13,13 +13,15 @@ import {
   buildPendingProgressionFlagTransactionUpdate,
   buildProgressionCodeIndex,
   classifyProgressionCodeSkillOutcome,
+  CODE_MSG_ACCEPTED,
+  CODE_MSG_ALREADY_UNLOCKED,
+  CODE_MSG_CONNECTION_ERROR,
   createProgressionCodeCache,
   extractEligibleEncounterStoryFlag,
   getProgressionCodeStudentMessage,
-  PROGRESSION_CODE_MODE_DESCRIPTION,
+  type PendingProgressionQueueOutcome,
   redeemProgressionCodeCore,
   resolveProgressionCodeFromIndex,
-  TEACHER_CODE_MODE_DESCRIPTION,
   validateProgressionCodeInput,
 } from '../progressionCodes';
 import { validateAccessCodeInput } from '../accessCodes';
@@ -248,7 +250,7 @@ function makeInMemoryCharStore(initial: Character | null) {
     expectedRunId: string | null,
     canonicalFlag: string
   ) => {
-    let skippedStatus: 'queued' | 'already-unlocked' | 'already-pending' | null = null;
+    let skippedStatus: PendingProgressionQueueOutcome | null = null;
     const txRes = await updateCharacterIfRunMatchesCore({
       charRef: { id: 'char' },
       expectedRunId,
@@ -394,7 +396,7 @@ test('R5.3B-A06', 'Collapses identical duplicate configured flags and fails safe
 /*  GROUP B — PROGRESSION                                                     */
 /* -------------------------------------------------------------------------- */
 
-test('R5.3B-B01', 'Manual redemption works without prior victory and respects shared library_exit + Algebra >= 10 semantics', async () => {
+test('R5.3B-B01', 'Manual redemption works without prior victory and grants exceptional location access (R5.4) while automatic progression keeps skill gates', async () => {
   const store = makeInMemoryCharStore(makeCharacter({ encounterWins: {}, skills: { algebra: 5, functions: 0, geometry: 0, probabilityAndStatistics: 0, calculus: 0 } }));
   const cache = createProgressionCodeCache();
 
@@ -413,11 +415,12 @@ test('R5.3B-B01', 'Manual redemption works without prior victory and respects sh
   assert.equal(res.canonicalFlag, 'library_exit');
   assert.equal(res.skillOutcome, 'partial-skill-locked');
   assert.deepEqual(store.getChar()?.pendingProgressionFlags, ['library_exit']);
+  assert.deepEqual(store.getChar()?.manualProgressionFlags, ['library_exit']);
   assert.deepEqual(store.getChar()?.storyFlags, [], 'Must NOT prematurely insert into storyFlags');
 
   const feedback = getProgressionCodeStudentMessage(res);
   assert.equal(feedback.isSuccess, true);
-  assert.match(feedback.message, /higher mathematical skills/i);
+  assert.equal(feedback.message, CODE_MSG_ACCEPTED);
 
   // Process through existing map pipeline and confirm unlock animation runs
   let animationRanFor: string[] = [];
@@ -440,20 +443,21 @@ test('R5.3B-B01', 'Manual redemption works without prior victory and respects sh
   assert.ok(animationRanFor.includes('loc_poly'));
   assert.ok(animationRanFor.includes('loc_fib'));
 
-  // With Algebra 5: Polynomial Ridge unlocked, Fibonacci Forest still skill-locked
+  // R5.4: Manual library_exit opens both Polynomial Ridge and Fibonacci Forest even at Algebra 5
   const afterChar = store.getChar()!;
   assert.equal(getUnlockStatus(POLY_LOC, afterChar).locked, false);
-  const fibStatus = getUnlockStatus(FIB_LOC, afterChar);
-  assert.equal(fibStatus.locked, true);
-  if (fibStatus.locked) assert.equal(fibStatus.reason, 'skills');
+  assert.equal(getUnlockStatus(FIB_LOC, afterChar).locked, false);
   assert.ok(afterChar.storyFlags.includes('library_exit'));
 
-  // Later skill increase unlocks Fibonacci Forest without redeeming again
-  const upgradedChar: Character = {
+  // Automatic progression ALONE (without manualProgressionFlags) still keeps Fibonacci Forest skill-locked
+  const autoOnlyChar: Character = {
     ...afterChar,
-    skills: { ...afterChar.skills, algebra: 10 },
+    manualProgressionFlags: [],
   };
-  assert.equal(getUnlockStatus(FIB_LOC, upgradedChar).locked, false);
+  assert.equal(getUnlockStatus(POLY_LOC, autoOnlyChar).locked, false);
+  const fibAutoStatus = getUnlockStatus(FIB_LOC, autoOnlyChar);
+  assert.equal(fibAutoStatus.locked, true);
+  if (fibAutoStatus.locked) assert.equal(fibAutoStatus.reason, 'skills');
 });
 
 test('R5.3B-B02', 'Algebra == 10 and Algebra > 10 unlock both Polynomial Ridge and Fibonacci Forest immediately', () => {
@@ -468,7 +472,7 @@ test('R5.3B-B02', 'Algebra == 10 and Algebra > 10 unlock both Polynomial Ridge a
   }
 });
 
-test('R5.3B-B03', 'All-skill-locked outcome reports clear skill message instead of invalid code', () => {
+test('R5.3B-B03', 'All-skill-locked outcome reports concise R5.4 accepted message instead of invalid code', () => {
   const char = makeCharacter({
     skills: { algebra: 2, functions: 0, geometry: 0, probabilityAndStatistics: 0, calculus: 0 },
   });
@@ -480,7 +484,7 @@ test('R5.3B-B03', 'All-skill-locked outcome reports clear skill message instead 
     skillOutcome: outcome,
   });
   assert.equal(msg.isSuccess, true);
-  assert.equal(msg.message, 'Code accepted! Some areas still require higher mathematical skills.');
+  assert.equal(msg.message, CODE_MSG_ACCEPTED);
 });
 
 test('R5.3B-B04', 'AND, OR, and structured flagLogic requirements remain enforced unchanged', () => {
@@ -615,23 +619,43 @@ test('R5.3B-B05', 'Automatic boss and normal enemy victory progression still wor
 /*  GROUP C — IDEMPOTENCY AND RECOVERY                                        */
 /* -------------------------------------------------------------------------- */
 
-test('R5.3B-C01', 'Already completed or already pending flags are idempotent and perform zero writes', async () => {
-  const completedStore = makeInMemoryCharStore(makeCharacter({ storyFlags: ['LIBRARY_EXIT'] }));
+test('R5.3B-C01', 'Automatic storyFlags allow one-time manual upgrade without re-queueing; repeated manual entries perform zero writes (R5.4)', async () => {
+  const autoStore = makeInMemoryCharStore(makeCharacter({ storyFlags: ['LIBRARY_EXIT'], manualProgressionFlags: [] }));
   const cache = createProgressionCodeCache();
-  const r1 = await redeemProgressionCodeCore({
+  // First manual entry upgrades existing automatic flag without touching pendingProgressionFlags
+  const rUpgrade = await redeemProgressionCodeCore({
     rawInput: 'library_exit',
     uid: 'student_1',
     expectedRunId: 'run-1',
     cache,
     loadEncounters: async () => ({ encounters: SYNTHETIC_ENCOUNTERS }),
-    persistPendingFlag: completedStore.persistPendingFlag,
+    persistPendingFlag: autoStore.persistPendingFlag,
   });
-  assert.equal(r1.status, 'already-unlocked');
-  assert.equal(completedStore.getWriteCount(), 0);
-  assert.equal(getProgressionCodeStudentMessage(r1).message, 'You have already used this progression code.');
+  assert.equal(rUpgrade.status, 'granted-manual-access');
+  assert.equal(autoStore.getWriteCount(), 1);
+  assert.deepEqual(autoStore.getChar()?.pendingProgressionFlags, []);
+  assert.deepEqual(autoStore.getChar()?.manualProgressionFlags, ['library_exit']);
+  assert.equal(getProgressionCodeStudentMessage(rUpgrade).message, CODE_MSG_ACCEPTED);
 
+  // Second manual entry performs ZERO writes
+  const rRepeat = await redeemProgressionCodeCore({
+    rawInput: 'library_exit',
+    uid: 'student_1',
+    expectedRunId: 'run-1',
+    cache,
+    loadEncounters: async () => ({ encounters: SYNTHETIC_ENCOUNTERS }),
+    persistPendingFlag: autoStore.persistPendingFlag,
+  });
+  assert.equal(rRepeat.status, 'already-unlocked');
+  assert.equal(autoStore.getWriteCount(), 1);
+  assert.equal(getProgressionCodeStudentMessage(rRepeat).message, CODE_MSG_ALREADY_UNLOCKED);
+
+  // Already pending AND already manual performs ZERO writes
   const pendingStore = makeInMemoryCharStore(
-    makeCharacter({ pendingProgressionFlags: ['library_exit', 'other_pending'] })
+    makeCharacter({
+      pendingProgressionFlags: ['library_exit', 'other_pending'],
+      manualProgressionFlags: ['library_exit'],
+    })
   );
   const r2 = await redeemProgressionCodeCore({
     rawInput: 'LIBRARY_EXIT',
@@ -701,7 +725,7 @@ test('R5.3B-C03', 'Network failure before commit leaves state clean; retry after
   assert.deepEqual(store.getChar()?.pendingProgressionFlags, []);
   assert.equal(
     getProgressionCodeStudentMessage(failRes).message,
-    "We couldn't check your code right now. Please try again."
+    CODE_MSG_CONNECTION_ERROR
   );
 
   // 2. Ambiguous commit (actually wrote on server, client received network error)
@@ -847,7 +871,7 @@ test('R5.3B-C05', 'Truncated index uses exact fallback query and never falsely r
 /*  GROUP D — ISOLATION & NO EXTRA REWARDS                                    */
 /* -------------------------------------------------------------------------- */
 
-test('R5.3B-D01', 'Manual progression code redemption grants ZERO extra rewards and writes ONLY pendingProgressionFlags', async () => {
+test('R5.3B-D01', 'Manual progression code redemption grants ZERO extra rewards and writes ONLY pendingProgressionFlags and manualProgressionFlags (R5.4)', async () => {
   const before = makeCharacter({
     xp: 20,
     gold: 75,
@@ -875,6 +899,7 @@ test('R5.3B-D01', 'Manual progression code redemption grants ZERO extra rewards 
   assert.equal(res.status, 'queued');
   const after = store.getChar()!;
   assert.deepEqual(after.pendingProgressionFlags, ['unrelated_flag', 'library_exit']);
+  assert.deepEqual(after.manualProgressionFlags, ['library_exit']);
   assert.deepEqual(after.storyFlags, before.storyFlags);
   assert.deepEqual(after.encounterWins, before.encounterWins);
   assert.equal(after.xp, before.xp);
@@ -889,7 +914,7 @@ test('R5.3B-D01', 'Manual progression code redemption grants ZERO extra rewards 
   assert.deepEqual(after.pkmAchievements, before.pkmAchievements);
 });
 
-test('R5.3B-D02', 'Teacher Access Code bypasses math skills; Progression Code does not; identical text respects selected mode', () => {
+test('R5.3B-D02', 'Unified single input checks encounter progression first and preserves GM Access Grants; automatic flags keep skill gates (R5.4)', () => {
   const char = makeCharacter({
     skills: { algebra: 5, functions: 0, geometry: 0, probabilityAndStatistics: 0, calculus: 0 },
   });
@@ -900,30 +925,25 @@ test('R5.3B-D02', 'Teacher Access Code bypasses math skills; Progression Code do
   // Teacher grant bypasses BOTH story and Algebra >= 10
   assert.equal(getUnlockStatus(FIB_LOC, char, undefined, teacherGrant).locked, false);
 
-  // Progression flag alone cannot bypass Algebra >= 10
-  const withProgFlag: Character = { ...char, storyFlags: ['library_exit'] };
-  const status = getUnlockStatus(FIB_LOC, withProgFlag);
+  // Automatic progression flag alone cannot bypass Algebra >= 10
+  const withAutoFlag: Character = { ...char, storyFlags: ['library_exit'], manualProgressionFlags: [] };
+  const status = getUnlockStatus(FIB_LOC, withAutoFlag);
   assert.equal(status.locked, true);
   if (status.locked) assert.equal(status.reason, 'skills');
 
-  // Same code string ("SHARED_CODE"): Teacher mode checks redeemAccessCode; Progression mode checks encounters
-  assert.ok(mapPageSrc.includes('codeMode === "teacher" ? handleCodeSubmit : handleProgressionCodeSubmit'));
-  assert.equal(
-    PROGRESSION_CODE_MODE_DESCRIPTION,
-    'Enter a progression code to unlock new paths. Skill requirements still apply.'
-  );
-  assert.equal(
-    TEACHER_CODE_MODE_DESCRIPTION,
-    'Enter a code from your teacher to access a region or area directly.'
-  );
-  assert.ok(mapPageSrc.includes('PROGRESSION_CODE_MODE_DESCRIPTION'));
-  assert.ok(mapPageSrc.includes('TEACHER_CODE_MODE_DESCRIPTION'));
-  // handleCodeSubmit remains strictly isolated to redeemAccessCode with no fallback to progression codes
+  // Manual progression flag bypasses skill requirement for directly associated location
+  const withManualFlag: Character = { ...char, storyFlags: ['library_exit'], manualProgressionFlags: ['library_exit'] };
+  assert.equal(getUnlockStatus(FIB_LOC, withManualFlag).locked, false);
+
+  // Unified single-input UI replaces two-tab mode selector
+  assert.ok(mapPageSrc.includes('onSubmit={handleUnifiedCodeSubmit}'));
+  assert.equal(mapPageSrc.includes('role="tablist"'), false);
+  // handleCodeSubmit remains strictly isolated to teacher redeemAccessCode path
   const teacherBlock = mapPageSrc.match(/const handleCodeSubmit = async[\s\S]*?\n  \};/);
   assert.ok(teacherBlock);
-  assert.ok(teacherBlock![0].includes("callApi<RedeemAccessCodeResponse>('redeemAccessCode'"));
-  assert.equal(teacherBlock![0].includes('handleProgressionCodeSubmit'), false);
+  assert.ok(teacherBlock![0].includes('redeemTeacherAccessCode('));
   assert.equal(teacherBlock![0].includes('redeemProgressionCodeCore'), false);
+  assert.ok(mapPageSrc.includes("callApi<RedeemAccessCodeResponse>('redeemAccessCode'"));
 });
 
 test('R5.3B-D03', 'No browser storage catalogue, no logging of codes/UIDs/tokens, and no map-mount encounter preload', () => {
@@ -936,8 +956,8 @@ test('R5.3B-D03', 'No browser storage catalogue, no logging of codes/UIDs/tokens
   assert.equal(progCodesCodeOnly.includes('console.error'), false);
   assert.equal(progCodesCodeOnly.includes('console.warn'), false);
 
-  // Encounters collection query appears inside handleProgressionCodeSubmit only, not in mount effects
-  const progHandlerBlock = mapPageSrc.match(/const handleProgressionCodeSubmit = async[\s\S]*?\n  \};/);
+  // Encounters collection query appears inside handleUnifiedCodeSubmit only, not in mount effects
+  const progHandlerBlock = mapPageSrc.match(/const handleUnifiedCodeSubmit = async[\s\S]*?\n  \};/);
   assert.ok(progHandlerBlock);
   assert.ok(progHandlerBlock![0].includes('limit(MAX_PROGRESSION_ENCOUNTER_DOCS)'));
   assert.equal(mapPageSrc.includes('getDocs(collection(db, "encounters"))'), false);

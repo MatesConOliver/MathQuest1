@@ -3,15 +3,16 @@ import { isStaleRunError, normalizeRunId, runIdsMatch } from './characterRun';
 import { normalizeFlag } from './flagLogic';
 import { getUnlockStatus } from './unlock';
 
-export type CodeRedemptionMode = 'progression' | 'teacher';
+export const UNIFIED_CODE_PLACEHOLDER = 'Enter code';
+export const UNIFIED_CODE_ARIA_LABEL = 'Enter code';
+export const UNIFIED_CODE_BUTTON_LABEL = 'Unlock';
+export const UNIFIED_CODE_CHECKING_LABEL = 'Checking...';
 
-export const PROGRESSION_CODE_MODE_LABEL = 'Progression Code';
-export const TEACHER_CODE_MODE_LABEL = 'Teacher Access Code';
-
-export const PROGRESSION_CODE_MODE_DESCRIPTION =
-  'Enter a progression code to unlock new paths. Skill requirements still apply.';
-export const TEACHER_CODE_MODE_DESCRIPTION =
-  'Enter a code from your teacher to access a region or area directly.';
+export const CODE_MSG_ACCEPTED = 'Code accepted!';
+export const CODE_MSG_ALREADY_UNLOCKED = 'Already unlocked.';
+export const CODE_MSG_INVALID = 'Invalid code.';
+export const CODE_MSG_CONNECTION_ERROR = 'Connection error. Try again.';
+export const CODE_MSG_STALE_RUN = 'Please enter the code again.';
 
 export const PROGRESSION_CODE_CACHE_TTL_MS = 5 * 60 * 1000;
 export const MAX_PROGRESSION_ENCOUNTER_DOCS = 500;
@@ -280,14 +281,24 @@ export function classifyProgressionCodeSkillOutcome(
   return 'partial-skill-locked';
 }
 
-export type PendingProgressionQueueOutcome = 'queued' | 'already-unlocked' | 'already-pending';
+export type PendingProgressionQueueOutcome =
+  | 'queued'
+  | 'granted-manual-access'
+  | 'already-unlocked'
+  | 'already-pending';
 
 /**
- * Builds the pure atomic transaction update payload for queueing a validated
- * canonical story flag in `pendingProgressionFlags`.
+ * Builds the pure atomic transaction update payload for redeeming a validated
+ * canonical encounter `winRewardStoryFlag` manually on the World Map.
  *
- * - Checks live `storyFlags` and `pendingProgressionFlags` case-insensitively.
- * - Preserves all unrelated pending flags, story progression, rewards, and stats.
+ * - Checks live `manualProgressionFlags`, `storyFlags`, and `pendingProgressionFlags`
+ *   case-insensitively.
+ * - If already recorded in `manualProgressionFlags`, skips with zero writes.
+ * - If already earned automatically (`storyFlags`) or already queued
+ *   (`pendingProgressionFlags`), records `manualProgressionFlags` ONLY so no
+ *   duplicate story, first-victory animation, or reward is ever triggered.
+ * - If never earned before, atomically queues `pendingProgressionFlags` AND
+ *   records `manualProgressionFlags`.
  * - Never writes `storyFlags`, `encounterWins`, XP, gold, items, skills, HP,
  *   Pokemáticos entries, or teacher access grants.
  */
@@ -302,16 +313,40 @@ export function buildPendingProgressionFlagTransactionUpdate(
 } {
   const targetKey = normalizeFlag(canonicalFlag);
 
-  const storyFlags = Array.isArray(currentData.storyFlags) ? currentData.storyFlags : [];
-  if (storyFlags.some((f) => typeof f === 'string' && normalizeFlag(f) === targetKey)) {
-    return { action: 'skip', status: 'already-unlocked' };
-  }
+  const manualFlags = Array.isArray(currentData.manualProgressionFlags)
+    ? currentData.manualProgressionFlags
+    : [];
+  const hasManual = manualFlags.some(
+    (f) => typeof f === 'string' && normalizeFlag(f) === targetKey
+  );
 
   const pendingFlags = Array.isArray(currentData.pendingProgressionFlags)
     ? currentData.pendingProgressionFlags
     : [];
-  if (pendingFlags.some((f) => typeof f === 'string' && normalizeFlag(f) === targetKey)) {
-    return { action: 'skip', status: 'already-pending' };
+  const hasPending = pendingFlags.some(
+    (f) => typeof f === 'string' && normalizeFlag(f) === targetKey
+  );
+
+  const storyFlags = Array.isArray(currentData.storyFlags) ? currentData.storyFlags : [];
+  const hasStory = storyFlags.some(
+    (f) => typeof f === 'string' && normalizeFlag(f) === targetKey
+  );
+
+  if (hasManual) {
+    return {
+      action: 'skip',
+      status: hasPending ? 'already-pending' : 'already-unlocked',
+    };
+  }
+
+  if (hasStory || hasPending) {
+    return {
+      action: 'update',
+      status: 'granted-manual-access',
+      data: {
+        manualProgressionFlags: buildArrayUnion(canonicalFlag),
+      },
+    };
   }
 
   return {
@@ -319,12 +354,14 @@ export function buildPendingProgressionFlagTransactionUpdate(
     status: 'queued',
     data: {
       pendingProgressionFlags: buildArrayUnion(canonicalFlag),
+      manualProgressionFlags: buildArrayUnion(canonicalFlag),
     },
   };
 }
 
 export type RedeemProgressionCodeStatus =
   | 'queued'
+  | 'granted-manual-access'
   | 'already-unlocked'
   | 'already-pending'
   | 'invalid'
@@ -340,56 +377,40 @@ export interface RedeemProgressionCodeResult {
 }
 
 /**
- * Returns the student-friendly English message for a progression code redemption outcome.
+ * Returns the short, jargon-free student message for a progression code outcome.
  */
 export function getProgressionCodeStudentMessage(
   result: RedeemProgressionCodeResult
 ): { message: string; isSuccess: boolean } {
   switch (result.status) {
     case 'queued':
-      if (result.skillOutcome === 'all-skill-locked') {
-        return {
-          message: 'Code accepted! Some areas still require higher mathematical skills.',
-          isSuccess: true,
-        };
-      }
-      if (result.skillOutcome === 'partial-skill-locked') {
-        return {
-          message:
-            'Progression code accepted! Check your map for new paths. Some areas still require higher mathematical skills.',
-          isSuccess: true,
-        };
-      }
+    case 'granted-manual-access':
       return {
-        message: 'Progression code accepted! Check your map for new paths.',
+        message: CODE_MSG_ACCEPTED,
         isSuccess: true,
       };
     case 'already-unlocked':
-      return {
-        message: 'You have already used this progression code.',
-        isSuccess: true,
-      };
     case 'already-pending':
       return {
-        message: 'You have already used this progression code. Your map is updating now.',
+        message: CODE_MSG_ALREADY_UNLOCKED,
         isSuccess: true,
       };
     case 'stale-run':
       return {
-        message: 'Your character has changed. Please enter the code again.',
+        message: CODE_MSG_STALE_RUN,
         isSuccess: false,
       };
     case 'service-unavailable':
     case 'network-error':
       return {
-        message: "We couldn't check your code right now. Please try again.",
+        message: CODE_MSG_CONNECTION_ERROR,
         isSuccess: false,
       };
     case 'ambiguous':
     case 'invalid':
     default:
       return {
-        message: 'This progression code is not valid.',
+        message: CODE_MSG_INVALID,
         isSuccess: false,
       };
   }

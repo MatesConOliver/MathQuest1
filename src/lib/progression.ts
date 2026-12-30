@@ -245,6 +245,14 @@ export function classifyStoryLookupError(error: unknown): StoryLookupErrorReason
 }
 
 /**
+ * Only transient timeout and connectivity failures qualify for a single silent
+ * automatic retry during mandatory progression story lookup.
+ */
+export function isRetryableStoryLookupError(reason: StoryLookupErrorReason): boolean {
+  return reason === 'timeout' || reason === 'network';
+}
+
+/**
  * Executes a mandatory progression story lookup with a bounded end-to-end timeout
  * (covering auth token retrieval as well as HTTP transport), cancellation checks,
  * and strict distinction between "no story" and any error/timeout/invalid payload.
@@ -378,6 +386,21 @@ export function applyPendingFlagToCharacter(
 }
 
 /**
+ * Records a manually entered progression flag locally so exceptional location
+ * access reflects immediately before the next Firestore snapshot arrives.
+ */
+export function applyManualProgressionFlagToCharacter(
+  prev: Character | null,
+  flag: string
+): Character | null {
+  if (!prev) return null;
+  return {
+    ...prev,
+    manualProgressionFlags: [...new Set([...(prev.manualProgressionFlags || []), flag])],
+  };
+}
+
+/**
  * Removes only the processed `flag` from `pendingProgressionFlags` and optionally
  * records `storyId` in `completedStoryEvents`. Preserves all other flags and events.
  */
@@ -446,8 +469,10 @@ export async function processNextPendingMapProgression(params: {
     error: unknown,
     storyId?: string
   ) => void;
+  onLookupStatusChange?: (isPending: boolean) => void;
   isStale?: () => boolean;
   skipUnlockAnimation?: boolean;
+  autoRetryTransientErrors?: boolean;
 }): Promise<ProcessPendingProgressionResult> {
   if (params.isStale?.()) {
     return {
@@ -476,13 +501,62 @@ export async function processNextPendingMapProgression(params: {
     pendingFlag
   );
   const alreadyAppliedFlag = (params.character.storyFlags || []).includes(pendingFlag);
-
-  if (
+  const willPlayUnlockAnimation =
     !params.skipUnlockAnimation &&
     !alreadyAppliedFlag &&
     unlockedLocations.length > 0 &&
-    params.onUnlockAnimation
-  ) {
+    Boolean(params.onUnlockAnimation);
+
+  const runStoryLookupOnce = async (
+    flag: string
+  ): Promise<StoryLookupResult<{ id: string; scenes?: unknown[] }>> => {
+    try {
+      const raw = await params.fetchStoryForFlag(flag);
+      return isStoryLookupResult(raw)
+        ? raw
+        : classifyStoryLookupResponse<{ id: string; scenes?: unknown[] }>(raw);
+    } catch (error) {
+      return {
+        status: 'error',
+        reason: classifyStoryLookupError(error),
+        error,
+      };
+    }
+  };
+
+  const runStoryLookup = async (
+    flag: string
+  ): Promise<StoryLookupResult<{ id: string; scenes?: unknown[] }>> => {
+    params.onLookupStatusChange?.(true);
+    try {
+      let result = await runStoryLookupOnce(flag);
+      if (params.isStale?.() || result.status === 'stale') {
+        return { status: 'stale' };
+      }
+      if (
+        params.autoRetryTransientErrors &&
+        result.status === 'error' &&
+        isRetryableStoryLookupError(result.reason)
+      ) {
+        result = await runStoryLookupOnce(flag);
+        if (params.isStale?.() || result.status === 'stale') {
+          return { status: 'stale' };
+        }
+      }
+      return result;
+    } finally {
+      params.onLookupStatusChange?.(false);
+    }
+  };
+
+  // Start read-only mandatory story lookup concurrently with unlock animation so
+  // fast/null responses settle without adding sequential waiting. The story is never
+  // displayed and the flag is never finalized until persistStoryFlag succeeds.
+  const prefetchedLookupPromise = willPlayUnlockAnimation
+    ? runStoryLookup(pendingFlag)
+    : null;
+
+  if (willPlayUnlockAnimation && params.onUnlockAnimation) {
     await params.onUnlockAnimation(unlockedLocations);
     if (params.isStale?.()) {
       return {
@@ -531,19 +605,9 @@ export async function processNextPendingMapProgression(params: {
     };
   }
 
-  let lookupResult: StoryLookupResult<{ id: string; scenes?: unknown[] }>;
-  try {
-    const raw = await params.fetchStoryForFlag(pendingFlag);
-    lookupResult = isStoryLookupResult(raw)
-      ? raw
-      : classifyStoryLookupResponse<{ id: string; scenes?: unknown[] }>(raw);
-  } catch (error) {
-    lookupResult = {
-      status: 'error',
-      reason: classifyStoryLookupError(error),
-      error,
-    };
-  }
+  const lookupResult = prefetchedLookupPromise
+    ? await prefetchedLookupPromise
+    : await runStoryLookup(pendingFlag);
 
   if (params.isStale?.() || lookupResult.status === 'stale') {
     return {
