@@ -106,5 +106,33 @@ service cloud.firestore {
       allow read: if (signedIn() && resource.data.ownerUid == request.auth.uid) || isGM();
       allow update, delete: if isGM();
     }
+
+    // --- STUDENT EXPLANATION REQUESTS (F4: unique per user + question, GM manages queue) ---
+    match /explanationRequests/{requestId} {
+      allow get: if isGM() || (
+        signedIn()
+        && requestId.size() > request.auth.uid.size() + 2
+        && (resource == null || resource.data.ownerUid == request.auth.uid)
+        && requestId[0:request.auth.uid.size() + 2] == request.auth.uid + '__'
+      );
+      allow list: if isGM();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['questionId', 'ownerUid', 'requestedAt'])
+        && request.resource.data.keys().hasAll(['questionId', 'ownerUid', 'requestedAt'])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.questionId is string
+        && request.resource.data.questionId.size() > 0
+        && request.resource.data.questionId.size() <= 200
+        && !request.resource.data.questionId.matches('.*/.*')
+        && requestId == request.auth.uid + '__' + request.resource.data.questionId
+        && request.resource.data.requestedAt == request.time
+        && exists(/databases/$(database)/documents/questions/$(request.resource.data.questionId));
+      allow update, delete: if isGM();
+    }
+
+    // --- PRIVATE GM EXPLANATION DRAFTS (F4: GM only, never readable by students) ---
+    match /explanationDrafts/{questionId} {
+      allow read, write: if isGM();
+    }
   }
 }

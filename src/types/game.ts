@@ -458,3 +458,29 @@ export interface GameReport {
   updatedAt?: any;
 }
 
+// =========================================
+// 💡 EXPLANATION REQUESTS & PRIVATE DRAFTS (F4)
+// =========================================
+
+export interface ExplanationRequestDoc {
+  questionId: string;
+  ownerUid: string;
+  requestedAt: any;
+}
+
+export type ExplanationDraftOrigin = 'ai' | 'manual';
+
+export interface ExplanationDraftDoc {
+  questionId: string;
+  text: string;
+  verifiedCorrectIndex: number | null;
+  isDiscrepancy: boolean;
+  discrepancyNote: string;
+  generatedAt: number | null;
+  updatedAt: any;
+  model: string | null;
+  locationOrder: number | null;
+  origin: ExplanationDraftOrigin;
+  reviewed: boolean;
+  questionSnapshotHash: string;
+}
