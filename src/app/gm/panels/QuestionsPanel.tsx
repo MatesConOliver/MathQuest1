@@ -23,6 +23,15 @@ import { QuestionDoc, ContentBlock, GameLocation } from "@/types/game";
 import { Input } from "@/app/gm/components/Input";
 import { QuestionBatchImporter } from "./QuestionBatchImporter";
 import { IB_MATH_AA_HL_SYLLABUS } from "@/lib/syllabus";
+import {
+  buildLocationTagIndex,
+  buildQuestionTagCounts,
+  formatSearchableLocations,
+  normalizeTag,
+  resolveBatchAiLocationDecision,
+  resolveQuestionLocations,
+  resolveSingleAiLocationOrder,
+} from "@/lib/gmDataIntegrity";
 
 // ==================================================================================
 // 👇 CONTENT BLOCK HELPERS for structured content
@@ -275,6 +284,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       processed: 0,
       generated: 0,
       skipped: 0,
+      ambiguousSkipped: 0,
       errors: 0,
       currentTitle: "",
       currentStatus: "",
@@ -316,116 +326,38 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       return () => unsub();
     }, []);
 
-    // 2. STRICT ACTIVE TAG DERIVATION (Only tags with >= 1 question exist in the list)
-    const tagCountMap = useMemo(() => {
-      const map = new Map<string, number>();
-      allQuestions.forEach((q) => {
-        (q.tags || []).forEach((t) => {
-          if (t && typeof t === "string") {
-            const clean = t.trim();
-            if (clean) {
-              map.set(clean, (map.get(clean) || 0) + 1);
-            }
-          }
-        });
-      });
-      return map;
-    }, [allQuestions]);
+    // 2. ACTIVE TAG DERIVATION (case-insensitive, deduped per question; read-only, never prunes locations)
+    const { normalizedCounts: tagCountMap, sortedTags: sortedActiveTags } = useMemo(
+      () => buildQuestionTagCounts(allQuestions),
+      [allQuestions]
+    );
 
-    const availableTags = useMemo(() => {
-      return Array.from(tagCountMap.keys()).sort((a, b) => a.localeCompare(b));
-    }, [tagCountMap]);
+    const availableTags = useMemo(
+      () => sortedActiveTags.map((t) => t.label),
+      [sortedActiveTags]
+    );
 
-    // 3. AUTO-PRUNE DEAD TAGS FROM LOCATIONS IF THEIR QUESTION COUNT DROPPED TO 0
-    useEffect(() => {
-      if (!hasLoadedAllQuestions || locations.length === 0) return;
-      const validLowerTags = new Set(availableTags.map((t) => t.toLowerCase()));
-
-      locations.forEach(async (loc) => {
-        const assigned = loc.assignedTags || [];
-        const orphaned = assigned.filter((t) => !validLowerTags.has(t.trim().toLowerCase()));
-        if (orphaned.length > 0) {
-          const cleaned = assigned.filter((t) => validLowerTags.has(t.trim().toLowerCase()));
-          try {
-            await updateDoc(doc(db, "locations", loc.id), {
-              assignedTags: cleaned,
-            });
-            console.log(`[QuestionsPanel] Auto-pruned dead tag(s) from Location ${loc.order}:`, orphaned);
-          } catch (e) {
-            console.warn(`[QuestionsPanel] Error auto-cleaning orphaned tags on Loc ${loc.order}:`, e);
-          }
-        }
-      });
-    }, [availableTags, locations, hasLoadedAllQuestions]);
-
-    // 4. RESET ACTIVE TAG FILTER IF PREVIOUSLY SELECTED TAG HAS 0 REMAINING QUESTIONS
+    // 3. Reset dropdown selection quietly if the tag is no longer present in the dropdown options
+    // (Never claims or performs removal from location documents.)
     useEffect(() => {
       if (!hasLoadedAllQuestions || !selectedDropdownTag) return;
-      const tagLower = selectedDropdownTag.trim().toLowerCase();
-      const stillExists = availableTags.some((t) => t.toLowerCase() === tagLower);
+      const tagLower = normalizeTag(selectedDropdownTag);
+      const stillExists = availableTags.some((t) => normalizeTag(t) === tagLower);
       if (!stillExists) {
         setSelectedDropdownTag("");
-        if (dbTagSearch.trim().toLowerCase() === tagLower) {
-          setDbTagSearch("");
-        }
-        setMsg(`ℹ️ Tag '${selectedDropdownTag}' has no remaining questions and was removed.`);
       }
-    }, [availableTags, selectedDropdownTag, dbTagSearch, hasLoadedAllQuestions]);
+    }, [availableTags, selectedDropdownTag, hasLoadedAllQuestions]);
 
-    // Global Mapping: Tag -> Location
-    const tagToLocationMap = useMemo(() => {
-      const map = new Map<string, { id: string; name: string; order: number }>();
-      locations.forEach((l) => {
-        (l.assignedTags || []).forEach((t) => {
-          const norm = t.trim().toLowerCase();
-          if (norm) {
-            map.set(norm, { id: l.id, name: l.name, order: l.order });
-          }
-        });
-      });
-      return map;
-    }, [locations]);
+    // Global Mapping: normalized tag -> ALL matching locations (keyed by location.id)
+    const tagToLocationsMap = useMemo(
+      () => buildLocationTagIndex(locations),
+      [locations]
+    );
 
-    // Resolve location from question tags
+    // Resolve ALL matching locations from question tags (never picks first/last on conflict)
     const getQuestionLocation = useCallback(
-      (q: { tags?: string[] }) => {
-        const tags = q.tags || [];
-        if (tags.length === 0) {
-          return { locationOrder: null, locationName: null, isConflict: false, conflicts: [], matchedTags: [] };
-        }
-
-        const matches: { tag: string; loc: { id: string; name: string; order: number } }[] = [];
-        for (const rawTag of tags) {
-          const loc = tagToLocationMap.get(rawTag.trim().toLowerCase());
-          if (loc) {
-            matches.push({ tag: rawTag, loc });
-          }
-        }
-
-        if (matches.length === 0) {
-          return { locationOrder: null, locationName: null, isConflict: false, conflicts: [], matchedTags: [] };
-        }
-
-        const distinctOrders = Array.from(new Set(matches.map((m) => m.loc.order)));
-        if (distinctOrders.length > 1) {
-          return {
-            locationOrder: matches[0].loc.order,
-            locationName: matches[0].loc.name,
-            isConflict: true,
-            conflicts: matches.map((m) => `Loc ${m.loc.order} (${m.tag})`),
-            matchedTags: matches.map((m) => m.tag),
-          };
-        }
-
-        return {
-          locationOrder: matches[0].loc.order,
-          locationName: matches[0].loc.name,
-          isConflict: false,
-          conflicts: [],
-          matchedTags: matches.map((m) => m.tag),
-        };
-      },
-      [tagToLocationMap]
+      (q: { tags?: string[] }) => resolveQuestionLocations(q.tags, tagToLocationsMap),
+      [tagToLocationsMap]
     );
 
     // Memoized preview content
@@ -496,9 +428,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
               .join(" ");
             const tagsStr = (q.tags || []).join(" ");
             const locInfo = getQuestionLocation(q);
-            const locStr = locInfo.locationOrder
-              ? `location ${locInfo.locationOrder} loc ${locInfo.locationOrder} ${locInfo.locationName || ""}`
-              : "unassigned";
+            const locStr = formatSearchableLocations(locInfo);
             const solutionsStr = `${q.solutionText || ""} ${q.aiSolution?.text || ""}`;
 
             const haystack = `${q.title || ""} ${promptStr} ${choicesStr} ${tagsStr} ${q.groupId || ""} ${locStr} ${solutionsStr}`.toLowerCase();
@@ -636,10 +566,11 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         updatedAt: serverTimestamp(),
       };
 
-      // Preserve or update AI solution text if user edited it
+      // Preserve existing AI solution metadata if user edited it
       if (currentAiSolution.trim()) {
         const existingAi = allQuestions.find(q => q.id === editingId)?.aiSolution;
         docData.aiSolution = {
+          ...(existingAi || {}),
           text: currentAiSolution.trim(),
           verifiedCorrectIndex: existingAi?.verifiedCorrectIndex ?? correctIndex,
           isDiscrepancy: existingAi?.isDiscrepancy ?? false,
@@ -653,9 +584,6 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       }
     
       try {
-        const oldDoc = editingId ? allQuestions.find((q) => q.id === editingId) : null;
-        const oldTags = oldDoc?.tags || [];
-
         if (editingId) {
           await setDoc(doc(db, "questions", editingId), docData, { merge: true });
           setMsg("✅ Updated & Saved Question!");
@@ -665,31 +593,6 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           setMsg("✅ Created New Question!");
         }
 
-        // If an old tag no longer belongs to any question, prune it from locations in Firestore
-        if (editingId && oldTags.length > 0) {
-          const newTagsLower = new Set(tagsArray.map((t) => t.toLowerCase()));
-          const removedTags = oldTags.filter((t) => !newTagsLower.has(t.trim().toLowerCase()));
-
-          removedTags.forEach(async (removedTag) => {
-            const norm = removedTag.trim().toLowerCase();
-            const stillHasQuestions = allQuestions.some(
-              (q) => q.id !== editingId && (q.tags || []).some((t) => t.trim().toLowerCase() === norm)
-            );
-            if (!stillHasQuestions) {
-              locations.forEach(async (loc) => {
-                if ((loc.assignedTags || []).some((t) => t.trim().toLowerCase() === norm)) {
-                  const cleaned = (loc.assignedTags || []).filter((t) => t.trim().toLowerCase() !== norm);
-                  try {
-                    await updateDoc(doc(db, "locations", loc.id), { assignedTags: cleaned });
-                  } catch (e) {
-                    console.warn(`Error pruning tag '${removedTag}' from loc ${loc.id}:`, e);
-                  }
-                }
-              });
-            }
-          });
-        }
-
         if (!editingId) resetForm(); 
       } catch (e: any) { setMsg("Error: " + e.message); }
     }    
@@ -697,34 +600,11 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
     async function deleteQuestion(qId: string) {
       if (!confirm("Permanently delete this question?")) return;
       try {
-        const targetQ = allQuestions.find((q) => q.id === qId);
-        const tagsOfDeletedQ = targetQ?.tags || [];
-
         await deleteDoc(doc(db, "questions", qId));
         setSelectedQIds((prev) => {
           const next = new Set(prev);
           next.delete(qId);
           return next;
-        });
-
-        // Prune any tags that no longer have any questions from location assigned tags
-        tagsOfDeletedQ.forEach(async (tag) => {
-          const norm = tag.trim().toLowerCase();
-          const otherQuestionsWithTag = allQuestions.filter(
-            (q) => q.id !== qId && (q.tags || []).some((t) => t.trim().toLowerCase() === norm)
-          );
-          if (otherQuestionsWithTag.length === 0) {
-            locations.forEach(async (loc) => {
-              if ((loc.assignedTags || []).some((t) => t.trim().toLowerCase() === norm)) {
-                const cleaned = (loc.assignedTags || []).filter((t) => t.trim().toLowerCase() !== norm);
-                try {
-                  await updateDoc(doc(db, "locations", loc.id), { assignedTags: cleaned });
-                } catch (e) {
-                  console.warn(`Error pruning tag '${tag}' from loc ${loc.id}:`, e);
-                }
-              }
-            });
-          }
         });
 
         setMsg("🗑️ Question deleted.");
@@ -744,6 +624,20 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         return;
       }
 
+      const currentTags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
+      const resolvedAiLoc = resolveSingleAiLocationOrder({
+        tags: currentTags,
+        locationsOrIndex: tagToLocationsMap,
+        explicitLocationOrder: singleLocOrder,
+      });
+
+      if (!resolvedAiLoc.ok) {
+        setMsg(`⚠️ ${resolvedAiLoc.message}`);
+        return;
+      }
+
+      const effectiveSingleLocOrder = resolvedAiLoc.locationOrder;
+
       setIsSingleGenerating(true);
       setMsg("⏳ Generating AI explanation...");
 
@@ -754,13 +648,13 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           promptContent: stringToContentBlocks(promptString),
           choicesContent: choices.map((c) => ({ content: stringToContentBlocks(c) })),
           correctIndex,
-          tags: tagsText.split(",").map((s) => s.trim()).filter(Boolean),
+          tags: currentTags,
           timeLimit: Number(qMinutes) * 60 + Number(qSeconds),
           order: order ? Number(order) : undefined,
           groupId: groupId.trim() || undefined,
         };
 
-        const result = await generateAiSolutionForQuestion(questionDataToSolve, singleLocOrder);
+        const result = await generateAiSolutionForQuestion(questionDataToSolve, effectiveSingleLocOrder);
         setCurrentAiSolution(result.text);
 
         const aiPayload = {
@@ -770,7 +664,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           discrepancyNote: result.discrepancyNote || "",
           generatedAt: Date.now(),
           model: "gemini-3.8-flash",
-          locationOrder: singleLocOrder,
+          locationOrder: effectiveSingleLocOrder,
         };
 
         if (editingId) {
@@ -861,6 +755,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         processed: 0,
         generated: 0,
         skipped: 0,
+        ambiguousSkipped: 0,
         errors: 0,
         currentTitle: "",
         currentStatus: "Starting batch queue...",
@@ -888,6 +783,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
     async function runBatchProcess(targetList: QuestionDoc[], signal: AbortSignal) {
       let genCount = 0;
       let skipCount = 0;
+      let ambiguousSkipCount = 0;
       let errCount = 0;
 
       for (let i = 0; i < targetList.length; i++) {
@@ -914,20 +810,31 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           continue;
         }
 
-        // Determine effective location order for curriculum constraint
-        let effectiveLocOrder = batchLocOrder;
-        let locSourceNote = batchLocOrder ? `Unit ${batchLocOrder}` : "Universal";
-        if (batchAutoDetectLoc) {
-          const locInfo = getQuestionLocation(q);
-          if (locInfo.locationOrder !== null) {
-            effectiveLocOrder = locInfo.locationOrder;
-            locSourceNote = `Tag Unit ${effectiveLocOrder} (${locInfo.locationName})`;
-          } else if (batchLocOrder !== null) {
-            locSourceNote = `Fallback Unit ${batchLocOrder}`;
-          } else {
-            locSourceNote = "Universal (Unassigned Tag)";
-          }
+        // Determine effective location order (never guess when multiple locations match)
+        const locDecision = resolveBatchAiLocationDecision({
+          tags: q.tags,
+          locationsOrIndex: tagToLocationsMap,
+          autoDetect: batchAutoDetectLoc,
+          fallbackLocationOrder: batchLocOrder,
+        });
+
+        if (locDecision.action === "skip") {
+          skipCount++;
+          ambiguousSkipCount++;
+          setBatchStats((prev) => ({
+            ...prev,
+            processed: i + 1,
+            skipped: skipCount,
+            ambiguousSkipped: ambiguousSkipCount,
+            currentTitle: qTitle,
+            currentStatus: locDecision.note,
+          }));
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
         }
+
+        const effectiveLocOrder = locDecision.locationOrder;
+        const locSourceNote = locDecision.note;
 
         // Generate AI solution for question with no existing answer
         setBatchStats((prev) => ({
@@ -1027,9 +934,16 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       }
 
       setBatchRunning(false);
+      const ambiguousSummary =
+        ambiguousSkipCount > 0
+          ? ` ${ambiguousSkipCount} question${ambiguousSkipCount === 1 ? "" : "s"} skipped: multiple matching locations.`
+          : "";
       setBatchStats((prev) => ({
         ...prev,
-        currentStatus: signal.aborted ? "🛑 Batch cancelled." : "🎉 Batch complete!",
+        ambiguousSkipped: ambiguousSkipCount,
+        currentStatus: signal.aborted
+          ? `🛑 Batch cancelled.${ambiguousSummary}`
+          : `🎉 Batch complete!${ambiguousSummary}`,
         isComplete: true,
       }));
     }
@@ -1185,13 +1099,14 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                     {(() => {
                       const curTags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
                       const locInfo = getQuestionLocation({ tags: curTags });
-                      if (locInfo.isConflict) {
+                      if (locInfo.isAmbiguous) {
+                        const locNames = locInfo.matchedLocations.map((l) => l.name).join(", ");
                         return (
                           <span
-                            className="text-[10px] bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 px-2 py-0.5 rounded-full font-bold border border-red-300 dark:border-red-800"
-                            title={`Conflict: tags belong to different locations (${locInfo.conflicts.join(", ")})`}
+                            className="text-[10px] bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-full font-bold border border-amber-300 dark:border-amber-800"
+                            title={`Multiple matching locations: ${locInfo.conflicts.join("; ")}`}
                           >
-                            ⚠️ Multi-Unit Conflict
+                            ⚠️ Multiple locations: {locNames}
                           </span>
                         );
                       }
@@ -1331,11 +1246,14 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                 }}
               >
                 <option value="">-- All Questions ({allQuestions.length} in Database) --</option>
-                {availableTags.map((tag) => (
-                  <option key={tag} value={tag}>
-                    🏷️ {tag} ({tagCountMap.get(tag) || 0} question{tagCountMap.get(tag) === 1 ? "" : "s"})
-                  </option>
-                ))}
+                {availableTags.map((tag) => {
+                  const cnt = tagCountMap.get(normalizeTag(tag)) || 0;
+                  return (
+                    <option key={tag} value={tag}>
+                      🏷️ {tag} ({cnt} question{cnt === 1 ? "" : "s"})
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -1591,13 +1509,14 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                       )}
                       {(() => {
                         const locInfo = getQuestionLocation(q);
-                        if (locInfo.isConflict) {
+                        if (locInfo.isAmbiguous) {
+                          const locNames = locInfo.matchedLocations.map((l) => l.name).join(", ");
                           return (
                             <span
-                              className="bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800 px-1.5 py-0.2 rounded-full font-bold text-[10px]"
-                              title={`Multi-Unit conflict: ${locInfo.conflicts.join(", ")}`}
+                              className="bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 px-1.5 py-0.2 rounded-full font-bold text-[10px]"
+                              title={`Shared tag / multiple locations: ${locInfo.conflicts.join("; ")}`}
                             >
-                              ⚠️ Loc Conflict
+                              ⚠️ {locInfo.sharedTagConflicts.length > 0 ? `Shared tag: ${locNames}` : `Locations: ${locNames}`}
                             </span>
                           );
                         }
@@ -1723,6 +1642,11 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
               <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60">
                 <div className="text-[10px] font-bold text-amber-600 uppercase">Skipped</div>
                 <div className="text-lg font-black text-amber-600">{batchStats.skipped}</div>
+                {batchStats.ambiguousSkipped > 0 && (
+                  <div className="text-[9px] font-bold text-amber-700 dark:text-amber-300 leading-tight mt-0.5">
+                    {batchStats.ambiguousSkipped} ambiguous
+                  </div>
+                )}
               </div>
               <div className="p-2 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60">
                 <div className="text-[10px] font-bold text-red-600 uppercase">Errors</div>

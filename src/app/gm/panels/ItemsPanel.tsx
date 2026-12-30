@@ -21,6 +21,7 @@ import {
   getCategoryIcon,
   getSlotLabel
 } from "@/lib/itemSorting";
+import { buildItemSavePayload, deepClone } from "@/lib/gmDataIntegrity";
 
 const ITEM_TABS = [
   { id: "potion", label: "Potions", icon: "🧪" },
@@ -38,17 +39,21 @@ export function ItemsPanel() {
     const [searchTerm, setSearchTerm] = useState("");
     const [isAssetPickerOpen, setIsAssetPickerOpen] = useState(false);
     const [activeTab, setActiveTab] = useState<ItemTabId>("potion");
+    const [editingOriginalItem, setEditingOriginalItem] = useState<(GameItem & Record<string, unknown>) | null>(null);
+    const [isSaving, setIsSaving] = useState(false);
   
     // --- Form States ---
     const [id, setId] = useState("");
     const [name, setName] = useState("");
     const [desc, setDesc] = useState("");
-    const [price, setPrice] = useState(10);
+    const [price, setPrice] = useState<number | string>(10);
     const [type, setType] = useState<ItemType>("potion");
     const [slot, setSlot] = useState<EquipmentSlot>("mainHand");
     const [order, setOrder] = useState<number>(1);
     const [imageUrl, setImageUrl] = useState("");
     const [maxDurability, setMaxDurability] = useState<number | "">("");
+    const [inShop, setInShop] = useState(true);
+    const [inShopTouched, setInShopTouched] = useState(false);
   
     // 🟢 POLYNOMIAL STATS (A, B, C, D) + X Bonus
     const [valA, setValA] = useState<number | "">("");
@@ -90,6 +95,7 @@ export function ItemsPanel() {
       .sort(compareStoreItems);
   
     function resetForm() {
+      setEditingOriginalItem(null);
       setId("");
       setName("");
       setDesc("");
@@ -99,6 +105,8 @@ export function ItemsPanel() {
       setOrder(1);
       setImageUrl("");
       setMaxDurability("");
+      setInShop(true);
+      setInShopTouched(false);
       // Reset Stats
       setValA(""); setValB(""); setValC(""); setValD(""); setValX(""); setDmgMult("");
       setHealFlat(""); setHealMult("");
@@ -108,17 +116,20 @@ export function ItemsPanel() {
     }
   
     function loadItemToEdit(item: GameItem) {
+      setEditingOriginalItem(deepClone(item) as GameItem & Record<string, unknown>);
       setId(item.id);
       setName(item.name);
       setDesc(item.description || ""); 
-      setPrice(item.price || 0);
+      setPrice(typeof item.price === "number" && Number.isFinite(item.price) ? item.price : 0);
       setType(item.type);
       setSlot(item.slot || "mainHand");
       setOrder(typeof item.order === "number" && !isNaN(item.order) ? item.order : 1);
       setImageUrl(item.imageUrl || "");
-      setMaxDurability(item.maxDurability || "");
+      setMaxDurability(item.maxDurability ?? "");
+      setInShop(item.inShop !== false);
+      setInShopTouched(false);
   
-      // 🟢 Load Poly Stats (Supports negatives)
+      // 🟢 Load Poly Stats (Supports 0, negatives, decimals)
       setValA(item.stats?.a ?? "");
       setValB(item.stats?.b ?? "");
       setValC(item.stats?.c ?? "");
@@ -142,63 +153,51 @@ export function ItemsPanel() {
     }
   
     const handleSave = async () => {
-      if (!id || !name) { setMsg("❌ ID & Name required"); return; }
-      try {
-        const statsObj: any = {};
-  
-        // Poly Stats
-        if (valA !== "") statsObj.a = Number(valA);
-        if (valB !== "") statsObj.b = Number(valB);
-        if (valC !== "") statsObj.c = Number(valC);
-        if (valD !== "") statsObj.d = Number(valD);
-        if (valX !== "") statsObj.xBonus = Number(valX);
-  
-        // Damage Multiplier
-        if (dmgMult !== "") statsObj.damage = { mult: Number(dmgMult) };
-  
-        // Utility - HP
-        if (maxHpFlat !== "" || maxHpMult !== "") {
-          statsObj.maxHp = {};
-          if (maxHpFlat !== "") statsObj.maxHp.flat = Number(maxHpFlat);
-          if (maxHpMult !== "") statsObj.maxHp.mult = Number(maxHpMult);
-        }
-  
-        // Utility - Heal
-        if (healFlat !== "" || healMult !== "") {
-          statsObj.heal = {};
-          if (healFlat !== "") statsObj.heal.flat = Number(healFlat);
-          if (healMult !== "") statsObj.heal.mult = Number(healMult);
-        }
-  
-        // Utility - Time
-        if (timeFlat !== "" || timeMult !== "") {
-          statsObj.time = {};
-          if (timeFlat !== "") statsObj.time.flat = Number(timeFlat);
-          if (timeMult !== "") statsObj.time.mult = Number(timeMult);
-        }
-  
-        const safeOrder = typeof order === "number" && !isNaN(order) && order > 0 
-          ? Math.floor(order) 
-          : 1;
+      if (isSaving) return;
+      const trimmedId = id.trim();
+      if (!trimmedId || !name.trim()) { setMsg("❌ ID & Name required"); return; }
 
-        const baseItem: any = {
-          id,
-          name,
-          description: desc,
-          price: Number(price),
-          type,
-          order: safeOrder,
-          imageUrl: imageUrl || `https://placehold.co/100?text=${name.charAt(0)}`,
-          stats: statsObj
-        };
-  
-        if (type !== 'potion' && type !== 'misc') baseItem.slot = slot;
-        if (maxDurability) baseItem.maxDurability = Number(maxDurability);
-  
-        await setDoc(doc(db, "items", id), baseItem);
-        setMsg(`✅ Saved Item: ${name} (Order: ${safeOrder})`);
+      setIsSaving(true);
+      try {
+        const payload = buildItemSavePayload({
+          originalItem: editingOriginalItem,
+          inShopTouched,
+          form: {
+            id: trimmedId,
+            name,
+            description: desc,
+            price,
+            type,
+            slot,
+            order,
+            imageUrl,
+            maxDurability,
+            inShop,
+            valA,
+            valB,
+            valC,
+            valD,
+            valX,
+            dmgMult,
+            healFlat,
+            healMult,
+            maxHpFlat,
+            maxHpMult,
+            timeFlat,
+            timeMult,
+          },
+        });
+
+        await setDoc(doc(db, "items", trimmedId), payload);
+        setEditingOriginalItem(deepClone(payload) as GameItem & Record<string, unknown>);
+        setInShopTouched(false);
+        setMsg(`✅ Saved Item: ${name} (Order: ${payload.order})`);
         loadItems();
-      } catch (e: any) { setMsg("Error: " + e.message); }
+      } catch (e: any) {
+        setMsg("❌ Error: " + e.message);
+      } finally {
+        setIsSaving(false);
+      }
     };
   
     async function deleteItem(itemId: string) {
@@ -356,7 +355,7 @@ export function ItemsPanel() {
                   type="number"
                   label="Price"
                   value={price}
-                  onChange={(e: any) => setPrice(Number(e.target.value))}
+                  onChange={(e: any) => setPrice(e.target.value === "" ? "" : Number(e.target.value))}
                 />
 
                 <Input
@@ -376,8 +375,27 @@ export function ItemsPanel() {
                 />
               </div>
 
-              <div className="text-[11px] text-gray-500 dark:text-gray-400 italic">
-                * Order controls display sequence within its subgroup in store and library. Items with equal order sort alphabetically. Default is 1.
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-700 dark:text-gray-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={inShop}
+                    onChange={(e) => {
+                      setInShop(e.target.checked);
+                      setInShopTouched(true);
+                    }}
+                    className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                  />
+                  <span>Available in shops</span>
+                  {editingOriginalItem && typeof editingOriginalItem.inShop !== "boolean" && !inShopTouched && (
+                    <span className="text-[10px] font-normal text-gray-500 dark:text-gray-400">
+                      (legacy default: visible)
+                    </span>
+                  )}
+                </label>
+                <div className="text-[11px] text-gray-500 dark:text-gray-400 italic">
+                  * Order controls display sequence within its subgroup. Default is 1.
+                </div>
               </div>
     
               <hr className="border-gray-200 dark:border-gray-700" />
@@ -459,10 +477,15 @@ export function ItemsPanel() {
               </div>
               
               <div className="flex gap-2 mt-4">
-                  <button onClick={handleSave} className="btn-primary w-full py-3 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 rounded-lg font-bold">
-                      {isEditing ? "Update Item" : "Save Item"}
+                  <button
+                    type="button"
+                    onClick={handleSave}
+                    disabled={isSaving}
+                    className="btn-primary w-full py-3 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 rounded-lg font-bold disabled:opacity-50"
+                  >
+                      {isSaving ? "Saving..." : isEditing ? "Update Item" : "Save Item"}
                   </button>
-                  <button onClick={resetForm} className="px-6 py-3 bg-gray-200 dark:bg-gray-700 dark:text-white dark:hover:bg-gray-600 rounded-lg font-bold hover:bg-gray-300">
+                  <button type="button" onClick={resetForm} className="px-6 py-3 bg-gray-200 dark:bg-gray-700 dark:text-white dark:hover:bg-gray-600 rounded-lg font-bold hover:bg-gray-300">
                       {isEditing ? "Cancel" : "Clear"}
                   </button>
               </div>
@@ -527,19 +550,24 @@ export function ItemsPanel() {
                                         #{item.order ?? 1}
                                       </span>
                                       <div className="font-bold text-sm dark:text-gray-100 truncate">{item.name}</div>
+                                      {item.inShop === false && (
+                                        <span className="px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 text-[9px] font-bold uppercase shrink-0">
+                                          Not in shop
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="text-[10px] text-gray-500 dark:text-gray-400 font-mono flex items-center gap-2 mt-0.5">
                                       <span>🪙 {item.price}g</span>
                                       {item.slot && <span>· {getSlotLabel(item.slot)}</span>}
-                                      {item.maxDurability && <span>· 🛡️ {item.maxDurability} uses</span>}
+                                      {item.maxDurability != null && <span>· 🛡️ {item.maxDurability} uses</span>}
                                     </div>
                                     
                                     {/* 🟢 STAT BADGES */}
                                     <div className="flex flex-wrap gap-1 mt-1">
-                                         {item.stats?.damage?.mult && <span className="text-[9px] bg-red-100 text-red-800 px-1 rounded">k: x{item.stats.damage.mult}</span>}
-                                         {item.stats?.xBonus && <span className="text-[9px] bg-purple-100 text-purple-800 px-1 rounded">x+: {item.stats.xBonus}</span>}
-                                         {item.stats?.a && <span className="text-[9px] bg-gray-100 text-gray-600 px-1 rounded">A:{item.stats.a}</span>}
-                                         {item.stats?.heal?.flat && <span className="text-[9px] bg-pink-100 text-pink-600 px-1 rounded">Heal:{item.stats.heal.flat}</span>}
+                                         {item.stats?.damage?.mult != null && <span className="text-[9px] bg-red-100 text-red-800 px-1 rounded">k: x{item.stats.damage.mult}</span>}
+                                         {item.stats?.xBonus != null && <span className="text-[9px] bg-purple-100 text-purple-800 px-1 rounded">x+: {item.stats.xBonus}</span>}
+                                         {item.stats?.a != null && <span className="text-[9px] bg-gray-100 text-gray-600 px-1 rounded">A:{item.stats.a}</span>}
+                                         {item.stats?.heal?.flat != null && <span className="text-[9px] bg-pink-100 text-pink-600 px-1 rounded">Heal:{item.stats.heal.flat}</span>}
                                     </div>
                                 </div>
                             </div>

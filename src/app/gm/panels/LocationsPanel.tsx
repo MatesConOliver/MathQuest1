@@ -7,13 +7,18 @@ import {
   doc,
   setDoc,
   deleteDoc,
-  updateDoc,
   query,
   orderBy,
 } from 'firebase/firestore';
 import { GameLocation, CharacterSkills } from '@/types/game';
 import { Input } from '@/app/gm/components/Input';
-import { IB_MATH_AA_HL_SYLLABUS } from '@/lib/syllabus';
+import {
+  buildLocationTagIndex,
+  buildQuestionTagCounts,
+  formatLocationConflictMessage,
+  getSharedTagConflicts,
+  normalizeTag,
+} from '@/lib/gmDataIntegrity';
 
 export function LocationsPanel() {
     const [locs, setLocs] = useState<GameLocation[]>([]);
@@ -21,51 +26,36 @@ export function LocationsPanel() {
     const [storyFlagsInput, setStoryFlagsInput] = useState('');
     const [isCreating, setIsCreating] = useState(true);
     const [msg, setMsg] = useState("");
+    const [isSaving, setIsSaving] = useState(false);
     const [searchTerm, setSearchTerm] = useState("");
 
-    // TAG MANAGEMENT STATE - Strictly driven by existing questions
+    // TAG MANAGEMENT STATE - Strictly driven by existing questions (read-only; never auto-prunes)
     const [allKnownTags, setAllKnownTags] = useState<string[]>([]);
     const [tagCounts, setTagCounts] = useState<Map<string, number>>(new Map());
-    const [hasLoadedQuestions, setHasLoadedQuestions] = useState(false);
     const [tagInput, setTagInput] = useState("");
     const [tagError, setTagError] = useState("");
     const [unassignedSearch, setUnassignedSearch] = useState("");
     const [showTagMatrix, setShowTagMatrix] = useState(false);
 
-    // 1. Fetch Locations with live snapshot
+    // 1. Fetch Locations with live snapshot (read-only; opening panel performs zero writes)
     useEffect(() => {
         const q = query(collection(db, 'locations'), orderBy('order'));
         const unsubscribe = onSnapshot(q, (snapshot) => {
-            const fetchedLocations = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as GameLocation));
+            const fetchedLocations = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as GameLocation));
             setLocs(fetchedLocations);
         });
         return () => unsubscribe();
     }, []);
 
-    // 2. Real-time scan of tags strictly from Questions database (no phantom/default tags)
+    // 2. Real-time scan of tags from Questions database (case-insensitive, deduped per question)
     useEffect(() => {
         const unsubscribe = onSnapshot(
             collection(db, 'questions'),
             (snapshot) => {
-                const counts = new Map<string, number>();
-                snapshot.docs.forEach((d) => {
-                    const data = d.data();
-                    if (Array.isArray(data.tags)) {
-                        data.tags.forEach((t: string) => {
-                            if (t && typeof t === 'string') {
-                                const clean = t.trim();
-                                if (clean) {
-                                    counts.set(clean, (counts.get(clean) || 0) + 1);
-                                }
-                            }
-                        });
-                    }
-                });
-
-                setTagCounts(counts);
-                const validTags = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
-                setAllKnownTags(validTags);
-                setHasLoadedQuestions(true);
+                const questionDocs = snapshot.docs.map((d) => ({ tags: d.data().tags }));
+                const { normalizedCounts, sortedTags } = buildQuestionTagCounts(questionDocs);
+                setTagCounts(normalizedCounts);
+                setAllKnownTags(sortedTags.map((t) => t.label));
             },
             (err) => {
                 console.error("Error subscribing to questions tags:", err);
@@ -74,56 +64,16 @@ export function LocationsPanel() {
         return () => unsubscribe();
     }, []);
 
-    // 3. Auto-prune orphaned tags from Locations in Firestore if their question count dropped to 0
-    useEffect(() => {
-        if (!hasLoadedQuestions || locs.length === 0) return;
-        const validLowerTags = new Set(allKnownTags.map((t) => t.toLowerCase()));
+    // Global Mapping: normalized tag -> ALL matching locations (keyed by location.id)
+    const tagToLocationsMap = useMemo(() => buildLocationTagIndex(locs), [locs]);
 
-        locs.forEach(async (loc) => {
-            const assigned = loc.assignedTags || [];
-            const orphaned = assigned.filter((t) => !validLowerTags.has(t.trim().toLowerCase()));
-            if (orphaned.length > 0) {
-                const cleaned = assigned.filter((t) => validLowerTags.has(t.trim().toLowerCase()));
-                try {
-                    await updateDoc(doc(db, 'locations', loc.id), {
-                        assignedTags: cleaned,
-                    });
-                    console.log(`[LocationsPanel] Automatically pruned ${orphaned.length} dead tag(s) from Location ${loc.order}:`, orphaned);
-                } catch (e) {
-                    console.warn(`[LocationsPanel] Error auto-cleaning orphaned tags on Loc ${loc.order}:`, e);
-                }
-            }
-        });
-    }, [hasLoadedQuestions, allKnownTags, locs]);
-
-    // Keep editingLocation assignedTags in sync if an assigned tag is pruned
-    useEffect(() => {
-        if (!editingLocation || !editingLocation.assignedTags) return;
-        const validLowerTags = new Set(allKnownTags.map((t) => t.toLowerCase()));
-        const filtered = editingLocation.assignedTags.filter((t) => validLowerTags.has(t.trim().toLowerCase()));
-        if (filtered.length !== editingLocation.assignedTags.length) {
-            setEditingLocation((prev) => (prev ? { ...prev, assignedTags: filtered } : null));
-        }
-    }, [allKnownTags, editingLocation]);
-
-    // Global Mapping: Tag -> Location (Normalized to lowercase)
-    const tagToLocationMap = useMemo(() => {
-        const map = new Map<string, { id: string; name: string; order: number }>();
-        locs.forEach(l => {
-            (l.assignedTags || []).forEach(t => {
-                const norm = t.trim().toLowerCase();
-                if (norm) {
-                    map.set(norm, { id: l.id, name: l.name, order: l.order });
-                }
-            });
-        });
-        return map;
-    }, [locs]);
+    // Shared tag conflicts (tags currently assigned to >1 distinct location.id)
+    const sharedTagConflicts = useMemo(() => getSharedTagConflicts(locs), [locs]);
 
     // Unassigned Tags: Known tags not assigned to ANY location
     const unassignedTags = useMemo(() => {
-        return allKnownTags.filter(t => !tagToLocationMap.has(t.trim().toLowerCase()));
-    }, [allKnownTags, tagToLocationMap]);
+        return allKnownTags.filter(t => !tagToLocationsMap.has(normalizeTag(t)));
+    }, [allKnownTags, tagToLocationsMap]);
 
     // Filtered unassigned tags for the search box
     const filteredUnassignedTags = useMemo(() => {
@@ -190,16 +140,16 @@ export function LocationsPanel() {
         } : null);
     };
 
-    // TAG ASSIGNMENT WITH STRICT UNIQUENESS ENFORCEMENT & QUESTION EXISTENCE
+    // TAG ASSIGNMENT WITH STRICT UNIQUENESS ENFORCEMENT & QUESTION EXISTENCE (FOR NEW TAGS)
     const handleAddTag = (rawTag: string) => {
         const tag = rawTag.trim();
         if (!tag) return;
         if (!editingLocation) return;
 
-        const normalized = tag.toLowerCase();
+        const normalized = normalizeTag(tag);
 
-        // 1. Tag must exist on at least one question in the database
-        const matchingKnownTag = allKnownTags.find(t => t.toLowerCase() === normalized);
+        // 1. New tags must exist on at least one question in the database
+        const matchingKnownTag = allKnownTags.find(t => normalizeTag(t) === normalized);
         if (!matchingKnownTag) {
             setTagError(
                 `⛔ Denied: Tag '${tag}' does not belong to any existing question. Only tags that have at least one question in the database can be assigned.`
@@ -207,23 +157,26 @@ export function LocationsPanel() {
             return;
         }
 
-        // 2. Check if already claimed by ANOTHER location
-        const existingClaim = tagToLocationMap.get(normalized);
-        if (existingClaim && existingClaim.id !== editingLocation.id) {
+        // 2. Check if already claimed by ANY OTHER location (keyed by location.id)
+        const existingClaims = (tagToLocationsMap.get(normalized) || []).filter(
+            (loc) => loc.id !== editingLocation.id
+        );
+        if (existingClaims.length > 0) {
+            const claimLabels = existingClaims.map((c) => `Location ${c.order} (${c.name})`).join(', ');
             setTagError(
-                `⛔ Denied: Tag '${tag}' is already assigned to Location ${existingClaim.order} (${existingClaim.name}). A tag can only belong to one location.`
+                `⛔ Denied: Tag '${tag}' is already assigned to ${claimLabels}. A tag can only belong to one location.`
             );
             return;
         }
 
         // 3. Check if already in current location
         const currentTags = editingLocation.assignedTags || [];
-        if (currentTags.some(t => t.toLowerCase() === normalized)) {
+        if (currentTags.some(t => normalizeTag(t) === normalized)) {
             setTagError(`Tag '${matchingKnownTag}' is already added to this location.`);
             return;
         }
 
-        // Add canonical question tag
+        // Add canonical question tag (draft only; persisted on explicit Save)
         setTagError("");
         setEditingLocation(prev => prev ? {
             ...prev,
@@ -235,47 +188,57 @@ export function LocationsPanel() {
     const handleRemoveTag = (tagToRemove: string) => {
         if (!editingLocation) return;
         const currentTags = editingLocation.assignedTags || [];
+        const normToRemove = normalizeTag(tagToRemove);
         setTagError("");
         setEditingLocation(prev => prev ? {
             ...prev,
-            assignedTags: currentTags.filter(t => t.toLowerCase() !== tagToRemove.toLowerCase())
+            assignedTags: currentTags.filter(t => normalizeTag(t) !== normToRemove)
         } : null);
     };
 
     const handleSave = async () => {
-        if (!editingLocation || !editingLocation.id || !editingLocation.name) {
-            alert("Location ID and Name are required.");
+        if (isSaving) return;
+        if (!editingLocation || !editingLocation.id?.trim() || !editingLocation.name?.trim()) {
+            setMsg("❌ Location ID and Name are required.");
             return;
         }
 
-        const locToSave: Partial<GameLocation> = JSON.parse(JSON.stringify(editingLocation));
+        setIsSaving(true);
+        try {
+            const locToSave: Partial<GameLocation> = JSON.parse(JSON.stringify(editingLocation));
+            locToSave.id = editingLocation.id.trim();
 
-        const flags = storyFlagsInput.split(',').map((s: string) => s.trim()).filter(Boolean);
-        if (flags.length > 0) {
-            locToSave.unlockRequirements = {
-                ...(locToSave.unlockRequirements || {}),
-                storyFlags: flags
-            };
-        } else if (locToSave.unlockRequirements) {
-            delete locToSave.unlockRequirements.storyFlags;
+            const flags = storyFlagsInput.split(',').map((s: string) => s.trim()).filter(Boolean);
+            if (flags.length > 0) {
+                locToSave.unlockRequirements = {
+                    ...(locToSave.unlockRequirements || {}),
+                    storyFlags: flags
+                };
+            } else if (locToSave.unlockRequirements) {
+                delete locToSave.unlockRequirements.storyFlags;
+            }
+
+            if (locToSave.unlockRequirements?.skills && Object.keys(locToSave.unlockRequirements.skills).length === 0) {
+                delete locToSave.unlockRequirements.skills;
+            }
+
+            if (locToSave.unlockRequirements && Object.keys(locToSave.unlockRequirements).length === 0) {
+                delete locToSave.unlockRequirements;
+            }
+
+            // Preserve all assigned tags (including zero-question tags), only trimming whitespace
+            locToSave.assignedTags = (locToSave.assignedTags || []).map(t => t.trim()).filter(Boolean);
+
+            const { id, ...data } = locToSave;
+            await setDoc(doc(db, 'locations', id!), data);
+
+            setMsg(isCreating ? "✅ Created New Location" : "✅ Updated Location");
+            startNewLocation();
+        } catch (e: any) {
+            setMsg(`❌ Error saving location: ${e?.message || e}`);
+        } finally {
+            setIsSaving(false);
         }
-
-        if (locToSave.unlockRequirements?.skills && Object.keys(locToSave.unlockRequirements.skills).length === 0) {
-            delete locToSave.unlockRequirements.skills;
-        }
-
-        if (locToSave.unlockRequirements && Object.keys(locToSave.unlockRequirements).length === 0) {
-            delete locToSave.unlockRequirements;
-        }
-
-        // Ensure assignedTags is saved as a clean array of strings
-        locToSave.assignedTags = (locToSave.assignedTags || []).map(t => t.trim()).filter(Boolean);
-
-        const { id, ...data } = locToSave;
-        await setDoc(doc(db, 'locations', id!), data);
-        
-        setMsg(isCreating ? "✅ Created New Location" : "✅ Updated Location");
-        startNewLocation();
     };
 
     const handleDelete = async (id: string) => {
@@ -344,14 +307,31 @@ export function LocationsPanel() {
                                 </div>
                                 <div className="flex flex-wrap gap-1 min-h-[32px]">
                                     {(l.assignedTags || []).length > 0 ? (
-                                        (l.assignedTags || []).map(t => (
-                                            <span
-                                                key={t}
-                                                className="bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium"
-                                            >
-                                                {t}
-                                            </span>
-                                        ))
+                                        (l.assignedTags || []).map((t, tagIdx) => {
+                                            const norm = normalizeTag(t);
+                                            const qCount = tagCounts.get(norm) ?? 0;
+                                            const conflictLocs = sharedTagConflicts.get(norm);
+                                            return (
+                                                <span
+                                                    key={`${norm}-${tagIdx}`}
+                                                    title={
+                                                        conflictLocs
+                                                            ? `${qCount} questions · ${formatLocationConflictMessage(conflictLocs)}`
+                                                            : `${qCount} question${qCount === 1 ? '' : 's'}`
+                                                    }
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-medium inline-flex items-center gap-1 ${
+                                                        conflictLocs
+                                                            ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
+                                                            : qCount === 0
+                                                                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                                                                : 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300'
+                                                    }`}
+                                                >
+                                                    <span>{t}</span>
+                                                    <span className="opacity-75">({qCount})</span>
+                                                </span>
+                                            );
+                                        })
                                     ) : (
                                         <span className="text-gray-400 italic text-[11px]">No tags assigned yet</span>
                                     )}
@@ -377,7 +357,15 @@ export function LocationsPanel() {
                         </button>
                     </div>
 
-                    {msg && <div className="text-green-600 dark:text-green-400 text-xs font-bold p-2 bg-green-50 dark:bg-green-950/30 rounded-lg">{msg}</div>}
+                    {msg && (
+                        <div className={`text-xs font-bold p-2 rounded-lg ${
+                            msg.startsWith('❌')
+                                ? 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30'
+                                : 'text-green-600 dark:text-green-400 bg-green-50 dark:bg-green-950/30'
+                        }`}>
+                            {msg}
+                        </div>
+                    )}
 
                     {editingLocation && (
                         <div className="space-y-4">
@@ -428,22 +416,44 @@ export function LocationsPanel() {
                                 {/* Current Assigned Tags Chips */}
                                 <div className="flex flex-wrap gap-1.5 min-h-[36px] p-2 bg-white dark:bg-gray-900 rounded-lg border border-indigo-100 dark:border-indigo-900/60">
                                     {(editingLocation.assignedTags || []).length > 0 ? (
-                                        (editingLocation.assignedTags || []).map(t => (
-                                            <span
-                                                key={t}
-                                                className="inline-flex items-center gap-1.5 bg-indigo-600 text-white text-xs px-2.5 py-1 rounded-full font-mono shadow-xs"
-                                            >
-                                                <span>{t}</span>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleRemoveTag(t)}
-                                                    className="text-indigo-200 hover:text-white font-bold ml-0.5"
-                                                    title="Remove tag"
+                                        (editingLocation.assignedTags || []).map((t, tagIdx) => {
+                                            const norm = normalizeTag(t);
+                                            const qCount = tagCounts.get(norm) ?? 0;
+                                            const conflictLocs = sharedTagConflicts.get(norm);
+                                            return (
+                                                <span
+                                                    key={`${norm}-${tagIdx}`}
+                                                    title={
+                                                        conflictLocs
+                                                            ? `${qCount} question${qCount === 1 ? '' : 's'} · ${formatLocationConflictMessage(conflictLocs)}`
+                                                            : `${qCount} question${qCount === 1 ? '' : 's'}`
+                                                    }
+                                                    className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-mono shadow-xs ${
+                                                        qCount === 0
+                                                            ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
+                                                            : 'bg-indigo-600 text-white'
+                                                    }`}
                                                 >
-                                                    ✕
-                                                </button>
-                                            </span>
-                                        ))
+                                                    <span>{t}</span>
+                                                    <span className={`text-[10px] ${qCount === 0 ? 'text-amber-700 dark:text-amber-300 font-bold' : 'text-indigo-200'}`}>
+                                                        ({qCount})
+                                                    </span>
+                                                    {conflictLocs && (
+                                                        <span className="text-[10px] font-sans font-bold px-1.5 py-0.2 rounded-full bg-amber-200/80 dark:bg-amber-800 text-amber-950 dark:text-amber-100">
+                                                            {formatLocationConflictMessage(conflictLocs)}
+                                                        </span>
+                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleRemoveTag(t)}
+                                                        className={`font-bold ml-0.5 ${qCount === 0 ? 'text-amber-700 hover:text-amber-950 dark:text-amber-300 dark:hover:text-white' : 'text-indigo-200 hover:text-white'}`}
+                                                        title="Remove tag from draft (saved on Update)"
+                                                    >
+                                                        ✕
+                                                    </button>
+                                                </span>
+                                            );
+                                        })
                                     ) : (
                                         <span className="text-xs text-gray-400 italic py-1">
                                             No tags assigned yet. Type a tag below or click any unassigned tag from the right pool.
@@ -519,13 +529,31 @@ export function LocationsPanel() {
 
                             {/* Action Buttons */}
                             <div className="flex gap-2 pt-2 border-t dark:border-gray-700">
-                                <button onClick={handleSave} className="btn-primary flex-1 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-2.5 rounded-lg font-bold text-sm shadow">
-                                    {isCreating ? "💾 Save Location" : "💾 Update Location"}
+                                <button
+                                    type="button"
+                                    onClick={handleSave}
+                                    disabled={isSaving}
+                                    className="btn-primary flex-1 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-2.5 rounded-lg font-bold text-sm shadow disabled:opacity-50"
+                                >
+                                    {isSaving ? "Saving..." : isCreating ? "💾 Save Location" : "💾 Update Location"}
                                 </button>
                                 {!isCreating && (
-                                    <button onClick={() => handleDelete(editingLocation.id!)} className="px-4 py-2.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors duration-200 text-sm font-bold">
-                                        Delete
-                                    </button>
+                                    <>
+                                        <button
+                                            type="button"
+                                            onClick={startNewLocation}
+                                            className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-100 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors duration-200 text-sm font-bold"
+                                        >
+                                            Cancel
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleDelete(editingLocation.id!)}
+                                            className="px-4 py-2.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors duration-200 text-sm font-bold"
+                                        >
+                                            Delete
+                                        </button>
+                                    </>
                                 )}
                             </div>
                         </div>
@@ -563,22 +591,25 @@ export function LocationsPanel() {
 
                         <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto p-2 bg-white dark:bg-gray-900 rounded-lg border border-amber-100 dark:border-amber-900/40 custom-scrollbar">
                             {filteredUnassignedTags.length > 0 ? (
-                                filteredUnassignedTags.map(tag => (
-                                    <button
-                                        key={tag}
-                                        type="button"
-                                        onClick={() => handleAddTag(tag)}
-                                        disabled={!editingLocation}
-                                        title={editingLocation ? `Assign '${tag}' (${tagCounts.get(tag) || 0} questions) to ${editingLocation.name}` : "Select a location first"}
-                                        className="group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 hover:bg-indigo-600 hover:text-white dark:hover:bg-indigo-600 transition-colors disabled:opacity-50"
-                                    >
-                                        <span className="text-amber-500 group-hover:text-white font-bold">+</span>
-                                        <span>{tag}</span>
-                                        <span className="text-[10px] opacity-75 group-hover:text-indigo-100">
-                                            ({tagCounts.get(tag) || 0})
-                                        </span>
-                                    </button>
-                                ))
+                                filteredUnassignedTags.map(tag => {
+                                    const qCount = tagCounts.get(normalizeTag(tag)) ?? 0;
+                                    return (
+                                        <button
+                                            key={tag}
+                                            type="button"
+                                            onClick={() => handleAddTag(tag)}
+                                            disabled={!editingLocation}
+                                            title={editingLocation ? `Assign '${tag}' (${qCount} questions) to ${editingLocation.name}` : "Select a location first"}
+                                            className="group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 hover:bg-indigo-600 hover:text-white dark:hover:bg-indigo-600 transition-colors disabled:opacity-50"
+                                        >
+                                            <span className="text-amber-500 group-hover:text-white font-bold">+</span>
+                                            <span>{tag}</span>
+                                            <span className="text-[10px] opacity-75 group-hover:text-indigo-100">
+                                                ({qCount})
+                                            </span>
+                                        </button>
+                                    );
+                                })
                             ) : allKnownTags.length === 0 ? (
                                 <div className="text-xs text-gray-500 dark:text-gray-400 italic py-3 text-center w-full">
                                     No questions with tags found in the database. When questions are added with tags, they will automatically appear here.
@@ -635,11 +666,28 @@ export function LocationsPanel() {
                                             </div>
                                             {(l.assignedTags || []).length > 0 && (
                                                 <div className="flex flex-wrap gap-1 mt-1.5">
-                                                    {(l.assignedTags || []).slice(0, 4).map(t => (
-                                                        <span key={t} className="text-[9px] bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 px-1 py-0.2 rounded font-mono">
-                                                            {t}
-                                                        </span>
-                                                    ))}
+                                                    {(l.assignedTags || []).slice(0, 4).map((t, tagIdx) => {
+                                                        const norm = normalizeTag(t);
+                                                        const qCount = tagCounts.get(norm) ?? 0;
+                                                        const conflictLocs = sharedTagConflicts.get(norm);
+                                                        return (
+                                                            <span
+                                                                key={`${norm}-${tagIdx}`}
+                                                                title={
+                                                                    conflictLocs
+                                                                        ? `${qCount} questions · ${formatLocationConflictMessage(conflictLocs)}`
+                                                                        : `${qCount} question${qCount === 1 ? '' : 's'}`
+                                                                }
+                                                                className={`text-[9px] px-1 py-0.2 rounded font-mono ${
+                                                                    conflictLocs || qCount === 0
+                                                                        ? 'bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200'
+                                                                        : 'bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300'
+                                                                }`}
+                                                            >
+                                                                {t} ({qCount})
+                                                            </span>
+                                                        );
+                                                    })}
                                                     {(l.assignedTags || []).length > 4 && (
                                                         <span className="text-[9px] text-gray-400 font-mono">
                                                             +{l.assignedTags!.length - 4} more
