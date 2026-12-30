@@ -32,6 +32,14 @@ export function isAchievementLogItem(
 }
 
 /**
+ * Identifies an encounter Key Item instance.
+ * Intentionally does NOT treat `inShop: false` as a key item.
+ */
+export function isKeyItem(inv?: InventoryItem | null): boolean {
+  return Boolean(inv?.customData?.isKeyItem);
+}
+
+/**
  * Identifies admin-granted gift items / GM messages / legacy gold bounty instances.
  * Protects:
  *   - achievement_log
@@ -130,6 +138,12 @@ export function canSellItem(
       reason: isAchievementLogItem(inv, def)
         ? 'The Achievement Log cannot be sold.'
         : 'Admin gift items and GM notes cannot be sold.',
+    };
+  }
+  if (isKeyItem(inv)) {
+    return {
+      allowed: false,
+      reason: 'Key items cannot be sold.',
     };
   }
   if (isInstanceEquipped(inv, equipment)) {

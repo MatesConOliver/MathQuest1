@@ -488,7 +488,8 @@ async function run() {
     assert.match(storiesSrc, /Unlock Encounter ID/);
     assert.match(storiesSrc, /Story Flag/);
     assert.match(storiesSrc, /Choices \(Optional\)/);
-    assert.match(storiesSrc, /not currently applied automatically at runtime/i);
+    assert.match(storiesSrc, /XP, Gold, and Story Flag are granted once per run/i);
+    assert.match(storiesSrc, /metadata-only pending design/i);
     assert.match(storiesSrc, /buildStorySavePayload/);
     assert.match(storiesSrc, /validateStoryDraft/);
     assert.match(storiesSrc, /generateUniqueSceneId/);

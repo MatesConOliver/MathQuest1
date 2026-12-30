@@ -664,7 +664,7 @@ export function StoriesPanel() {
         {/* REWARDS */}
         <div className='p-4 bg-yellow-50 dark:bg-yellow-900/10 rounded-xl border border-yellow-100 dark:border-yellow-800 space-y-2'>
           <h3 className='text-xs font-bold uppercase text-yellow-600'>
-            Completion Rewards (Metadata)
+            Completion Rewards
           </h3>
           <div className='grid grid-cols-2 sm:grid-cols-3 gap-2'>
             <Input
@@ -680,12 +680,12 @@ export function StoriesPanel() {
               onChange={(e: any) => setRewardGold(Number(e.target.value))}
             />
             <Input
-              label='Unlock Map ID'
+              label='Unlock Map ID (metadata only)'
               value={unlockMapId}
               onChange={(e: any) => setUnlockMapId(e.target.value)}
             />
             <Input
-              label='Unlock Encounter ID'
+              label='Unlock Encounter ID (metadata only)'
               value={unlockEncounterId}
               onChange={(e: any) => setUnlockEncounterId(e.target.value)}
             />
@@ -695,8 +695,8 @@ export function StoriesPanel() {
               onChange={(e: any) => setStoryFlag(e.target.value)}
             />
           </div>
-          <p className='text-[10px] text-amber-700 dark:text-amber-300'>
-            Note: Story reward fields are stored for export/configuration and are not currently applied automatically at runtime.
+          <p className='text-[10px] text-amber-700 dark:text-amber-300 leading-snug'>
+            XP, Gold, and Story Flag are granted once per run on story completion (deferred until a matching victory if reached via manual code). Unlock Map ID and Unlock Encounter ID remain metadata-only pending design. Note: trigger-based loading currently only queries stories with oneTime enabled.
           </p>
         </div>
 

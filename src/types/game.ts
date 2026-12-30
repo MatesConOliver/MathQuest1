@@ -45,6 +45,7 @@ export interface InventoryItem {
     goldAmount?: number;
     reason?: string;
     title?: string;
+    isKeyItem?: boolean;
   };
 }
 
@@ -68,6 +69,14 @@ export interface PkmAchievementEntry {
   activityName: string;
   code: string;
   earnedAt: number;
+}
+
+export interface PendingManualStoryReward {
+  storyId: string;
+  flag: string;
+  xp?: number;
+  gold?: number;
+  storyFlag?: string;
 }
 
 export interface Character {
@@ -96,6 +105,9 @@ export interface Character {
   manualProgressionFlags?: string[]; // Progression flags entered manually on the map (cleared on New Game)
   unlockedContinents: string[];   // List of IDs like ["cont_1", "cont_2"]
   encounterWins: { [encounterId: string]: number };
+  claimedKeyItems?: string[]; // Run-scoped key item IDs already delivered (independent of inventory)
+  rewardedStoryIds?: string[]; // Run-scoped story IDs whose executable rewards have been granted
+  pendingManualStoryRewards?: Record<string, PendingManualStoryReward>; // Lightweight links from manually completed stories awaiting a legitimate victory
   imageUrl?: string;
   pkmStudentId?: string; // Pokemáticos Public Identifier
   pkmAchievements?: Record<string, PkmAchievementEntry>; // Saved achievement codes keyed by activityId
@@ -259,6 +271,17 @@ export interface EncounterWave {
   questionTags?: string[]; // Optional per-wave tag override; inherits encounter questionTags if empty
 }
 
+export type EncounterItemRewardType = 'key' | 'drop';
+
+export interface EncounterItemReward {
+  itemId: string;
+  rewardType: EncounterItemRewardType;
+  /** Probability from 0 to 100 (decimals allowed). Ignored for key items (always 100% once per run). */
+  probability?: number;
+  /** Always true for key items; false/omitted for repeatable random drops. */
+  oncePerGame?: boolean;
+}
+
 export type EncounterDoc = {
   id?: string;
   title: string;
@@ -277,6 +300,8 @@ export type EncounterDoc = {
   winRewardSkills?: Partial<CharacterSkills>;
   timeMultiplier?: number;
   winRewardItems?: string[];
+  /** New F3 item reward configuration. When present (even as []), overrides legacy winRewardItems. */
+  itemRewards?: EncounterItemReward[];
   winRewardStoryFlag?: string; // Story flag to grant on victory
   shuffleQuestions?: boolean;
   imageUrl?: string;

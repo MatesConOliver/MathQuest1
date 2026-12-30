@@ -643,6 +643,24 @@ export function sanitizeEncounterRecord(
   const winRewardItems = Array.isArray(d.winRewardItems)
     ? d.winRewardItems.filter((item): item is string => typeof item === 'string')
     : undefined;
+  const itemRewards = Array.isArray(d.itemRewards)
+    ? d.itemRewards
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+        .map((entry) => {
+          const itemId = readOptionalString(entry.itemId);
+          if (!itemId) return null;
+          const rewardType = entry.rewardType === 'key' ? 'key' : 'drop';
+          const oncePerGame = rewardType === 'key' ? true : Boolean(entry.oncePerGame);
+          const rawProb = readExactNumber(entry.probability);
+          return omitUndefined({
+            itemId,
+            rewardType,
+            probability: rewardType === 'key' ? 100 : rawProb,
+            oncePerGame,
+          });
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    : undefined;
   const shopItemIds = Array.isArray(d.shopItemIds)
     ? d.shopItemIds.filter((item): item is string => typeof item === 'string')
     : undefined;
@@ -681,6 +699,7 @@ export function sanitizeEncounterRecord(
     winRewardGold: readExactNumber(d.winRewardGold),
     winRewardSkills: sanitizeSkills(d.winRewardSkills),
     winRewardItems: winRewardItems && winRewardItems.length > 0 ? winRewardItems : undefined,
+    itemRewards: itemRewards !== undefined ? itemRewards : undefined,
     winRewardStoryFlag: readOptionalString(d.winRewardStoryFlag),
     pkmActivityId: readOptionalString(d.pkmActivityId),
     specialFightId: readOptionalString(d.specialFightId),

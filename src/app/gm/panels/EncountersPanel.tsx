@@ -15,12 +15,19 @@ import {
 } from "firebase/firestore";
 import {
   EncounterDoc,
+  EncounterItemReward,
+  EncounterItemRewardType,
   EncounterWave,
   GameLocation,
   SubArea,
   FoeDoc,
   GameItem,
 } from "@/types/game";
+import {
+  convertLegacyWinRewardItems,
+  normalizeEncounterItemReward,
+  validateEncounterItemRewards,
+} from "@/lib/encounterLoot";
 import { compareStoreItems } from "@/lib/itemSorting";
 import { parsePhase2SpeedInput, resolvePhase2SpeedPercent } from "@/lib/combatTimer";
 import {
@@ -175,6 +182,13 @@ export function EncountersPanel() {
   const [rewardStats, setRewardStats] = useState(0);
   const [rewardCalculus, setRewardCalculus] = useState(0);
 
+  // Item Rewards (F3-A): null means legacy winRewardItems mode (not overridden)
+  const [itemRewardsDraft, setItemRewardsDraft] = useState<
+    Array<{ itemId: string; rewardType: EncounterItemRewardType; probabilityText: string }> | null
+  >(null);
+  const [legacyWinRewardItems, setLegacyWinRewardItems] = useState<string[]>([]);
+  const [itemRewardSearch, setItemRewardSearch] = useState("");
+
   useEffect(() => {
     const unsub = onSnapshot(query(collection(db, "encounters"), orderBy("title")), (snap) => {
       setEncounters(snap.docs.map((d) => ({ ...d.data(), id: d.id } as EncounterDoc)));
@@ -322,6 +336,9 @@ export function EncountersPanel() {
     setPhase2Speed("25");
     setPkmActivityId("");
     setShowOverrides(false);
+    setItemRewardsDraft(null);
+    setLegacyWinRewardItems([]);
+    setItemRewardSearch("");
     setMsg("");
   }
 
@@ -382,6 +399,25 @@ export function EncountersPanel() {
     setRewardGeometry(enc.winRewardSkills?.geometry || 0);
     setRewardStats(enc.winRewardSkills?.probabilityAndStatistics || 0);
     setRewardCalculus(enc.winRewardSkills?.calculus || 0);
+
+    setLegacyWinRewardItems(Array.isArray(enc.winRewardItems) ? enc.winRewardItems : []);
+    if (Array.isArray(enc.itemRewards)) {
+      setItemRewardsDraft(
+        enc.itemRewards.map((entry) => ({
+          itemId: entry.itemId,
+          rewardType: entry.rewardType === "key" ? "key" : "drop",
+          probabilityText:
+            entry.rewardType === "key"
+              ? "100"
+              : entry.probability !== undefined && entry.probability !== null
+              ? String(entry.probability)
+              : "",
+        }))
+      );
+    } else {
+      setItemRewardsDraft(null);
+    }
+    setItemRewardSearch("");
 
     const primaryFoe = waveConfigs[0] ? foesById[waveConfigs[0].foeId] : undefined;
     const resolved = resolveEncounterDisplay(enc, primaryFoe);
@@ -572,6 +608,45 @@ export function EncountersPanel() {
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const gameItemsById: Record<string, GameItem | undefined> = Object.fromEntries(
+        availableItems.map((it) => [it.id, it])
+      );
+      let validatedItemRewards: EncounterItemReward[] | undefined;
+      if (encounterType === "battle" && itemRewardsDraft !== null) {
+        const parsedEntries: EncounterItemReward[] = [];
+        for (let i = 0; i < itemRewardsDraft.length; i++) {
+          const draft = itemRewardsDraft[i];
+          if (draft.rewardType === "drop") {
+            const trimmedProb = draft.probabilityText.trim();
+            if (!trimmedProb) {
+              throw new Error(`Item reward #${i + 1}: Drop chance cannot be empty.`);
+            }
+            const parsedProb = Number(trimmedProb);
+            if (!Number.isFinite(parsedProb) || parsedProb < 0 || parsedProb > 100) {
+              throw new Error(`Item reward #${i + 1}: Drop chance must be between 0 and 100.`);
+            }
+            parsedEntries.push({
+              itemId: draft.itemId,
+              rewardType: "drop",
+              probability: parsedProb,
+              oncePerGame: false,
+            });
+          } else {
+            parsedEntries.push({
+              itemId: draft.itemId,
+              rewardType: "key",
+              probability: 100,
+              oncePerGame: true,
+            });
+          }
+        }
+        const check = validateEncounterItemRewards(parsedEntries, gameItemsById);
+        if (!check.valid) {
+          throw new Error(check.errors[0]);
+        }
+        validatedItemRewards = parsedEntries.map(normalizeEncounterItemReward);
+      }
+
       const docData: EncounterDoc = {
         title: title.trim(),
         description: desc.trim(),
@@ -610,6 +685,7 @@ export function EncountersPanel() {
           return parsed.value;
         })(),
         ...(pkmActivityId.trim() && { pkmActivityId: pkmActivityId.trim() }),
+        ...(validatedItemRewards !== undefined ? { itemRewards: validatedItemRewards } : {}),
       };
 
       const docRef = editingId
@@ -1593,6 +1669,251 @@ export function EncountersPanel() {
               }
               placeholder="e.g., DEFEATED_GOBLIN_KING"
             />
+
+            {/* ITEM REWARDS (F3-A) */}
+            {(() => {
+              const gameItemsById: Record<string, GameItem | undefined> = Object.fromEntries(
+                availableItems.map((it) => [it.id, it])
+              );
+              const draftList = itemRewardsDraft || [];
+              const usedIds = new Set(draftList.map((r) => r.itemId));
+              const searchLower = itemRewardSearch.trim().toLowerCase();
+              const selectableItems = availableItems
+                .filter((it) => !usedIds.has(it.id))
+                .filter(
+                  (it) =>
+                    !searchLower ||
+                    it.name.toLowerCase().includes(searchLower) ||
+                    it.id.toLowerCase().includes(searchLower)
+                )
+                .slice(0, 8);
+              const legacyMissing = legacyWinRewardItems.filter((id) => !gameItemsById[id]);
+
+              return (
+                <div className="bg-amber-50 dark:bg-amber-950/20 p-3.5 rounded-xl border border-amber-200 dark:border-amber-800/60 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="label-sm text-amber-800 dark:text-amber-300 font-bold">
+                      Item Rewards
+                    </h3>
+                    <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      {itemRewardsDraft === null
+                        ? "Legacy mode"
+                        : `${draftList.length} configured`}
+                    </span>
+                  </div>
+
+                  {itemRewardsDraft === null && legacyWinRewardItems.length > 0 && (
+                    <div className="rounded-lg bg-white/80 dark:bg-gray-900/60 border border-amber-200 dark:border-amber-800/40 p-2.5 space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-gray-700 dark:text-gray-200">
+                          Legacy items (100% each): {legacyWinRewardItems.join(", ")}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const conv = convertLegacyWinRewardItems(
+                              legacyWinRewardItems,
+                              gameItemsById
+                            );
+                            setItemRewardsDraft(
+                              conv.converted.map((entry) => ({
+                                itemId: entry.itemId,
+                                rewardType: entry.rewardType,
+                                probabilityText: String(entry.probability ?? 100),
+                              }))
+                            );
+                            if (conv.missingItemIds.length > 0) {
+                              setMsg(
+                                `Converted valid items. Skipped missing legacy item(s): ${conv.missingItemIds.join(", ")}`
+                              );
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-bold text-[11px] hover:bg-amber-500"
+                        >
+                          Convert to Item Rewards
+                        </button>
+                      </div>
+                      {legacyMissing.length > 0 && (
+                        <p className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                          Warning: Missing legacy item reference(s): {legacyMissing.join(", ")}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {itemRewardsDraft !== null && legacyWinRewardItems.length > 0 && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      New Item Rewards list overrides legacy winRewardItems (even when empty).
+                    </p>
+                  )}
+
+                  {draftList.length > 0 && (
+                    <div className="space-y-1.5">
+                      {draftList.map((row, idx) => {
+                        const def = gameItemsById[row.itemId];
+                        return (
+                          <div
+                            key={`${row.itemId}-${idx}`}
+                            className="flex items-center gap-2 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 px-2.5 py-1.5 text-xs"
+                          >
+                            {def?.imageUrl ? (
+                              <img
+                                src={def.imageUrl}
+                                alt={def.name}
+                                className="h-6 w-6 rounded object-cover shrink-0"
+                              />
+                            ) : (
+                              <span className="h-6 w-6 flex items-center justify-center rounded bg-gray-100 dark:bg-gray-800 shrink-0">
+                                {row.rewardType === "key" ? "🔑" : "🎁"}
+                              </span>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-gray-800 dark:text-gray-100 truncate">
+                                {def ? def.name : `${row.itemId} (missing)`}
+                              </div>
+                              <div className="text-[10px] font-mono text-gray-400 truncate">
+                                {row.itemId}
+                              </div>
+                            </div>
+                            <select
+                              aria-label={`Reward type for ${def?.name || row.itemId}`}
+                              value={row.rewardType}
+                              onChange={(e) => {
+                                const nextType = e.target.value as EncounterItemRewardType;
+                                setItemRewardsDraft((prev) =>
+                                  (prev || []).map((r, i) =>
+                                    i === idx
+                                      ? {
+                                          ...r,
+                                          rewardType: nextType,
+                                          probabilityText:
+                                            nextType === "key"
+                                              ? "100"
+                                              : r.probabilityText || "100",
+                                        }
+                                      : r
+                                  )
+                                );
+                              }}
+                              className="rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-1.5 py-1 text-[11px] font-semibold"
+                            >
+                              <option value="drop">Random Drop</option>
+                              <option value="key">Key Item (once)</option>
+                            </select>
+                            {row.rewardType === "drop" ? (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0"
+                                  max="100"
+                                  aria-label={`Drop chance for ${def?.name || row.itemId}`}
+                                  value={row.probabilityText}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setItemRewardsDraft((prev) =>
+                                      (prev || []).map((r, i) =>
+                                        i === idx ? { ...r, probabilityText: val } : r
+                                      )
+                                    );
+                                  }}
+                                  className="w-16 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-1.5 py-1 text-[11px] font-mono text-right"
+                                  placeholder="0-100"
+                                />
+                                <span className="text-[11px] text-gray-500">%</span>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 shrink-0 px-1">
+                                100% · 1×
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setItemRewardsDraft((prev) =>
+                                  (prev || []).filter((_, i) => i !== idx)
+                                )
+                              }
+                              className="text-red-500 hover:text-red-700 font-bold px-1"
+                              title="Remove item reward"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={itemRewardSearch}
+                          onChange={(e) => setItemRewardSearch(e.target.value)}
+                          placeholder="Search items to add..."
+                          className="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 pl-7 pr-2 py-1.5 text-xs"
+                        />
+                      </div>
+                      {itemRewardsDraft === null && legacyWinRewardItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setItemRewardsDraft([])}
+                          className="px-2 py-1.5 rounded-lg border border-gray-300 dark:border-gray-600 text-[11px] font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 shrink-0"
+                        >
+                          Use empty list
+                        </button>
+                      )}
+                    </div>
+                    {(itemRewardSearch.trim() || selectableItems.length > 0) && (
+                      <div className="max-h-36 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+                        {selectableItems.map((it) => (
+                          <button
+                            key={it.id}
+                            type="button"
+                            onClick={() => {
+                              setItemRewardsDraft((prev) => [
+                                ...(prev || []),
+                                {
+                                  itemId: it.id,
+                                  rewardType: "drop",
+                                  probabilityText: "100",
+                                },
+                              ]);
+                              setItemRewardSearch("");
+                            }}
+                            className="flex items-center gap-2 rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1 text-left text-xs hover:border-amber-400 hover:bg-amber-50/50 dark:hover:bg-amber-950/30"
+                          >
+                            {it.imageUrl ? (
+                              <img
+                                src={it.imageUrl}
+                                alt={it.name}
+                                className="h-5 w-5 rounded object-cover shrink-0"
+                              />
+                            ) : (
+                              <span className="h-5 w-5 flex items-center justify-center rounded bg-gray-100 dark:bg-gray-800 text-[11px] shrink-0">
+                                🎁
+                              </span>
+                            )}
+                            <span className="truncate font-medium text-gray-700 dark:text-gray-200 flex-1">
+                              {it.name}
+                            </span>
+                            <Plus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          </button>
+                        ))}
+                        {selectableItems.length === 0 && (
+                          <p className="text-[11px] text-gray-400 col-span-2 px-1 py-1">
+                            No matching available items.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* POKEMÁTICOS (PKM) ACHIEVEMENT REWARD SECTION */}
             <div className="bg-purple-50 dark:bg-purple-950/30 p-3.5 rounded-xl border border-purple-200 dark:border-purple-800/60 space-y-2">

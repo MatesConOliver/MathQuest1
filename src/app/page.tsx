@@ -9,16 +9,17 @@ import {
   STALE_RUN_ACTION_MSG,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
-import { doc, arrayUnion, deleteField, onSnapshot, Unsubscribe } from "firebase/firestore";
+import { collection, doc, arrayUnion, deleteField, getDocs, increment, onSnapshot, Unsubscribe } from "firebase/firestore";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Settings, Moon, Sun, Lock, Unlock, Check, ShieldAlert } from "lucide-react";
 import { StoryPlayer } from "@/components/StoryPlayer";
 import { LoadingScreen } from "@/components/LoadingScreen";
 import { GameIcon } from "@/components/GameIcon";
-import { Character, StoryEvent } from "@/types/game";
+import { Character, EncounterDoc, StoryEvent } from "@/types/game";
 import { isValidPkmId } from "@/lib/pkm";
 import { buildSavePkmIdTransaction, type TxBuildOutcome } from "@/lib/shopTransactions";
+import { buildStoryCompletionPlan } from "@/lib/storyRewards";
 import {
   hasPendingProgression,
   isSameStoryOrigin,
@@ -180,6 +181,11 @@ export default function HomePage() {
     };
   }, [bootInitialStory, clearActiveStory, router]);
 
+  const characterRef = useRef<Character | null>(null);
+  useEffect(() => {
+    characterRef.current = character;
+  }, [character]);
+
   const handleStoryComplete = useCallback(async () => {
     if (!user || !storyToPlay) return;
     const origin = activeStoryOriginRef.current;
@@ -193,9 +199,17 @@ export default function HomePage() {
     }
 
     try {
-      await updateCharacterIfRunMatches(user.uid, origin.runId, {
-        completedStoryEvents: arrayUnion(storyId)
-      });
+      const liveChar = characterRef.current;
+      const updates =
+        liveChar && normalizeRunId(liveChar.runId) === origin.runId
+          ? buildStoryCompletionPlan({
+              character: liveChar,
+              story: storyToPlay,
+              buildArrayUnion: (...vals) => arrayUnion(...vals),
+              buildIncrement: (val) => increment(val),
+            }).firestoreUpdates
+          : { completedStoryEvents: arrayUnion(storyId) };
+      await updateCharacterIfRunMatches(user.uid, origin.runId, updates);
       if (
         storySessionGenRef.current === sessionGen &&
         storyId === 'name' &&
@@ -414,9 +428,25 @@ export default function HomePage() {
         > | null;
       } = { current: null };
 
+      let encounterSources: Array<{ id: string; title?: string; pkmActivityId?: string }> | undefined;
+      try {
+        const encSnap = await getDocs(collection(db, "encounters"));
+        encounterSources = encSnap.docs.map((d) => {
+          const data = d.data() as Partial<EncounterDoc>;
+          return {
+            id: d.id,
+            title: data.title,
+            pkmActivityId: data.pkmActivityId,
+          };
+        });
+      } catch (fetchErr) {
+        console.warn("Could not load encounters for PKM recovery:", fetchErr);
+      }
+
       const res = await updateCharacterIfRunMatches(user.uid, expectedRunId, (currentData) => {
         const step = buildSavePkmIdTransaction(currentData, {
           pkmStudentId: cleanId,
+          encounters: encounterSources,
           battleLock: { nowMs: Date.now(), buildDeleteField: () => deleteField() },
         });
         outcomeBox.current = step;

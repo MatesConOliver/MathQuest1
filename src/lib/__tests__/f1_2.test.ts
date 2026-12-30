@@ -991,9 +991,14 @@ test('F1.2-55 useBattle handleWin delegates to battleResolution using centralize
     path.join(process.cwd(), 'src/lib/battleResolution.ts'),
     'utf8'
   );
+  const lootSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src/lib/encounterLoot.ts'),
+    'utf8'
+  );
   assert.match(battleSrc, /runTerminalWinResolution/);
   assert.match(resSrc, /resolveExperienceProgression/);
-  assert.match(resSrc, /createInventoryItemInstance/);
+  assert.match(resSrc, /resolveEncounterLoot/);
+  assert.match(lootSrc, /createInventoryItemInstance/);
   assert.match(resSrc, /mergePkmAchievements/);
 });
 

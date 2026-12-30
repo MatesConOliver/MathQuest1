@@ -451,6 +451,7 @@ function buildEncountersCsv(records: ExportEncounterRecord[]): string {
     'winRewardXp',
     'winRewardGold',
     'winRewardItems',
+    'itemRewards',
     'winRewardStoryFlag',
     'pkmActivityId',
     'specialFightId',
@@ -485,6 +486,16 @@ function buildEncountersCsv(records: ExportEncounterRecord[]): string {
     enc.winRewardXp,
     enc.winRewardGold,
     enc.winRewardItems?.join('; '),
+    Array.isArray(enc.itemRewards)
+      ? enc.itemRewards.length === 0
+        ? '[]'
+        : enc.itemRewards
+            .map(
+              (r) =>
+                `${r.itemId} (${r.rewardType}${r.probability !== undefined && r.probability !== null ? `, ${r.probability}%` : ''}${r.oncePerGame ? ', oncePerGame' : ''})`
+            )
+            .join('; ')
+      : undefined,
     enc.winRewardStoryFlag,
     enc.pkmActivityId,
     enc.specialFightId,
@@ -874,6 +885,18 @@ function formatTxtRecord(
       pushIfPresent(lines, 'Win Reward XP', enc.winRewardXp);
       pushIfPresent(lines, 'Win Reward Gold', enc.winRewardGold);
       pushIfPresent(lines, 'Win Reward Items', enc.winRewardItems);
+      if (Array.isArray(enc.itemRewards)) {
+        if (enc.itemRewards.length === 0) {
+          lines.push('Item Rewards: (explicitly empty)');
+        } else {
+          lines.push('Item Rewards:');
+          for (const r of enc.itemRewards) {
+            lines.push(
+              `  - ${r.itemId} | type: ${r.rewardType} | probability: ${r.probability ?? 'n/a'}% | oncePerGame: ${r.oncePerGame ? 'true' : 'false'}`
+            );
+          }
+        }
+      }
       pushIfPresent(lines, 'Win Reward Story Flag', enc.winRewardStoryFlag);
       pushIfPresent(lines, 'PKM Activity ID', enc.pkmActivityId);
       pushIfPresent(lines, 'Special Fight ID', enc.specialFightId);

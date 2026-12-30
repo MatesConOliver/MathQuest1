@@ -989,6 +989,68 @@ async function runAll() {
     assert.ok(panel.includes('precomputedQuestionResult: questionMetaInfo ?? undefined'));
   });
 
+  // 22. F3-D: Encounter itemRewards export (key, drop, explicit [], and legacy winRewardItems)
+  await test('F3-D: Encounters export itemRewards and legacy winRewardItems across JSON/CSV/TXT without secrets', () => {
+    const rawF3: LoadedRawDatasets = {
+      ...SYNTHETIC_RAW,
+      encounters: [
+        {
+          id: 'enc_new_rewards',
+          data: {
+            title: 'Vault Guardian',
+            order: 1,
+            encounterType: 'battle',
+            questionTags: ['algebra'],
+            winRewardItems: ['legacy_ignored_sword'],
+            itemRewards: [
+              { itemId: 'vault_key', rewardType: 'key', probability: 100, oncePerGame: true, secret: 'NOPE' },
+              { itemId: 'ruby_gem', rewardType: 'drop', probability: 12.5, oncePerGame: false },
+            ],
+            pkmStudentId: 'SHOULD_NOT_LEAK',
+          },
+        },
+        {
+          id: 'enc_explicit_empty',
+          data: {
+            title: 'No Loot Fight',
+            order: 2,
+            encounterType: 'battle',
+            questionTags: ['algebra'],
+            winRewardItems: ['old_potion'],
+            itemRewards: [],
+          },
+        },
+      ],
+    };
+
+    const bundle = buildExportBundle({ category: 'encounters', raw: rawF3, exportedAt: FIXED_ISO });
+    assert.equal(bundle.recordCount, 2);
+
+    const json = formatExportToJson(bundle);
+    assert.ok(json.includes('"itemId": "vault_key"'));
+    assert.ok(json.includes('"rewardType": "key"'));
+    assert.ok(json.includes('"oncePerGame": true'));
+    assert.ok(json.includes('"itemId": "ruby_gem"'));
+    assert.ok(json.includes('"probability": 12.5'));
+    assert.ok(json.includes('"legacy_ignored_sword"'));
+    assert.ok(json.includes('"itemRewards": []'));
+    assert.ok(!json.includes('SHOULD_NOT_LEAK'));
+    assert.ok(!json.includes('NOPE'));
+
+    const csv = formatExportToCsv(bundle);
+    assert.ok(csv.includes('itemRewards'));
+    assert.ok(csv.includes('vault_key (key, 100%, oncePerGame)'));
+    assert.ok(csv.includes('ruby_gem (drop, 12.5%)'));
+    assert.ok(csv.includes('old_potion'));
+    assert.ok(csv.includes('[]'));
+
+    const txt = formatExportToTxt(bundle);
+    assert.ok(txt.includes('Item Rewards:'));
+    assert.ok(txt.includes('- vault_key | type: key | probability: 100% | oncePerGame: true'));
+    assert.ok(txt.includes('- ruby_gem | type: drop | probability: 12.5% | oncePerGame: false'));
+    assert.ok(txt.includes('Item Rewards: (explicitly empty)'));
+  });
+
   console.log(`\nALL ${passed} TESTS PASSED.`);
 }
 

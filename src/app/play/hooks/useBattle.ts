@@ -24,6 +24,8 @@ import {
   increment,
   serverTimestamp,
 } from 'firebase/firestore';
+import type { GrantedLootDisplayItem } from '@/lib/encounterLoot';
+import type { ClaimedPendingStoryRewardsSummary } from '@/lib/storyRewards';
 import {
   BATTLE_ESCAPE_CONFIRMED_MSG,
   BATTLE_LOCK_RENEW_INTERVAL_MS,
@@ -244,6 +246,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     pointsGain: number;
   } | null>(null);
   const [lootDrops, setLootDrops] = useState<string[]>([]);
+  const [lootItems, setLootItems] = useState<GrantedLootDisplayItem[]>([]);
+  const [claimedManualStoryRewards, setClaimedManualStoryRewards] =
+    useState<ClaimedPendingStoryRewardsSummary | null>(null);
   const [skillGains, setSkillGains] = useState<{[key: string]: number} | null>(null);
   const [xpReward, setXpReward] = useState(0);
   const [goldReward, setGoldReward] = useState(0);
@@ -514,6 +519,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setGoldReward(payload.goldGain);
       setSkillGains(payload.skillsGained);
       setLootDrops(payload.lootDrops);
+      setLootItems(payload.lootItems || []);
+      setClaimedManualStoryRewards(payload.claimedManualStoryRewards || null);
       setEarnedPkmReward(payload.newlyEarnedPkmReward);
       setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
       setFightAgainBlocked(Boolean(payload.blocksFightAgain));
@@ -926,6 +933,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setGoldReward(payload.goldGain);
           setSkillGains(payload.skillsGained);
           setLootDrops(payload.lootDrops);
+          setLootItems(payload.lootItems || []);
+          setClaimedManualStoryRewards(payload.claimedManualStoryRewards || null);
           setEarnedPkmReward(payload.newlyEarnedPkmReward);
           setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
           setFightAgainBlocked(Boolean(payload.blocksFightAgain));
@@ -944,6 +953,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setGoldReward(0);
           setSkillGains(null);
           setLootDrops([]);
+          setLootItems([]);
+          setClaimedManualStoryRewards(null);
           setLevelUpData(null);
           setEarnedPkmReward(null);
           setLevelUpPkmRewards([]);
@@ -954,6 +965,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setGoldReward(0);
         setSkillGains(null);
         setLootDrops([]);
+        setLootItems([]);
+        setClaimedManualStoryRewards(null);
         setLevelUpData(null);
         setEarnedPkmReward(null);
         setLevelUpPkmRewards([]);
@@ -1236,6 +1249,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         requireOwnership: true,
         buildIncrement: (v) => increment(v),
         buildArrayUnion: (v) => arrayUnion(v),
+        buildArrayUnionMany: (...vals) => arrayUnion(...vals),
+        buildDeleteField: () => deleteField(),
         preservePendingOnFailure: true,
         persist: unownedPersistForbidden,
         persistWithLock: persistBattleResolutionAtomically,
@@ -1249,6 +1264,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           setGoldReward(payload.goldGain);
           setSkillGains(payload.skillsGained);
           setLootDrops(payload.lootDrops);
+          setLootItems(payload.lootItems || []);
+          setClaimedManualStoryRewards(payload.claimedManualStoryRewards || null);
           setEarnedPkmReward(payload.newlyEarnedPkmReward);
           setLevelUpPkmRewards(payload.newlyEarnedLevelPkmRewards);
         },
@@ -2887,6 +2904,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     setShowEscapeConfirm: handleSetShowEscapeConfirm,
     levelUpData,
     lootDrops,
+    lootItems,
+    claimedManualStoryRewards,
     xpReward,
     goldReward,
     skillGains,

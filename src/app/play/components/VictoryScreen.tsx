@@ -5,11 +5,15 @@ import { GameIcon } from "@/components/GameIcon";
 import { EarnedPkmReward } from "../hooks/useBattle";
 import { FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG } from "@/lib/battleResolution";
 import { BATTLE_VICTORY_SAVED_NO_DETAILS_MSG } from "@/lib/battleLock";
+import type { GrantedLootDisplayItem } from "@/lib/encounterLoot";
+import type { ClaimedPendingStoryRewardsSummary } from "@/lib/storyRewards";
 
 interface VictoryScreenProps {
   character: Character | null;
   levelUpData: { oldLvl: number, newLvl: number, hpGain: number, pointsGain: number } | null;
   lootDrops: string[];
+  lootItems?: GrantedLootDisplayItem[];
+  claimedManualStoryRewards?: ClaimedPendingStoryRewardsSummary | null;
   onFightAgain: () => void;
   onReturnToMap: () => void;
   xpReward: number;
@@ -26,6 +30,8 @@ export function VictoryScreen({
   character,
   levelUpData,
   lootDrops,
+  lootItems,
+  claimedManualStoryRewards,
   onFightAgain,
   onReturnToMap,
   xpReward,
@@ -131,10 +137,51 @@ export function VictoryScreen({
           </div>
         )}
         
-        {lootDrops.length > 0 && (
-           <div className="text-sm font-bold text-gray-500 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 p-2 rounded">
+        {claimedManualStoryRewards &&
+          (claimedManualStoryRewards.xpGain > 0 ||
+            claimedManualStoryRewards.goldGain > 0 ||
+            claimedManualStoryRewards.storyFlags.length > 0) && (
+            <div className="text-xs font-semibold text-indigo-800 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-700/50 rounded-xl px-3 py-2">
+              Story reward unlocked and included in your totals above.
+            </div>
+          )}
+
+        {(lootItems && lootItems.length > 0) ? (
+          <div className="bg-gray-100 dark:bg-gray-700/70 p-3 rounded-xl space-y-2 text-left">
+            <div className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-300 text-center">
+              Items Found
+            </div>
+            <div className="flex flex-wrap justify-center gap-2">
+              {lootItems.map((item, idx) => (
+                <div
+                  key={`${item.itemId}-${idx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 px-2.5 py-1 text-xs font-bold text-gray-800 dark:text-gray-100 shadow-sm"
+                >
+                  {item.imageUrl ? (
+                    <img
+                      src={item.imageUrl}
+                      alt={item.name}
+                      className="h-5 w-5 rounded object-cover"
+                    />
+                  ) : (
+                    <span>{item.isKeyItem ? '🔑' : '🎁'}</span>
+                  )}
+                  <span>{item.name}</span>
+                  {item.isKeyItem && (
+                    <span className="text-[10px] font-black uppercase text-amber-700 dark:text-amber-300">
+                      Key
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          lootDrops.length > 0 && (
+            <div className="text-sm font-bold text-gray-500 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 p-2 rounded">
               Found: {lootDrops.join(", ")}
-           </div>
+            </div>
+          )
         )}
 
         {earnedPkmReward && (

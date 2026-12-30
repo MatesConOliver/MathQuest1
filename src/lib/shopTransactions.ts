@@ -21,8 +21,10 @@ import {
 import {
   ACHIEVEMENT_LOG_ITEM_ID,
   ensureAchievementLogItem,
+  getMissingEncounterAchievements,
   getMissingLevelMilestoneAchievements,
   recalculateAllPkmCodes,
+  type EncounterAchievementSource,
 } from './pkm';
 import {
   BattleLockCheckContext,
@@ -729,11 +731,15 @@ export function buildConsumeGiftTransaction(
 export interface AchievementLogSyncTxResult {
   newInventory?: InventoryItem[];
   missingMilestones: Record<string, PkmAchievementEntry>;
+  missingEncounterAchievements: Record<string, PkmAchievementEntry>;
 }
 
 export function buildAchievementLogSyncTransaction(
   currentData: Record<string, unknown>,
-  params?: { battleLock?: BattleLockCheckContext }
+  params?: {
+    battleLock?: BattleLockCheckContext;
+    encounters?: EncounterAchievementSource[];
+  }
 ): TxBuildOutcome<AchievementLogSyncTxResult> {
   const lockCheck = checkBattleLockForExternalOp(currentData, params?.battleLock);
   if (!lockCheck.allowed) {
@@ -761,9 +767,19 @@ export function buildAchievementLogSyncTransaction(
         existingAchievements
       )
     : {};
+  const missingEncounterAchievements =
+    charData.pkmStudentId && params?.encounters
+      ? getMissingEncounterAchievements({
+          encounterWins: charData.encounterWins,
+          encounters: params.encounters,
+          studentId: charData.pkmStudentId,
+          existingAchievements: { ...existingAchievements, ...missingMilestones },
+        })
+      : {};
   const hasMissingMilestones = Object.keys(missingMilestones).length > 0;
+  const hasMissingEncounters = Object.keys(missingEncounterAchievements).length > 0;
 
-  if (hasLog && !hasMissingMilestones) {
+  if (hasLog && !hasMissingMilestones && !hasMissingEncounters) {
     return { ok: false, reason: 'no_changes', message: '' };
   }
 
@@ -775,10 +791,11 @@ export function buildAchievementLogSyncTransaction(
     newInventory = ensureAchievementLogItem(currentInventory);
     data.inventory = newInventory;
   }
-  if (hasMissingMilestones) {
-    for (const [actId, entry] of Object.entries(missingMilestones)) {
-      data[`pkmAchievements.${actId}`] = entry;
-    }
+  for (const [actId, entry] of Object.entries(missingMilestones)) {
+    data[`pkmAchievements.${actId}`] = entry;
+  }
+  for (const [actId, entry] of Object.entries(missingEncounterAchievements)) {
+    data[`pkmAchievements.${actId}`] = entry;
   }
 
   return {
@@ -787,6 +804,7 @@ export function buildAchievementLogSyncTransaction(
     result: {
       newInventory,
       missingMilestones,
+      missingEncounterAchievements,
     },
   };
 }
@@ -807,6 +825,7 @@ export function buildSavePkmIdTransaction(
   params: {
     pkmStudentId: string;
     battleLock?: BattleLockCheckContext;
+    encounters?: EncounterAchievementSource[];
   }
 ): TxBuildOutcome<SavePkmIdTxResult> {
   const cleanId = typeof params.pkmStudentId === 'string' ? params.pkmStudentId.trim() : '';
@@ -835,9 +854,21 @@ export function buildSavePkmIdTransaction(
     cleanId,
     recalculatedAchievements
   );
-  const updatedAchievements: Record<string, PkmAchievementEntry> = {
+  const mergedWithMilestones: Record<string, PkmAchievementEntry> = {
     ...recalculatedAchievements,
     ...missingMilestones,
+  };
+  const missingEncounterAchievements = params.encounters
+    ? getMissingEncounterAchievements({
+        encounterWins: charData.encounterWins,
+        encounters: params.encounters,
+        studentId: cleanId,
+        existingAchievements: mergedWithMilestones,
+      })
+    : {};
+  const updatedAchievements: Record<string, PkmAchievementEntry> = {
+    ...mergedWithMilestones,
+    ...missingEncounterAchievements,
   };
   const updatedInventory = ensureAchievementLogItem(readInventory(currentData));
 

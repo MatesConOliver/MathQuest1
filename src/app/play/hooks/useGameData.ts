@@ -2,7 +2,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { User } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
-import { arrayUnion, collection, getDocs } from 'firebase/firestore';
+import { arrayUnion, collection, getDocs, increment } from 'firebase/firestore';
 import {
   AccessGrant,
   Character,
@@ -28,6 +28,10 @@ import {
 } from '@/lib/characterRun';
 import { isEncounterReachable } from '@/lib/unlock';
 import { hasPendingProgression, isSameStoryOrigin, StoryOrigin } from '@/lib/progression';
+import {
+  applyStoryCompletionPlanToCharacter,
+  buildStoryCompletionPlan,
+} from '@/lib/storyRewards';
 
 export function useGameData(user: User | null) {
   const [character, setCharacter] = useState<Character | null>(null);
@@ -276,15 +280,30 @@ export function useGameData(user: User | null) {
     }
 
     try {
-      await updateCharacterIfRunMatches(user.uid, origin.runId, {
-        completedStoryEvents: arrayUnion(storyId),
-      });
+      const plan =
+        character && normalizeRunId(character.runId) === origin.runId
+          ? buildStoryCompletionPlan({
+              character,
+              story: activeStory,
+              gameItems,
+              buildArrayUnion: (...vals) => arrayUnion(...vals),
+              buildIncrement: (val) => increment(val),
+            })
+          : null;
+      await updateCharacterIfRunMatches(
+        user.uid,
+        origin.runId,
+        plan ? plan.firestoreUpdates : { completedStoryEvents: arrayUnion(storyId) }
+      );
       if (
         storySessionGenRef.current === sessionGen &&
         isSameStoryOrigin(origin, activeUidRef.current, activeRunIdRef.current)
       ) {
         setCharacter((prev) => {
           if (!prev || normalizeRunId(prev.runId) !== origin.runId) return prev;
+          if (plan) {
+            return applyStoryCompletionPlanToCharacter(prev, storyId, plan);
+          }
           const prevEvents = prev.completedStoryEvents || [];
           if (prevEvents.includes(storyId)) return prev;
           return { ...prev, completedStoryEvents: [...prevEvents, storyId] };

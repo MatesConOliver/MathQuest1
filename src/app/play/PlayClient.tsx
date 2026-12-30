@@ -173,6 +173,8 @@ export default function PlayClient() {
           character={character}
           levelUpData={battle.levelUpData}
           lootDrops={battle.lootDrops}
+          lootItems={battle.lootItems}
+          claimedManualStoryRewards={battle.claimedManualStoryRewards}
           onFightAgain={battle.handleFightAgain}
           onReturnToMap={battle.handleReturnToMap}
           xpReward={battle.xpReward}

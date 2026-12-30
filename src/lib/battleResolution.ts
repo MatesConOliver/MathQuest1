@@ -6,7 +6,15 @@ import type {
   InventoryItem,
   PkmAchievementEntry,
 } from '@/types/game';
-import { createInventoryItemInstance } from './gameStats';
+import {
+  resolveEncounterLoot,
+  type GrantedLootDisplayItem,
+} from './encounterLoot';
+import {
+  findPendingManualStoryRewardsForFlag,
+  summarizePendingManualStoryRewards,
+  type ClaimedPendingStoryRewardsSummary,
+} from './storyRewards';
 import { resolveExperienceProgression, mergePkmAchievements } from './levelProgression';
 import {
   ensureAchievementLogItem,
@@ -271,6 +279,9 @@ export interface WinResolutionResult {
   goldGain: number;
   skillsGained: Record<string, number>;
   lootDrops: string[];
+  lootItems?: GrantedLootDisplayItem[];
+  newlyClaimedKeyItemIds?: string[];
+  claimedManualStoryRewards?: ClaimedPendingStoryRewardsSummary | null;
   oldLevel: number;
   newLevel: number;
   newXp: number;
@@ -295,6 +306,9 @@ export interface WinPersistencePayload {
   goldGain: number;
   skillsGained: Record<string, number>;
   lootDrops: string[];
+  lootItems?: GrantedLootDisplayItem[];
+  newlyClaimedKeyItemIds?: string[];
+  claimedManualStoryRewards?: ClaimedPendingStoryRewardsSummary | null;
   oldLevel: number;
   newLevel: number;
   newXp: number;
@@ -345,6 +359,9 @@ export interface RunWinResolutionParams {
   playerHp: number;
   buildIncrement: (value: number) => unknown;
   buildArrayUnion: (value: string) => unknown;
+  buildArrayUnionMany?: (...values: string[]) => unknown;
+  buildDeleteField?: () => unknown;
+  rng?: () => number;
   battleId?: string;
   initialGiftInstanceIds?: string[];
   requireOwnership?: boolean;
@@ -383,6 +400,9 @@ export async function runTerminalWinResolution(
     playerHp,
     buildIncrement,
     buildArrayUnion,
+    buildArrayUnionMany,
+    buildDeleteField,
+    rng,
     battleId,
     initialGiftInstanceIds,
     requireOwnership = false,
@@ -463,8 +483,17 @@ export async function runTerminalWinResolution(
   const sessionId = attempt.sessionId;
   const storyProgression = resolveWinStoryProgression(character, encounter);
 
-  const xpGain = encounter.winRewardXp || 0;
-  const goldGain = encounter.winRewardGold || 0;
+  // Claim any pending manual story rewards linked to this encounter's winRewardStoryFlag (Case C).
+  const matchedPendingManualRewards = storyProgression.storyFlag
+    ? findPendingManualStoryRewardsForFlag(character, storyProgression.storyFlag)
+    : [];
+  const claimedManualSummary =
+    matchedPendingManualRewards.length > 0
+      ? summarizePendingManualStoryRewards(matchedPendingManualRewards)
+      : null;
+
+  const xpGain = (encounter.winRewardXp || 0) + (claimedManualSummary?.xpGain || 0);
+  const goldGain = (encounter.winRewardGold || 0) + (claimedManualSummary?.goldGain || 0);
   const skillsGained: Record<string, number> = encounter.winRewardSkills || {};
 
   const finalInventory = (
@@ -492,14 +521,25 @@ export async function runTerminalWinResolution(
     newHp: resolvedNewHp,
   } = progression;
 
-  const lootDrops = encounter.winRewardItems
-    ? encounter.winRewardItems.map((id) => gameItems[id]?.name || 'Unknown Item')
-    : [];
+  // Resolve loot strictly ONCE outside any retriable Firestore transaction.
+  const lootResolution = resolveEncounterLoot({
+    encounter,
+    gameItems,
+    claimedKeyItems: character.claimedKeyItems,
+    rng,
+  });
+  const lootDrops = lootResolution.lootDrops;
+  const lootItems = lootResolution.grantedDisplayItems;
+  const newlyClaimedKeyItemIds = lootResolution.newlyClaimedKeyItemIds;
 
+  // F3-C: Enforce 1 unique code per pkmActivityId per student (preserve original code & earnedAt).
   let newlyEarnedPkmReward: WinPkmReward | null = null;
   let encounterAchievementEntry: PkmAchievementEntry | null = null;
   const pkmActivityId = encounter.pkmActivityId?.trim();
-  if (character.pkmStudentId && pkmActivityId) {
+  const alreadyEarnedActivity = pkmActivityId
+    ? Boolean(character.pkmAchievements?.[pkmActivityId])
+    : false;
+  if (character.pkmStudentId && pkmActivityId && !alreadyEarnedActivity) {
     const pkmCode = generatePkmRewardCode(character.pkmStudentId, pkmActivityId);
     const resolvedTitle = resolveEncounterDisplay(encounter, primaryFoe).title;
     newlyEarnedPkmReward = {
@@ -530,10 +570,7 @@ export async function runTerminalWinResolution(
     activityName: entry.activityName,
   }));
 
-  const rewardInstances = (encounter.winRewardItems || []).map((itemId) =>
-    createInventoryItemInstance(itemId, gameItems[itemId])
-  );
-  const baseInventory = [...finalInventory, ...rewardInstances];
+  const baseInventory = [...finalInventory, ...lootResolution.grantedInstances];
   const updatedInventory =
     newlyEarnedPkmReward || newlyEarnedLevelPkmRewards.length > 0
       ? ensureAchievementLogItem(baseInventory)
@@ -549,6 +586,56 @@ export async function runTerminalWinResolution(
     inventory: updatedInventory,
     [`encounterWins.${encounterId}`]: buildIncrement(1),
   };
+
+  if (newlyClaimedKeyItemIds.length > 0) {
+    if (buildArrayUnionMany) {
+      updates.claimedKeyItems = buildArrayUnionMany(...newlyClaimedKeyItemIds);
+    } else if (newlyClaimedKeyItemIds.length === 1) {
+      updates.claimedKeyItems = buildArrayUnion(newlyClaimedKeyItemIds[0]);
+    } else {
+      updates.claimedKeyItems = [
+        ...new Set([...(character.claimedKeyItems || []), ...newlyClaimedKeyItemIds]),
+      ];
+    }
+  }
+
+  if (claimedManualSummary) {
+    if (claimedManualSummary.storyIds.length > 0) {
+      if (buildArrayUnionMany) {
+        updates.rewardedStoryIds = buildArrayUnionMany(...claimedManualSummary.storyIds);
+      } else if (claimedManualSummary.storyIds.length === 1) {
+        updates.rewardedStoryIds = buildArrayUnion(claimedManualSummary.storyIds[0]);
+      } else {
+        updates.rewardedStoryIds = [
+          ...new Set([...(character.rewardedStoryIds || []), ...claimedManualSummary.storyIds]),
+        ];
+      }
+
+      if (buildDeleteField) {
+        for (const claimedStoryId of claimedManualSummary.storyIds) {
+          updates[`pendingManualStoryRewards.${claimedStoryId}`] = buildDeleteField();
+        }
+      } else if (character.pendingManualStoryRewards) {
+        const remaining: Record<string, unknown> = { ...character.pendingManualStoryRewards };
+        for (const claimedStoryId of claimedManualSummary.storyIds) {
+          delete remaining[claimedStoryId];
+        }
+        updates.pendingManualStoryRewards = remaining;
+      }
+    }
+
+    if (claimedManualSummary.storyFlags.length > 0) {
+      if (buildArrayUnionMany) {
+        updates.storyFlags = buildArrayUnionMany(...claimedManualSummary.storyFlags);
+      } else if (claimedManualSummary.storyFlags.length === 1) {
+        updates.storyFlags = buildArrayUnion(claimedManualSummary.storyFlags[0]);
+      } else {
+        updates.storyFlags = [
+          ...new Set([...(character.storyFlags || []), ...claimedManualSummary.storyFlags]),
+        ];
+      }
+    }
+  }
 
   if (encounterAchievementEntry) {
     updates[`pkmAchievements.${encounterAchievementEntry.activityId}`] =
@@ -575,6 +662,9 @@ export async function runTerminalWinResolution(
     goldGain,
     skillsGained,
     lootDrops,
+    lootItems,
+    newlyClaimedKeyItemIds,
+    claimedManualStoryRewards: claimedManualSummary,
     oldLevel,
     newLevel,
     newXp,
@@ -867,6 +957,9 @@ export async function runTerminalWinResolution(
     goldGain,
     skillsGained,
     lootDrops,
+    lootItems,
+    newlyClaimedKeyItemIds,
+    claimedManualStoryRewards: claimedManualSummary,
     oldLevel,
     newLevel,
     newXp,
@@ -898,6 +991,26 @@ export function applyWinToCharacterState(
     payload.encounterAchievementEntry,
     payload.missingLevelMilestones
   );
+  const nextClaimedKeyItems =
+    payload.newlyClaimedKeyItemIds && payload.newlyClaimedKeyItemIds.length > 0
+      ? [...new Set([...(prev.claimedKeyItems || []), ...payload.newlyClaimedKeyItemIds])]
+      : prev.claimedKeyItems;
+  const claimedSummary = payload.claimedManualStoryRewards;
+  const nextRewardedStoryIds =
+    claimedSummary && claimedSummary.storyIds.length > 0
+      ? [...new Set([...(prev.rewardedStoryIds || []), ...claimedSummary.storyIds])]
+      : prev.rewardedStoryIds;
+  const nextStoryFlags =
+    claimedSummary && claimedSummary.storyFlags.length > 0
+      ? [...new Set([...(prev.storyFlags || []), ...claimedSummary.storyFlags])]
+      : prev.storyFlags;
+  let nextPendingManualStoryRewards = prev.pendingManualStoryRewards;
+  if (claimedSummary && claimedSummary.storyIds.length > 0 && prev.pendingManualStoryRewards) {
+    nextPendingManualStoryRewards = { ...prev.pendingManualStoryRewards };
+    for (const sid of claimedSummary.storyIds) {
+      delete nextPendingManualStoryRewards[sid];
+    }
+  }
   return {
     ...prev,
     hp: payload.resolvedNewHp,
@@ -917,10 +1030,15 @@ export function applyWinToCharacterState(
     },
     inventory: payload.updatedInventory,
     encounterWins: newWins,
-    storyFlags: prev.storyFlags,
+    storyFlags: nextStoryFlags,
     pendingProgressionFlags: storyFlag
       ? [...new Set([...(prev.pendingProgressionFlags || []), storyFlag])]
       : prev.pendingProgressionFlags,
+    ...(nextClaimedKeyItems !== undefined ? { claimedKeyItems: nextClaimedKeyItems } : {}),
+    ...(nextRewardedStoryIds !== undefined ? { rewardedStoryIds: nextRewardedStoryIds } : {}),
+    ...(nextPendingManualStoryRewards !== undefined
+      ? { pendingManualStoryRewards: nextPendingManualStoryRewards }
+      : {}),
     ...(mergedAchievements !== undefined ? { pkmAchievements: mergedAchievements } : {}),
   };
 }

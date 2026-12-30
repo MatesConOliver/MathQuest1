@@ -182,3 +182,61 @@ export function getMissingLevelMilestoneAchievements(
 
   return missing;
 }
+
+export interface EncounterAchievementSource {
+  id?: string;
+  title?: string;
+  pkmActivityId?: string;
+}
+
+/**
+ * Returns missing Pokemáticos achievements for legitimately won encounters (`encounterWins[id] > 0`)
+ * whose trimmed `pkmActivityId` is not yet present in `existingAchievements`.
+ *
+ * Guarantees:
+ * - At most one entry per unique `pkmActivityId` (even if multiple won encounters share it).
+ * - Never overwrites existing entries or their original `earnedAt` timestamps.
+ * - Ignores encounters without `pkmActivityId` or with wins <= 0.
+ */
+export function getMissingEncounterAchievements(params: {
+  encounterWins?: Record<string, number> | null;
+  encounters?: EncounterAchievementSource[] | null;
+  studentId?: string | null;
+  existingAchievements?: Record<string, PkmAchievementEntry> | null;
+  nowMs?: number;
+}): Record<string, PkmAchievementEntry> {
+  const {
+    encounterWins,
+    encounters,
+    studentId,
+    existingAchievements,
+    nowMs = Date.now(),
+  } = params;
+
+  const missing: Record<string, PkmAchievementEntry> = {};
+  const cleanStudentId = typeof studentId === 'string' ? studentId.trim() : '';
+  if (!cleanStudentId || !encounterWins || !Array.isArray(encounters)) {
+    return missing;
+  }
+
+  const existing = existingAchievements || {};
+  for (const enc of encounters) {
+    if (!enc || typeof enc.id !== 'string' || !enc.id.trim()) continue;
+    const wins = encounterWins[enc.id] || 0;
+    if (wins <= 0) continue;
+
+    const activityId = typeof enc.pkmActivityId === 'string' ? enc.pkmActivityId.trim() : '';
+    if (!activityId) continue;
+    if (existing[activityId] || missing[activityId]) continue;
+
+    missing[activityId] = {
+      activityId,
+      activityName: (typeof enc.title === 'string' && enc.title.trim()) || activityId,
+      code: generatePkmRewardCode(cleanStudentId, activityId),
+      earnedAt: nowMs,
+    };
+  }
+
+  return missing;
+}
+

@@ -344,6 +344,13 @@ export interface ExportEncounterWave {
   questionTags?: string[];
 }
 
+export interface ExportEncounterItemReward {
+  itemId: string;
+  rewardType: 'key' | 'drop';
+  probability?: number | null;
+  oncePerGame: boolean;
+}
+
 export interface ExportEncounterRecord {
   documentId: string;
   title: string;
@@ -368,6 +375,7 @@ export interface ExportEncounterRecord {
   winRewardGold?: number | null;
   winRewardSkills?: Partial<CharacterSkills>;
   winRewardItems?: string[];
+  itemRewards?: ExportEncounterItemReward[];
   winRewardStoryFlag?: string | null;
   pkmActivityId?: string | null;
   specialFightId?: string | null;

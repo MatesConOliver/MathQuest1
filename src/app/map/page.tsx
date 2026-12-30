@@ -10,7 +10,7 @@ import {
   STALE_RUN_ACTION_MSG,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
-import { arrayRemove, arrayUnion, collection, getDocs, limit, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
+import { arrayRemove, arrayUnion, collection, getDocs, increment, limit, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
 import Link from "next/link";
 import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
@@ -62,6 +62,10 @@ import {
   StoryOrigin,
   StoryRecoveryState,
 } from "@/lib/progression";
+import {
+  applyStoryCompletionPlanToCharacter,
+  buildStoryCompletionPlan,
+} from "@/lib/storyRewards";
 
 // --- HELPER FUNCTIONS ---
 
@@ -301,18 +305,45 @@ function MapContent() {
     setAnimatingOutLocationIds(new Set());
   }, []);
 
+  const lastStoryForRetryRef = useRef<StoryEvent | null>(null);
+
   const finalizeProgression = useCallback(
-    async (flag: string, storyId?: string, originOverride?: StoryOrigin | null) => {
+    async (
+      flag: string,
+      storyId?: string,
+      originOverride?: StoryOrigin | null,
+      storyOverride?: StoryEvent | null
+    ) => {
       if (!user) return;
       const expectedOrigin =
         originOverride !== undefined ? originOverride : activeCharOriginRef.current;
       if (!expectedOrigin || expectedOrigin.uid !== user.uid) return;
       const expectedRunId = expectedOrigin.runId;
 
+      const resolvedStory =
+        storyOverride ??
+        (storyId && lastStoryForRetryRef.current?.id === storyId
+          ? lastStoryForRetryRef.current
+          : null);
+
       const updates: { [key: string]: any } = {
         pendingProgressionFlags: arrayRemove(flag),
       };
-      if (storyId) updates.completedStoryEvents = arrayUnion(storyId);
+      let rewardPlan: ReturnType<typeof buildStoryCompletionPlan> | null = null;
+      if (storyId) {
+        if (resolvedStory && character && normalizeRunId(character.runId) === expectedRunId) {
+          rewardPlan = buildStoryCompletionPlan({
+            character,
+            story: resolvedStory,
+            originFlag: flag,
+            buildArrayUnion: (...vals) => arrayUnion(...vals),
+            buildIncrement: (val) => increment(val),
+          });
+          Object.assign(updates, rewardPlan.firestoreUpdates);
+        } else {
+          updates.completedStoryEvents = arrayUnion(storyId);
+        }
+      }
 
       await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
 
@@ -323,7 +354,11 @@ function MapContent() {
 
       setCharacter(prev => {
         if (!prev || normalizeRunId(prev.runId) !== expectedRunId) return prev;
-        return applyFinalizedProgressionToCharacter(prev, flag, storyId);
+        const base = applyFinalizedProgressionToCharacter(prev, flag, storyId);
+        if (base && storyId && rewardPlan) {
+          return applyStoryCompletionPlanToCharacter(base, storyId, rewardPlan);
+        }
+        return base;
       });
       setAnimatingOutLocationIds(prev => {
         const next = new Set(prev);
@@ -335,6 +370,7 @@ function MapContent() {
       if (sessionStorage.getItem("pendingStoryFlag") === flag) {
         sessionStorage.removeItem("pendingStoryFlag");
       }
+      lastStoryForRetryRef.current = null;
       processingFlagRef.current = null;
       processingOriginRef.current = null;
       storyOriginRef.current = null;
@@ -343,7 +379,7 @@ function MapContent() {
       setActiveStoryOrigin(null);
       setStoryRecovery(null);
     },
-    [user, locations]
+    [user, character, locations]
   );
 
   const handleRetryAccessGrants = useCallback(() => {
@@ -1100,7 +1136,8 @@ function MapContent() {
     }
 
     try {
-      await finalizeProgression(flag, story.id, origin);
+      lastStoryForRetryRef.current = story;
+      await finalizeProgression(flag, story.id, origin, story);
     } catch (error) {
       if (gen !== progressionGenRef.current) return;
       if (isStaleRunError(error)) {
