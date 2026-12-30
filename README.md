@@ -1,37 +1,49 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Dungeons and Papers · MathQuest
 
-## Getting Started
+Juego de rol para practicar matemáticas. El alumnado recorre regiones, combate resolviendo preguntas y avanza mediante habilidades e historias. El docente gestiona el contenido desde el panel GM.
 
-First, run the development server:
+[Entrar al juego](https://dungeonsandpapers.vercel.app) · [Guía de cierre F7 y pruebas de aula](docs/MathQuest_cierre_F7.md) · [Mapa técnico para mantenimiento](REPOMIX_HANDOVER.md)
+
+## Desarrollo local
+
+La web usa Next.js 14, React 18 y TypeScript. Las Cloud Functions tienen su propio paquete en `functions/` y declaran Node.js 22. En el cierre se verificó la web con Node.js 24. La raíz contiene `bun.lock`. Esta alternativa con npm permite ejecutar las pruebas sin crear un segundo archivo de bloqueo en la raíz.
+
+Desde un clon limpio, con Bash y npm, instala las dependencias de ambos paquetes. Algunas pruebas cargan Express desde el directorio de Functions. El ejecutor `tsx` se instala localmente para las pruebas.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install --no-save --package-lock=false --legacy-peer-deps tsx@4.23.18
+npm --prefix functions ci
+npm --prefix functions run build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Para abrir la interfaz, configura `.env.local` a partir de [las variables de ejemplo](.env.example) y ejecuta `npm run dev`. La aplicación escucha en el puerto 3000. No subas el archivo local al repositorio.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+**Comprueba el destino antes de iniciar sesión.** [El cliente Firebase](src/lib/firebase.ts) construye las URL de Cloud Functions con un proyecto fijo. Cambiar las variables públicas de Firebase o usar una vista previa de Vercel no aísla esas llamadas. Para las pruebas de regresión usa datos simulados sin cuentas reales.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Configuración | Uso |
+| --- | --- |
+| `NEXT_PUBLIC_FIREBASE_*` | Configuración del cliente web de Firebase. |
+| `FIREBASE_PROJECT_ID` o `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | Proyecto esperado por el servidor al verificar el token de Firebase. Debe coincidir con el de la sesión. |
+| `CUSTOM_GEMINI_API_KEY` o `GEMINI_API_KEY` | Solo en el servidor para generar borradores del GM. No usar el prefijo `NEXT_PUBLIC_` ni guardar valores reales en el código. |
 
-## Learn More
+## Comprobaciones antes de abrir una PR
 
-To learn more about Next.js, take a look at the following resources:
+Ejecuta desde la raíz. El bucle se detiene si falla una suite. En F7 se ejecutaron 28. Las comprobaciones con el emulador de Firestore de F4 se realizaron por separado.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+(
+  set -e
+  for suite in src/lib/__tests__/*.test.ts src/lib/export/__tests__/*.test.ts
+  do
+    node --import tsx "$suite"
+  done
+  npx tsc --noEmit
+  npm --prefix functions run build
+  npm run lint
+  npm run build
+)
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Publicación
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
-# MathQuest1
+Los cambios se revisan en una rama con PR en borrador. La integración con Vercel puede generar una vista previa y publicar la web al fusionar con `main`. Las reglas, las funciones, los índices y los datos de Firebase se gestionan por separado. F7 solo cambia documentación.
