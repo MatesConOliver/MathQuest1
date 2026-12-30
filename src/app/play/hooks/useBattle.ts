@@ -36,12 +36,17 @@ import {
   type QueuedStoryEntry,
 } from '@/lib/storyQueue';
 import {
+  applyPostBattleContinueWithoutFailedQueries,
   applyPostBattleFetchResult,
   applyPostBattleStoryAdvance,
+  buildChainedLevelUpQueries,
   createInitialPostBattleStorySnapshot,
   fetchPostBattleStoryEntries,
+  getNextPostBattleOrderBase,
+  isPostBattleNavigationDisabled,
   resolvePostBattleNavigationRequest,
   type FetchPostBattleStoriesParams,
+  type PostBattleStoryQuery,
   type PostBattleStorySnapshot,
 } from '@/lib/postBattleStories';
 import { isSameStoryOrigin, type StoryOrigin } from '@/lib/progression';
@@ -564,7 +569,10 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   );
 
   const fetchPostBattleStories = useCallback(
-    async (params: FetchPostBattleStoriesParams, options?: { isRetry?: boolean }) => {
+    async (
+      params: FetchPostBattleStoriesParams,
+      options?: { isRetry?: boolean; onlyQueries?: PostBattleStoryQuery[] }
+    ) => {
       const dedupeId = params.battleId || `${params.outcome}:${params.encounterId || 'unknown'}`;
       if (!options?.isRetry && triggeredOutcomeBattleIdsRef.current.has(dedupeId)) {
         return;
@@ -573,6 +581,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       const fetchGen = ++postBattleFetchGenRef.current;
 
       const currentSnap = postBattleStoryRef.current;
+      const onlyQueries =
+        options?.onlyQueries && options.onlyQueries.length > 0 ? options.onlyQueries : undefined;
       updatePostBattleStory({
         ...currentSnap,
         status: 'fetching',
@@ -594,12 +604,15 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
             { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
           ),
         () => fetchGen === postBattleFetchGenRef.current,
-        currentSnap.seenStoryIds
+        currentSnap.seenStoryIds,
+        onlyQueries
       );
 
       if (fetchGen !== postBattleFetchGenRef.current) return;
 
-      const decision = applyPostBattleFetchResult(postBattleStoryRef.current, outcome);
+      const decision = applyPostBattleFetchResult(postBattleStoryRef.current, outcome, {
+        retriedQueryKeys: onlyQueries ? onlyQueries.map((q) => q.key) : undefined,
+      });
       updatePostBattleStory(decision.snapshot);
       if (decision.action !== 'none') {
         executePostBattleNavigation(decision.action);
@@ -1504,6 +1517,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [targetLocationId]);
 
   const handleReturnToMap = useCallback(() => {
+    if (isPostBattleNavigationDisabled(postBattleStoryRef.current)) return;
     const decision = resolvePostBattleNavigationRequest(postBattleStoryRef.current, 'map');
     updatePostBattleStory(decision.snapshot);
     if (decision.action === 'navigate_map') {
@@ -1512,20 +1526,30 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   }, [updatePostBattleStory, buildReturnMapUrl, router]);
 
   const handleRetryPostBattleStoryFetch = useCallback(() => {
-    const lastParams = postBattleStoryRef.current.lastFetchParams;
+    const snap = postBattleStoryRef.current;
+    const lastParams = snap.lastFetchParams;
     if (!lastParams) {
-      updatePostBattleStory(createInitialPostBattleStorySnapshot());
-      router.push(buildReturnMapUrl());
+      const decision = applyPostBattleContinueWithoutFailedQueries(snap);
+      updatePostBattleStory(decision.snapshot);
+      if (decision.action !== 'none') {
+        executePostBattleNavigation(decision.action);
+      }
       return;
     }
-    void fetchPostBattleStories(lastParams, { isRetry: true });
-  }, [fetchPostBattleStories, updatePostBattleStory, buildReturnMapUrl, router]);
+    void fetchPostBattleStories(lastParams, {
+      isRetry: true,
+      onlyQueries: snap.failedQueries.length > 0 ? snap.failedQueries : undefined,
+    });
+  }, [fetchPostBattleStories, updatePostBattleStory, executePostBattleNavigation]);
 
   const handleContinueWithoutPostBattleStory = useCallback(() => {
     postBattleFetchGenRef.current += 1;
-    updatePostBattleStory(createInitialPostBattleStorySnapshot());
-    router.push(buildReturnMapUrl());
-  }, [updatePostBattleStory, buildReturnMapUrl, router]);
+    const decision = applyPostBattleContinueWithoutFailedQueries(postBattleStoryRef.current);
+    updatePostBattleStory(decision.snapshot);
+    if (decision.action !== 'none') {
+      executePostBattleNavigation(decision.action);
+    }
+  }, [updatePostBattleStory, executePostBattleNavigation]);
 
   const handleCompletePostBattleStory = useCallback(async () => {
     const currentSnap = postBattleStoryRef.current;
@@ -1559,6 +1583,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
       let extraEntries: QueuedStoryEntry[] = [];
       let extraSeenIds: string[] = [story.id];
+      let extraFailedQueries: PostBattleStoryQuery[] = [];
       if (txOutcome.applied && txOutcome.result) {
         const { plan, authoritativePatch } = txOutcome.result;
         setCharacter((prev) =>
@@ -1569,32 +1594,41 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
 
         const gainedLevels = getLevelsGainedList(plan.oldLevel, plan.newLevel);
         if (gainedLevels.length > 0) {
-          const seenIds = new Set<string>([...postBattleStoryRef.current.seenStoryIds, story.id]);
-          for (const lvl of gainedLevels) {
-            try {
-              const lvlStory = await callApi<StoryEvent | null>(
+          const chainedQueries = buildChainedLevelUpQueries(
+            gainedLevels,
+            story.id,
+            getNextPostBattleOrderBase(postBattleStoryRef.current)
+          );
+          const chainedOutcome = await fetchPostBattleStoryEntries(
+            {
+              outcome: 'win',
+              encounterId: currentEncounter?.id,
+              oldLevel: plan.oldLevel,
+              newLevel: plan.newLevel,
+              origin,
+            },
+            (req) =>
+              callApi<StoryEvent | null>(
                 'getStoryForTrigger',
                 {
-                  trigger: 'ON_LEVEL_UP',
-                  triggerCondition: String(lvl),
-                  excludeStoryIds: Array.from(seenIds),
+                  trigger: req.trigger,
+                  triggerCondition: req.triggerCondition,
+                  ...(req.excludeStoryIds ? { excludeStoryIds: req.excludeStoryIds } : {}),
                 },
                 { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
-              );
-              if (lvlStory && lvlStory.id && !seenIds.has(lvlStory.id)) {
-                seenIds.add(lvlStory.id);
-                extraEntries.push({
-                  story: lvlStory,
-                  origin,
-                  eventKey: `level_up_chain:${lvl}:${lvlStory.id}`,
-                  source: 'level_up',
-                });
-              }
-            } catch (err) {
-              console.warn(`Could not load chained ON_LEVEL_UP story for level ${lvl}:`, err);
-            }
-          }
-          extraSeenIds = Array.from(seenIds);
+              ),
+            () =>
+              isSameStoryOrigin(
+                postBattleStoryRef.current.origin,
+                origin.uid,
+                origin.runId
+              ),
+            [...postBattleStoryRef.current.seenStoryIds, story.id],
+            chainedQueries
+          );
+          extraEntries = chainedOutcome.entries;
+          extraSeenIds = chainedOutcome.seenStoryIds;
+          extraFailedQueries = chainedOutcome.failedQueries;
         }
       }
 
@@ -1602,7 +1636,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         postBattleStoryRef.current,
         origin,
         extraEntries,
-        extraSeenIds
+        extraSeenIds,
+        extraFailedQueries
       );
       updatePostBattleStory(decision.snapshot);
       if (decision.action !== 'none') {
@@ -1621,7 +1656,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         errorMessage: 'Could not save story reward. Please try again.',
       });
     }
-  }, [user, gameItems, setCharacter, updatePostBattleStory, executePostBattleNavigation, buildReturnMapUrl, router]);
+  }, [user, gameItems, currentEncounter?.id, setCharacter, updatePostBattleStory, executePostBattleNavigation, buildReturnMapUrl, router]);
 
   const handleSkipErroredPostBattleStory = useCallback(() => {
     const decision = applyPostBattleStoryAdvance(
@@ -2813,8 +2848,11 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     postBattleStory.status === 'ready' ||
     postBattleStory.status === 'playing' ||
     postBattleStory.status === 'save_error' ||
-    postBattleStory.queue.active
+    postBattleStory.queue.active ||
+    postBattleStory.failedQueries.length > 0
   );
+
+  const isPostBattleNavigationLocked = isPostBattleNavigationDisabled(postBattleStory);
 
   const handleFightAgain = () => {
     if (
@@ -2824,7 +2862,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       mode === 'ownership_lost' ||
       mode === 'checking_result' ||
       fightAgainBlocked ||
-      battleStartInFlightRef.current
+      battleStartInFlightRef.current ||
+      isPostBattleNavigationDisabled(postBattleStoryRef.current)
     ) {
       return;
     }
@@ -2833,11 +2872,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     if (decision.action !== 'fight_again') {
       return;
     }
-    postBattleFetchGenRef.current += 1;
-    updatePostBattleStory(createInitialPostBattleStorySnapshot());
-    if (currentEncounter) {
-      handleStartEncounter(currentEncounter);
-    }
+    executePostBattleNavigation('fight_again');
   };
 
   const executeEscape = async (confirmContext?: EscapeConfirmContext | null) => {
@@ -3242,8 +3277,9 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     combatBuffs,
     earnedPkmReward,
     levelUpPkmRewards,
-    fightAgainBlocked: fightAgainBlocked || hasPendingOutcomeStory,
+    fightAgainBlocked,
     hasPendingOutcomeStory,
+    isPostBattleNavigationLocked,
     isCheckingPostBattleStory:
       postBattleStory.status === 'fetching' && postBattleStory.pendingNavigation !== null,
     isPostBattleStoryFetchError:

@@ -562,8 +562,9 @@ test('F1: Key source integrations match F3-R1 contracts', () => {
   const postBattleStories = readSource('src/lib/postBattleStories.ts');
   assert.match(postBattleStories, /ON_VICTORY/);
   assert.match(postBattleStories, /ON_DEFEAT/);
+  assert.match(postBattleStories, /ON_LEVEL_UP/);
   assert.match(useBattle, /fetchPostBattleStoryEntries/);
-  assert.match(useBattle, /ON_LEVEL_UP/);
+  assert.match(useBattle, /buildChainedLevelUpQueries/);
   assert.match(useBattle, /triggeredOutcomeBattleIdsRef/);
   assert.match(useBattle, /hasPendingOutcomeStory/);
 

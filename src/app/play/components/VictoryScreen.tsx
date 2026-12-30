@@ -25,6 +25,7 @@ interface VictoryScreenProps {
   fightAgainDisabledReason?: string;
   confirmedWithoutDetails?: boolean;
   pendingNotice?: string;
+  returnDisabled?: boolean;
 }
 
 export function VictoryScreen({
@@ -44,6 +45,7 @@ export function VictoryScreen({
   fightAgainDisabledReason = FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG,
   confirmedWithoutDetails = false,
   pendingNotice,
+  returnDisabled,
 }: VictoryScreenProps) {
   const [copiedPkmCode, setCopiedPkmCode] = useState(false);
   const [copiedMilestoneId, setCopiedMilestoneId] = useState<string | null>(null);
@@ -221,7 +223,7 @@ export function VictoryScreen({
           <button 
             type="button"
             onClick={onReturnToMap}
-            disabled={Boolean(pendingNotice)}
+            disabled={returnDisabled ?? Boolean(pendingNotice)}
             className="w-full bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg disabled:opacity-70 disabled:hover:scale-100"
           >
             Collect Loot & Return ➡️
@@ -238,7 +240,7 @@ export function VictoryScreen({
             }}
             disabled={fightAgainDisabled}
             aria-disabled={fightAgainDisabled}
-            aria-describedby={fightAgainDisabled ? 'fight-again-disabled-reason' : undefined}
+            aria-describedby={fightAgainDisabled && fightAgainDisabledReason ? 'fight-again-disabled-reason' : undefined}
             className={
               fightAgainDisabled
                 ? "w-full bg-gray-100 text-gray-400 border border-gray-300 dark:bg-gray-800 dark:text-gray-500 dark:border-gray-700 py-2 rounded-xl font-bold text-md cursor-not-allowed"
@@ -247,7 +249,7 @@ export function VictoryScreen({
           >
             Fight Again
           </button>
-          {fightAgainDisabled && (
+          {fightAgainDisabled && fightAgainDisabledReason && (
             <p
               id="fight-again-disabled-reason"
               className="text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-700/50 rounded-lg px-3 py-2 leading-snug"

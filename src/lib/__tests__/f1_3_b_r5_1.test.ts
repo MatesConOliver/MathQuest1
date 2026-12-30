@@ -2818,6 +2818,18 @@ async function run() {
     assert.equal(fs.existsSync(path.join(base, 'Paste_December_28__2026_-_8_55PM_0ce0eaaa')), false);
     assert.equal(fs.existsSync(path.join(base, 'Paste_December_29__2026_-_9_59AM_6400d4cc')), false);
     assert.equal(fs.existsSync(path.join(base, 'Paste_December_29__2026_-_11_21AM_468fb813')), false);
+    assert.equal(fs.existsSync(path.join(base, 'Paste_December_30__2026_-_11_48AM_daccb7b3')), false);
+    // Generic check: reject any Paste_* file containing development prompt markers
+    const entries = fs.readdirSync(base);
+    const promptPattern = /\b(FASE F\d|CURRENT BASELINE|STRICT SCOPE|DO NOT MODIFY|OBJECTIVE AND DEVELOPMENT PHILOSOPHY|MathQuest — Dungeons and Papers)\b/i;
+    const accidentalPrompts = entries.filter((name) => {
+      if (!name.startsWith('Paste_')) return false;
+      const fullPath = path.join(base, name);
+      if (!fs.statSync(fullPath).isFile()) return false;
+      const sample = fs.readFileSync(fullPath, 'utf8').slice(0, 4096);
+      return promptPattern.test(sample);
+    });
+    assert.deepEqual(accidentalPrompts, [], `Unexpected prompt files in public/assets/aistudio/: ${accidentalPrompts.join(', ')}`);
     // Legitimate assets remain intact
     assert.equal(fs.existsSync(path.join(base, 'EXTERNAL-APP-INTEGRATION-GUIDE_6d173f86.md')), true);
     assert.equal(fs.existsSync(path.join(base, 'Grabacio_n_de_pantalla_2026-10-19_a_las_22.26.27_937c00f7.mov')), true);

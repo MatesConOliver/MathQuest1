@@ -9,6 +9,7 @@ interface DefeatScreenProps {
   tryAgainDisabled?: boolean;
   tryAgainDisabledReason?: string;
   pendingNotice?: string;
+  returnDisabled?: boolean;
 }
 
 export function DefeatScreen({
@@ -18,6 +19,7 @@ export function DefeatScreen({
   tryAgainDisabled = false,
   tryAgainDisabledReason = "Complete the upcoming story event before trying again.",
   pendingNotice,
+  returnDisabled,
 }: DefeatScreenProps) {
   const router = useRouter();
 
@@ -47,7 +49,7 @@ export function DefeatScreen({
         <div className="pt-4 flex flex-col gap-2">
           <button 
             onClick={handleReturn}
-            disabled={Boolean(pendingNotice)}
+            disabled={returnDisabled ?? Boolean(pendingNotice)}
             className="w-full bg-gray-900 text-white hover:bg-black dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg flex items-center justify-center gap-2 disabled:opacity-70 disabled:hover:scale-100"
           >
             <span>Return to Location</span>
@@ -72,7 +74,7 @@ export function DefeatScreen({
           >
             Try Again
           </button>
-          {tryAgainDisabled && (
+          {tryAgainDisabled && tryAgainDisabledReason && (
             <p className="text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-700/50 rounded-lg px-3 py-2 leading-snug">
               {tryAgainDisabledReason}
             </p>

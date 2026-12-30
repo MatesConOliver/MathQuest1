@@ -248,12 +248,11 @@ export default function PlayClient() {
           skillGains={battle.skillGains}
           earnedPkmReward={battle.earnedPkmReward}
           levelUpPkmRewards={battle.levelUpPkmRewards}
-          fightAgainDisabled={battle.fightAgainBlocked}
+          fightAgainDisabled={battle.fightAgainBlocked || battle.isPostBattleNavigationLocked}
           fightAgainDisabledReason={
-            battle.hasPendingOutcomeStory
-              ? "Complete the upcoming story event before fighting again."
-              : undefined
+            battle.fightAgainBlocked ? undefined : ''
           }
+          returnDisabled={battle.isPostBattleNavigationLocked}
           confirmedWithoutDetails={battle.victoryWithoutDetails}
           pendingNotice={battle.isCheckingPostBattleStory ? CHECKING_STORY_MSG : undefined}
         />
@@ -264,7 +263,9 @@ export default function PlayClient() {
           msg={battle.msg}
           onTryAgain={battle.handleFightAgain}
           onReturnToMap={battle.handleReturnToMap}
-          tryAgainDisabled={battle.hasPendingOutcomeStory}
+          returnDisabled={battle.isPostBattleNavigationLocked}
+          tryAgainDisabled={battle.isPostBattleNavigationLocked}
+          tryAgainDisabledReason=""
           pendingNotice={battle.isCheckingPostBattleStory ? CHECKING_STORY_MSG : undefined}
         />
       );
