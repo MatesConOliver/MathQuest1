@@ -29,8 +29,8 @@ import {
 import { isEncounterReachable } from '@/lib/unlock';
 import { hasPendingProgression, isSameStoryOrigin, StoryOrigin } from '@/lib/progression';
 import {
-  applyStoryCompletionPlanToCharacter,
-  buildStoryCompletionPlan,
+  applyAuthoritativeStoryPatchToCharacter,
+  buildStoryCompletionTransaction,
 } from '@/lib/storyRewards';
 
 export function useGameData(user: User | null) {
@@ -216,29 +216,8 @@ export function useGameData(user: User | null) {
         setEncounters(reachableEncounters);
 
         // Exit loading immediately once essential data (and bounded optional grants) are ready.
+        // ON_LOGIN is strictly centralized on the home page (/) so entering /play never replays it.
         setIsLoading(false);
-
-        // Non-blocking story trigger lookup with abort + timeout (never blocks isLoading
-        // and never applies if the user, generation, or runId changed while in flight).
-        void callApi<StoryEvent | null>(
-          'getStoryForTrigger',
-          { trigger: 'LOGIN' },
-          { signal: storyAbortController.signal, timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
-        )
-          .then((storyEvent) => {
-            if (!isStillCurrent() || activeRunIdRef.current !== loadedRunId) return;
-            if (storyEvent && storyEvent.scenes && storyEvent.scenes.length > 0) {
-              const origin: StoryOrigin = { uid: user.uid, runId: loadedRunId };
-              storySessionGenRef.current += 1;
-              activeStoryOriginRef.current = origin;
-              setActiveStoryOrigin(origin);
-              setActiveStory(storyEvent);
-            }
-          })
-          .catch((storyError) => {
-            if (!isStillCurrent() || storyAbortController.signal.aborted) return;
-            console.error('Error fetching login story trigger:', storyError);
-          });
       } catch (error) {
         if (!isStillCurrent()) return;
         console.error('Error fetching game data:', error);
@@ -266,7 +245,7 @@ export function useGameData(user: User | null) {
 
   const completeStory = async () => {
     if (!user || !activeStory) return;
-    const storyId = activeStory.id;
+    const completedStory = activeStory;
     const origin = activeStoryOriginRef.current;
     const sessionGen = storySessionGenRef.current;
 
@@ -280,34 +259,31 @@ export function useGameData(user: User | null) {
     }
 
     try {
-      const plan =
-        character && normalizeRunId(character.runId) === origin.runId
-          ? buildStoryCompletionPlan({
-              character,
-              story: activeStory,
-              gameItems,
-              buildArrayUnion: (...vals) => arrayUnion(...vals),
-              buildIncrement: (val) => increment(val),
-            })
-          : null;
-      await updateCharacterIfRunMatches(
+      const txOutcome = await updateCharacterIfRunMatches(
         user.uid,
         origin.runId,
-        plan ? plan.firestoreUpdates : { completedStoryEvents: arrayUnion(storyId) }
+        (currentData) => {
+          const built = buildStoryCompletionTransaction(currentData, {
+            story: completedStory,
+            gameItems,
+            buildArrayUnion: (...vals) => arrayUnion(...vals),
+            buildIncrement: (val) => increment(val),
+          });
+          return { data: built.data, result: built.result };
+        }
       );
       if (
+        txOutcome.applied &&
+        txOutcome.result &&
         storySessionGenRef.current === sessionGen &&
         isSameStoryOrigin(origin, activeUidRef.current, activeRunIdRef.current)
       ) {
-        setCharacter((prev) => {
-          if (!prev || normalizeRunId(prev.runId) !== origin.runId) return prev;
-          if (plan) {
-            return applyStoryCompletionPlanToCharacter(prev, storyId, plan);
-          }
-          const prevEvents = prev.completedStoryEvents || [];
-          if (prevEvents.includes(storyId)) return prev;
-          return { ...prev, completedStoryEvents: [...prevEvents, storyId] };
-        });
+        const { authoritativePatch } = txOutcome.result;
+        setCharacter((prev) =>
+          prev && normalizeRunId(prev.runId) === origin.runId
+            ? applyAuthoritativeStoryPatchToCharacter(prev, authoritativePatch)
+            : prev
+        );
       }
     } catch (error) {
       if (!isStaleRunError(error)) {

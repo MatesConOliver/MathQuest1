@@ -12,7 +12,7 @@ import {
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
 import { arrayRemove, arrayUnion, collection, getDocs, increment, limit, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
 import Link from "next/link";
-import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
+import { GameLocation, GameItem, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { MAP_LOCATIONS, MapLocationMeta } from "@/config/mapLayout";
 import classNames from "classnames";
@@ -63,9 +63,18 @@ import {
   StoryRecoveryState,
 } from "@/lib/progression";
 import {
-  applyStoryCompletionPlanToCharacter,
-  buildStoryCompletionPlan,
+  applyAuthoritativeStoryPatchToCharacter,
+  buildStoryCompletionTransaction,
 } from "@/lib/storyRewards";
+import { loadEquippedGameItems } from "@/lib/equippedItems";
+import {
+  advanceStoryQueue,
+  createEmptyStoryQueue,
+  enqueueStories,
+  getLevelsGainedList,
+  OPTIONAL_STORY_TIMEOUT_MS,
+  StoryQueueState,
+} from "@/lib/storyQueue";
 
 // --- HELPER FUNCTIONS ---
 
@@ -261,6 +270,12 @@ function MapContent() {
   const progressionCodeCacheRef = useRef(createProgressionCodeCache());
   const restoredSubAreaParamRef = useRef<string | null>(null);
   const hasExplicitlyClosedLocationRef = useRef(false);
+  const equippedItemsCacheRef = useRef<Record<string, GameItem>>({});
+  const enteredLocationIdRef = useRef<string | null>(null);
+  const [mapStoryQueue, setMapStoryQueue] = useState<StoryQueueState>(() => createEmptyStoryQueue());
+  const mapStoryQueueRef = useRef(mapStoryQueue);
+  mapStoryQueueRef.current = mapStoryQueue;
+  const [mapStorySaveError, setMapStorySaveError] = useState("");
   
   const selectedLocationMeta = selectedLocation ? getMapMetaForLocation(selectedLocation.id) : null;
 
@@ -303,9 +318,54 @@ function MapContent() {
     setActiveStoryOrigin(null);
     setStoryRecovery(null);
     setAnimatingOutLocationIds(new Set());
+    enteredLocationIdRef.current = null;
+    setMapStoryQueue(createEmptyStoryQueue());
+    setMapStorySaveError("");
   }, []);
 
   const lastStoryForRetryRef = useRef<StoryEvent | null>(null);
+
+  const enqueueLevelUpStoriesForMap = useCallback(
+    async (oldLevel: number, newLevel: number, origin: StoryOrigin, excludeIds: string[]) => {
+      const levels = getLevelsGainedList(oldLevel, newLevel);
+      if (levels.length === 0) return;
+      const seen = new Set(excludeIds);
+      const found: Array<{ story: StoryEvent; origin: StoryOrigin; eventKey: string; source: 'level_up' }> = [];
+      for (const lvl of levels) {
+        try {
+          const lvlStory = await callApi<StoryEvent | null>(
+            'getStoryForTrigger',
+            {
+              trigger: 'ON_LEVEL_UP',
+              triggerCondition: String(lvl),
+              excludeStoryIds: Array.from(seen),
+            },
+            { timeoutMs: OPTIONAL_STORY_TIMEOUT_MS, rejectEmptyResponse: true }
+          );
+          if (
+            lvlStory &&
+            lvlStory.id &&
+            !seen.has(lvlStory.id) &&
+            isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+          ) {
+            seen.add(lvlStory.id);
+            found.push({
+              story: lvlStory,
+              origin,
+              eventKey: `level_up:${lvl}:${lvlStory.id}`,
+              source: 'level_up',
+            });
+          }
+        } catch (err) {
+          console.warn(`Could not fetch ON_LEVEL_UP story for level ${lvl}:`, err);
+        }
+      }
+      if (found.length > 0 && isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+        setMapStoryQueue((prev) => enqueueStories(prev, found));
+      }
+    },
+    []
+  );
 
   const finalizeProgression = useCallback(
     async (
@@ -326,39 +386,50 @@ function MapContent() {
           ? lastStoryForRetryRef.current
           : null);
 
-      const updates: { [key: string]: any } = {
-        pendingProgressionFlags: arrayRemove(flag),
-      };
-      let rewardPlan: ReturnType<typeof buildStoryCompletionPlan> | null = null;
-      if (storyId) {
-        if (resolvedStory && character && normalizeRunId(character.runId) === expectedRunId) {
-          rewardPlan = buildStoryCompletionPlan({
-            character,
-            story: resolvedStory,
-            originFlag: flag,
-            buildArrayUnion: (...vals) => arrayUnion(...vals),
-            buildIncrement: (val) => increment(val),
-          });
-          Object.assign(updates, rewardPlan.firestoreUpdates);
-        } else {
+      const equippedItems =
+        resolvedStory && character && normalizeRunId(character.runId) === expectedRunId
+          ? await loadEquippedGameItems(character, equippedItemsCacheRef.current)
+          : undefined;
+
+      let committedResult: ReturnType<typeof buildStoryCompletionTransaction>['result'] | null = null;
+      if (storyId && resolvedStory) {
+        const txOutcome = await updateCharacterIfRunMatches(
+          user.uid,
+          expectedRunId,
+          (currentData) => {
+            const built = buildStoryCompletionTransaction(currentData, {
+              story: resolvedStory,
+              originFlag: flag,
+              gameItems: equippedItems,
+              buildArrayUnion: (...vals) => arrayUnion(...vals),
+              buildIncrement: (val) => increment(val),
+              buildArrayRemove: (...vals) => arrayRemove(...vals),
+            });
+            return { data: built.data, result: built.result };
+          }
+        );
+        committedResult = txOutcome.result ?? null;
+      } else {
+        const updates: Record<string, unknown> = {
+          pendingProgressionFlags: arrayRemove(flag),
+        };
+        if (storyId) {
           updates.completedStoryEvents = arrayUnion(storyId);
         }
+        await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
       }
-
-      await updateCharacterIfRunMatches(user.uid, expectedRunId, updates);
 
       // Ignore local state updates if the live character switched user/run while awaiting.
       if (!isSameStoryOrigin(activeCharOriginRef.current, expectedOrigin.uid, expectedRunId)) {
         return;
       }
 
-      setCharacter(prev => {
+      setCharacter((prev) => {
         if (!prev || normalizeRunId(prev.runId) !== expectedRunId) return prev;
-        const base = applyFinalizedProgressionToCharacter(prev, flag, storyId);
-        if (base && storyId && rewardPlan) {
-          return applyStoryCompletionPlanToCharacter(base, storyId, rewardPlan);
+        if (committedResult) {
+          return applyAuthoritativeStoryPatchToCharacter(prev, committedResult.authoritativePatch);
         }
-        return base;
+        return applyFinalizedProgressionToCharacter(prev, flag, storyId);
       });
       setAnimatingOutLocationIds(prev => {
         const next = new Set(prev);
@@ -378,8 +449,17 @@ function MapContent() {
       setActiveStory(null);
       setActiveStoryOrigin(null);
       setStoryRecovery(null);
+
+      if (committedResult?.granted && committedResult.plan.newLevel > committedResult.plan.oldLevel) {
+        void enqueueLevelUpStoriesForMap(
+          committedResult.plan.oldLevel,
+          committedResult.plan.newLevel,
+          expectedOrigin,
+          storyId ? [storyId] : []
+        );
+      }
     },
-    [user, character, locations]
+    [user, character, locations, enqueueLevelUpStoriesForMap]
   );
 
   const handleRetryAccessGrants = useCallback(() => {
@@ -1250,18 +1330,60 @@ function MapContent() {
 
   const handleLocationClick = (loc: GameLocation, status: UnlockStatus) => {
     if (status.locked) return;
+    const isFreshEntry = enteredLocationIdRef.current !== loc.id;
     hasExplicitlyClosedLocationRef.current = false;
     setSelectedLocation(loc);
     setSelectedSubArea(null);
     restoredSubAreaParamRef.current = null;
+    enteredLocationIdRef.current = loc.id;
     if (typeof window !== 'undefined') {
       sessionStorage.setItem('lastActiveLocationId', loc.id);
     }
     router.replace(`/map?locationId=${loc.id}`, { scroll: false });
+
+    // Trigger ON_ENTER_MAP strictly on genuine entry into an accessible location
+    // (never on locked clicks, snapshots, sub-area switches, or battle/shop return restores).
+    if (isFreshEntry && user && activeCharOriginRef.current) {
+      const origin = activeCharOriginRef.current;
+      const locId = loc.id;
+      void callApi<StoryEvent | null>(
+        'getStoryForTrigger',
+        { trigger: 'ON_ENTER_MAP', triggerCondition: locId },
+        { timeoutMs: OPTIONAL_STORY_TIMEOUT_MS, rejectEmptyResponse: true }
+      )
+        .then((story) => {
+          if (
+            !story ||
+            !story.id ||
+            !isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId) ||
+            enteredLocationIdRef.current !== locId
+          ) {
+            return;
+          }
+          setMapStoryQueue((prev) =>
+            enqueueStories(
+              prev,
+              [
+                {
+                  story,
+                  origin,
+                  eventKey: `enter_map:${locId}:${story.id}:${Date.now()}`,
+                  source: 'enter_map',
+                },
+              ],
+              { dedupeBySeen: false }
+            )
+          );
+        })
+        .catch((err) => {
+          console.warn(`Could not load ON_ENTER_MAP story for ${locId}:`, err);
+        });
+    }
   };
 
   const handleReturnToWorldMap = () => {
     hasExplicitlyClosedLocationRef.current = true;
+    enteredLocationIdRef.current = null;
     setSelectedLocation(null);
     setSelectedSubArea(null);
     restoredSubAreaParamRef.current = null;
@@ -1270,6 +1392,62 @@ function MapContent() {
     }
     router.replace('/map', { scroll: false });
   };
+
+  const handleQueuedMapStoryComplete = useCallback(async () => {
+    const activeQueued = mapStoryQueueRef.current.active;
+    if (!activeQueued || !user) return;
+    const { story, origin } = activeQueued;
+    if (!isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+      setMapStoryQueue(createEmptyStoryQueue());
+      return;
+    }
+
+    setMapStorySaveError("");
+    try {
+      const equippedItems = await loadEquippedGameItems(character, equippedItemsCacheRef.current);
+      const txOutcome = await updateCharacterIfRunMatches(
+        user.uid,
+        origin.runId,
+        (currentData) => {
+          const built = buildStoryCompletionTransaction(currentData, {
+            story,
+            gameItems: equippedItems,
+            buildArrayUnion: (...vals) => arrayUnion(...vals),
+            buildIncrement: (val) => increment(val),
+          });
+          return { data: built.data, result: built.result };
+        }
+      );
+
+      if (
+        txOutcome.applied &&
+        txOutcome.result &&
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+      ) {
+        const { plan, authoritativePatch } = txOutcome.result;
+        setCharacter((prev) =>
+          prev && normalizeRunId(prev.runId) === origin.runId
+            ? applyAuthoritativeStoryPatchToCharacter(prev, authoritativePatch)
+            : prev
+        );
+        setMapStoryQueue((prev) => advanceStoryQueue(prev, origin));
+        if (plan.newLevel > plan.oldLevel) {
+          void enqueueLevelUpStoriesForMap(plan.oldLevel, plan.newLevel, origin, [story.id]);
+        }
+      } else {
+        setMapStoryQueue((prev) => advanceStoryQueue(prev, origin));
+      }
+    } catch (error) {
+      if (isStaleRunError(error)) {
+        invalidateNarrativeState();
+        setCodeMessageSuccess(false);
+        setCodeMessage(STALE_RUN_ACTION_MSG);
+        return;
+      }
+      console.error("Could not save map story completion:", error);
+      setMapStorySaveError("Could not save story completion. Please try again.");
+    }
+  }, [user, character, enqueueLevelUpStoriesForMap, invalidateNarrativeState]);
 
   if (loading || !character) {
     return (
@@ -1309,6 +1487,48 @@ function MapContent() {
         onComplete={handleStoryComplete}
         onStaleRun={handleStaleStoryRun}
         onInvalidStory={handleInvalidStory}
+      />
+    );
+  }
+
+  if (mapStoryQueue.active) {
+    const activeQueued = mapStoryQueue.active;
+    if (mapStorySaveError) {
+      return (
+        <main className="min-h-screen flex items-center justify-center bg-gray-950 text-white p-4">
+          <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-gray-900 p-6 text-center space-y-4">
+            <h2 className="text-lg font-bold">Could not save story reward</h2>
+            <p className="text-sm text-gray-300">{mapStorySaveError}</p>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => void handleQueuedMapStoryComplete()}
+                className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-bold text-gray-950 hover:bg-amber-400"
+              >
+                Retry Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMapStorySaveError("");
+                  setMapStoryQueue((prev) => advanceStoryQueue(prev, activeCharOriginRef.current));
+                }}
+                className="w-full rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-sm font-semibold text-gray-200 hover:bg-white/10"
+              >
+                Continue to Map
+              </button>
+            </div>
+          </div>
+        </main>
+      );
+    }
+    return (
+      <StoryPlayer
+        story={activeQueued.story}
+        origin={activeQueued.origin}
+        onComplete={() => void handleQueuedMapStoryComplete()}
+        onStaleRun={() => setMapStoryQueue(createEmptyStoryQueue())}
+        onInvalidStory={() => setMapStoryQueue((prev) => advanceStoryQueue(prev, activeCharOriginRef.current))}
       />
     );
   }

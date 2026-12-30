@@ -483,13 +483,12 @@ async function run() {
   // F2-D: STORY EDITOR DATA INTEGRITY
   // ============================================================================
 
-  await test('F2-D: static guard verifies Story Flag, Unlock Encounter ID, Choices, and runtime note', () => {
+  await test('F2-D: static guard verifies Story Flag, Choices, legacy unlock preservation, and runtime note', () => {
     const storiesSrc = readRepoFile('src/app/gm/panels/StoriesPanel.tsx');
-    assert.match(storiesSrc, /Unlock Encounter ID/);
     assert.match(storiesSrc, /Story Flag/);
     assert.match(storiesSrc, /Choices \(Optional\)/);
-    assert.match(storiesSrc, /XP, Gold, and Story Flag are granted once per run/i);
-    assert.match(storiesSrc, /metadata-only pending design/i);
+    assert.match(storiesSrc, /XP, Gold, and Story Flag are granted once per game/i);
+    assert.match(storiesSrc, /Rewards are granted only once per game, even if this story can be replayed\./i);
     assert.match(storiesSrc, /buildStorySavePayload/);
     assert.match(storiesSrc, /validateStoryDraft/);
     assert.match(storiesSrc, /generateUniqueSceneId/);

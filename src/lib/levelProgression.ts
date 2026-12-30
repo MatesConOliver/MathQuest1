@@ -70,6 +70,28 @@ export function calculateLevelBenefits(levelsGained: number): LevelBenefits {
   };
 }
 
+function hasCompleteEquipmentCatalog(
+  equipment: ProgressionInput['equipment'],
+  inventory: InventoryItem[] | undefined,
+  gameItems: Record<string, GameItem> | undefined
+): boolean {
+  if (!gameItems) return false;
+  const equippedIds = Object.values(equipment || {}).filter(
+    (id): id is string => typeof id === 'string' && id.length > 0
+  );
+  if (equippedIds.length === 0) return true;
+  if (!Array.isArray(inventory)) return false;
+
+  for (const instanceId of equippedIds) {
+    const invItem = inventory.find((item) => item.instanceId === instanceId);
+    if (!invItem) continue;
+    if (!gameItems[invItem.itemId]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function resolveBaseAndEffectiveHpAfterLevels(
   input: ProgressionInput,
   levelsGained: number
@@ -93,16 +115,34 @@ function resolveBaseAndEffectiveHpAfterLevels(
       ? input.unspentPoints
       : 0;
 
-  const hasCatalog = Boolean(input.gameItems && input.inventory);
-  const oldEffectiveMaxHp = hasCatalog
+  const hasAnyCatalog = Boolean(input.gameItems && input.inventory);
+  const completeCatalog = hasCompleteEquipmentCatalog(
+    input.equipment,
+    input.inventory,
+    input.gameItems
+  );
+  const safeCurrentHp = Number.isFinite(input.currentHp) ? Math.max(0, input.currentHp) : 0;
+
+  const calculatedOldEffectiveMaxHp = hasAnyCatalog
     ? calculateEffectiveMaxHp(oldBaseMaxHp, input.equipment, input.inventory || [], input.gameItems || {})
     : oldBaseMaxHp;
-  const newEffectiveMaxHp = hasCatalog
+  const calculatedNewEffectiveMaxHp = hasAnyCatalog
     ? calculateEffectiveMaxHp(newBaseMaxHp, input.equipment, input.inventory || [], input.gameItems || {})
     : newBaseMaxHp;
 
-  const oldHp = clampHpToEffectiveMax(input.currentHp, oldEffectiveMaxHp);
-  const newHp = Math.min(newEffectiveMaxHp, oldHp + benefits.hpGain);
+  // Never artificially reduce HP when the equipped item catalog is missing or incomplete.
+  const oldEffectiveMaxHp = completeCatalog
+    ? calculatedOldEffectiveMaxHp
+    : Math.max(calculatedOldEffectiveMaxHp, safeCurrentHp);
+  const newEffectiveMaxHp = completeCatalog
+    ? calculatedNewEffectiveMaxHp
+    : Math.max(calculatedNewEffectiveMaxHp, oldEffectiveMaxHp + benefits.baseMaxHpGain);
+
+  const oldHp = clampHpToEffectiveMax(safeCurrentHp, oldEffectiveMaxHp);
+  const newHp =
+    levelsGained === 0
+      ? Math.max(0, oldHp)
+      : Math.min(newEffectiveMaxHp, oldHp + benefits.hpGain);
 
   return {
     oldBaseMaxHp,

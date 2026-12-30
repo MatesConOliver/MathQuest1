@@ -24,6 +24,7 @@ interface VictoryScreenProps {
   fightAgainDisabled?: boolean;
   fightAgainDisabledReason?: string;
   confirmedWithoutDetails?: boolean;
+  pendingNotice?: string;
 }
 
 export function VictoryScreen({
@@ -42,6 +43,7 @@ export function VictoryScreen({
   fightAgainDisabled = false,
   fightAgainDisabledReason = FIRST_VICTORY_FIGHT_AGAIN_DISABLED_MSG,
   confirmedWithoutDetails = false,
+  pendingNotice,
 }: VictoryScreenProps) {
   const [copiedPkmCode, setCopiedPkmCode] = useState(false);
   const [copiedMilestoneId, setCopiedMilestoneId] = useState<string | null>(null);
@@ -219,10 +221,16 @@ export function VictoryScreen({
           <button 
             type="button"
             onClick={onReturnToMap}
-            className="w-full bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg"
+            disabled={Boolean(pendingNotice)}
+            className="w-full bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg disabled:opacity-70 disabled:hover:scale-100"
           >
             Collect Loot & Return ➡️
           </button>
+          {pendingNotice && (
+            <p className="text-xs font-medium text-gray-500 dark:text-gray-400">
+              {pendingNotice}
+            </p>
+          )}
           <button 
             type="button"
             onClick={() => {

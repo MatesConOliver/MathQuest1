@@ -15,6 +15,7 @@ import Link from 'next/link';
 import { StoryPlayer } from '@/components/StoryPlayer';
 import { LoadingScreen } from '@/components/LoadingScreen';
 import { resolvePhase2SpeedPercent } from '@/lib/combatTimer';
+import { CHECKING_STORY_MSG } from '@/lib/postBattleStories';
 
 export default function PlayClient() {
   const { user, isLoading: isAuthLoading } = useAuth();
@@ -81,6 +82,71 @@ export default function PlayClient() {
 
   if (isAuthLoading || isGameDataLoading || !character) {
     return <LoadingScreen />;
+  }
+
+  if (battle.isPostBattleStoryFetchError) {
+    return (
+      <main className="min-h-screen flex items-center justify-center bg-gray-950 text-white p-4">
+        <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-gray-900 p-6 text-center space-y-4">
+          <h2 className="text-lg font-bold">Could not check story</h2>
+          <p className="text-sm text-gray-300">{battle.postBattleStoryFetchErrorMsg}</p>
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={battle.handleRetryPostBattleStoryFetch}
+              className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-bold text-gray-950 hover:bg-amber-400"
+            >
+              Retry Story Check
+            </button>
+            <button
+              type="button"
+              onClick={battle.handleContinueWithoutPostBattleStory}
+              className="w-full rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-sm font-semibold text-gray-200 hover:bg-white/10"
+            >
+              Continue to Map
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  if (battle.activePostBattleStory) {
+    if (battle.postBattleStorySaveError) {
+      return (
+        <main className="min-h-screen flex items-center justify-center bg-gray-950 text-white p-4">
+          <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-gray-900 p-6 text-center space-y-4">
+            <h2 className="text-lg font-bold">Could not save story reward</h2>
+            <p className="text-sm text-gray-300">{battle.postBattleStorySaveError}</p>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => void battle.handleCompletePostBattleStory()}
+                className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-bold text-gray-950 hover:bg-amber-400"
+              >
+                Retry Save
+              </button>
+              <button
+                type="button"
+                onClick={battle.handleSkipErroredPostBattleStory}
+                className="w-full rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-sm font-semibold text-gray-200 hover:bg-white/10"
+              >
+                Continue to Map
+              </button>
+            </div>
+          </div>
+        </main>
+      );
+    }
+    return (
+      <StoryPlayer
+        story={battle.activePostBattleStory.story}
+        origin={battle.activePostBattleStory.origin}
+        onComplete={() => void battle.handleCompletePostBattleStory()}
+        onStaleRun={battle.handleReturnToMap}
+        onInvalidStory={battle.handleSkipErroredPostBattleStory}
+      />
+    );
   }
 
   if (activeStory && battle.mode === 'lobby') {
@@ -183,11 +249,25 @@ export default function PlayClient() {
           earnedPkmReward={battle.earnedPkmReward}
           levelUpPkmRewards={battle.levelUpPkmRewards}
           fightAgainDisabled={battle.fightAgainBlocked}
+          fightAgainDisabledReason={
+            battle.hasPendingOutcomeStory
+              ? "Complete the upcoming story event before fighting again."
+              : undefined
+          }
           confirmedWithoutDetails={battle.victoryWithoutDetails}
+          pendingNotice={battle.isCheckingPostBattleStory ? CHECKING_STORY_MSG : undefined}
         />
       );
     case 'lose':
-      return <DefeatScreen msg={battle.msg} onTryAgain={battle.handleFightAgain} onReturnToMap={battle.handleReturnToMap} />;
+      return (
+        <DefeatScreen
+          msg={battle.msg}
+          onTryAgain={battle.handleFightAgain}
+          onReturnToMap={battle.handleReturnToMap}
+          tryAgainDisabled={battle.hasPendingOutcomeStory}
+          pendingNotice={battle.isCheckingPostBattleStory ? CHECKING_STORY_MSG : undefined}
+        />
+      );
     case 'save_error':
       return (
         <SaveRecoveryScreen

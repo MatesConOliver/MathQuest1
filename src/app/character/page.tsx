@@ -2,22 +2,36 @@
 
 import { useEffect, useRef, useState, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { auth, db, updateCharacterIfRunMatches } from "@/lib/firebase";
+import { auth, callApi, db, updateCharacterIfRunMatches } from "@/lib/firebase";
 import {
   isStaleRunError,
+  LOAD_TIMEOUTS,
   normalizeRunId,
   runIdsMatch,
   STALE_RUN_ACTION_MSG,
   StaleRunError,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, User } from "firebase/auth";
-import { doc, deleteField, onSnapshot, collection, getDocs, increment, runTransaction } from "firebase/firestore";
-import { GameItem, InventoryItem, Character } from "@/types/game";
+import { arrayUnion, doc, deleteField, onSnapshot, collection, getDocs, increment, runTransaction } from "firebase/firestore";
+import { GameItem, InventoryItem, Character, StoryEvent } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
 import { BlockMath } from 'react-katex';
 import Link from "next/link";
 import { HealthBar } from "@/app/play/components/shared/Bars";
 import { GameIcon } from "@/components/GameIcon";
+import { StoryPlayer } from "@/components/StoryPlayer";
+import {
+  applyAuthoritativeStoryPatchToCharacter,
+  buildStoryCompletionTransaction,
+} from "@/lib/storyRewards";
+import {
+  advanceStoryQueue,
+  createEmptyStoryQueue,
+  enqueueStories,
+  getLevelsGainedList,
+  StoryQueueState,
+} from "@/lib/storyQueue";
+import { isSameStoryOrigin, StoryOrigin } from "@/lib/progression";
 import { Copy, Check, X } from "lucide-react";
 import { ACHIEVEMENT_LOG_ITEM_ID, ensureAchievementLogItem, getMissingLevelMilestoneAchievements } from "@/lib/pkm";
 import {
@@ -616,6 +630,123 @@ export default function CharacterPage() {
   const rareCandyInFlightRef = useRef<Set<string>>(new Set());
   const inventoryActionInFlightRef = useRef(false);
   const deferredLogSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [levelStoryQueue, setLevelStoryQueue] = useState<StoryQueueState>(() => createEmptyStoryQueue());
+  const levelStoryQueueRef = useRef(levelStoryQueue);
+  levelStoryQueueRef.current = levelStoryQueue;
+  const [levelStorySaveError, setLevelStorySaveError] = useState("");
+  const activeCharOriginRef = useRef<StoryOrigin | null>(null);
+
+  useEffect(() => {
+    if (!user || !char) {
+      activeCharOriginRef.current = null;
+      return;
+    }
+    const nextOrigin: StoryOrigin = { uid: user.uid, runId: normalizeRunId(char.runId) };
+    if (
+      activeCharOriginRef.current &&
+      !isSameStoryOrigin(activeCharOriginRef.current, nextOrigin.uid, nextOrigin.runId)
+    ) {
+      setLevelStoryQueue(createEmptyStoryQueue());
+      setLevelStorySaveError("");
+    }
+    activeCharOriginRef.current = nextOrigin;
+  }, [user, char]);
+
+  const checkLevelUpStoriesForCharacter = async (
+    oldLevel: number,
+    newLevel: number,
+    origin: StoryOrigin,
+    excludeIds: string[] = []
+  ) => {
+    const levels = getLevelsGainedList(oldLevel, newLevel);
+    if (levels.length === 0) return;
+    const seen = new Set(excludeIds);
+    const found: Array<{ story: StoryEvent; origin: StoryOrigin; eventKey: string; source: 'level_up' }> = [];
+    for (const lvl of levels) {
+      try {
+        const story = await callApi<StoryEvent | null>(
+          'getStoryForTrigger',
+          {
+            trigger: 'ON_LEVEL_UP',
+            triggerCondition: String(lvl),
+            excludeStoryIds: Array.from(seen),
+          },
+          { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
+        );
+        if (
+          story &&
+          story.id &&
+          !seen.has(story.id) &&
+          isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+        ) {
+          seen.add(story.id);
+          found.push({
+            story,
+            origin,
+            eventKey: `level_up:${lvl}:${story.id}`,
+            source: 'level_up',
+          });
+        }
+      } catch (err) {
+        console.warn(`Could not load ON_LEVEL_UP story for level ${lvl}:`, err);
+      }
+    }
+    if (found.length > 0 && isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+      setLevelStoryQueue((prev) => enqueueStories(prev, found));
+    }
+  };
+
+  const handleCompleteLevelStory = async () => {
+    const activeQueued = levelStoryQueueRef.current.active;
+    if (!activeQueued || !user) return;
+    const { story, origin } = activeQueued;
+    if (!isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)) {
+      setLevelStoryQueue(createEmptyStoryQueue());
+      return;
+    }
+    setLevelStorySaveError("");
+    try {
+      const txOutcome = await updateCharacterIfRunMatches(
+        user.uid,
+        origin.runId,
+        (currentData) => {
+          const built = buildStoryCompletionTransaction(currentData, {
+            story,
+            gameItems,
+            buildArrayUnion: (...vals) => arrayUnion(...vals),
+            buildIncrement: (val) => increment(val),
+          });
+          return { data: built.data, result: built.result };
+        }
+      );
+      if (
+        txOutcome.applied &&
+        txOutcome.result &&
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+      ) {
+        const { plan, authoritativePatch } = txOutcome.result;
+        setChar((prev) =>
+          prev && normalizeRunId(prev.runId) === origin.runId
+            ? applyAuthoritativeStoryPatchToCharacter(prev, authoritativePatch)
+            : prev
+        );
+        setLevelStoryQueue((prev) => advanceStoryQueue(prev, origin));
+        if (plan.newLevel > plan.oldLevel) {
+          void checkLevelUpStoriesForCharacter(plan.oldLevel, plan.newLevel, origin, [story.id]);
+        }
+      } else {
+        setLevelStoryQueue((prev) => advanceStoryQueue(prev, origin));
+      }
+    } catch (err) {
+      if (isStaleRunError(err)) {
+        setLevelStoryQueue(createEmptyStoryQueue());
+        setMsg(STALE_RUN_ACTION_MSG);
+        return;
+      }
+      console.error("Could not save level-up story completion:", err);
+      setLevelStorySaveError("Could not save story reward. Please try again.");
+    }
+  };
 
   const battleLockEval = useMemo(
     () => evaluateBattleLock(char?.activeBattleLock, uiClockMs),
@@ -1168,6 +1299,14 @@ export default function CharacterPage() {
               : baseMsg
           );
           setTimeout(() => setMsg(""), committed.hasNewMilestone ? 4500 : 3000);
+
+          if (committed.progression.newLevel > committed.progression.oldLevel) {
+            void checkLevelUpStoriesForCharacter(
+              committed.progression.oldLevel,
+              committed.progression.newLevel,
+              { uid: user.uid, runId: expectedRunId }
+            );
+          }
         } catch (error) {
           if (isStaleRunError(error)) {
             setMsg(STALE_RUN_ACTION_MSG);
@@ -1700,6 +1839,44 @@ export default function CharacterPage() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {levelStoryQueue.active && levelStorySaveError && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 p-4">
+          <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-gray-900 text-white p-6 text-center space-y-4">
+            <h2 className="text-lg font-bold">Could not save story reward</h2>
+            <p className="text-sm text-gray-300">{levelStorySaveError}</p>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCompleteLevelStory()}
+                className="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-bold text-gray-950 hover:bg-amber-400"
+              >
+                Retry Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLevelStorySaveError("");
+                  setLevelStoryQueue((prev) => advanceStoryQueue(prev, activeCharOriginRef.current));
+                }}
+                className="w-full rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-sm font-semibold text-gray-200 hover:bg-white/10"
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {levelStoryQueue.active && !levelStorySaveError && (
+        <div className="fixed inset-0 z-[120]">
+          <StoryPlayer
+            story={levelStoryQueue.active.story}
+            origin={levelStoryQueue.active.origin}
+            onComplete={() => void handleCompleteLevelStory()}
+            onStaleRun={() => setLevelStoryQueue(createEmptyStoryQueue())}
+            onInvalidStory={() => setLevelStoryQueue((prev) => advanceStoryQueue(prev, activeCharOriginRef.current))}
+          />
         </div>
       )}
     </main>

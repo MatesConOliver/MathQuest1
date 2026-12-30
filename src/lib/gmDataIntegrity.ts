@@ -894,8 +894,8 @@ export interface StoryDraftData {
   scenes: StoryScene[];
   rewardXp: number;
   rewardGold: number;
-  unlockMapId: string;
-  unlockEncounterId: string;
+  unlockMapId?: string;
+  unlockEncounterId?: string;
   storyFlag: string;
 }
 
@@ -903,6 +903,8 @@ export interface StoryDraftData {
  * Builds the persisted StoryEvent payload preserving unrelated unknown metadata
  * at story, scene, choice, and reward levels. Omits `choices` completely when
  * empty so StoryPlayer never soft-locks on `choices: []`.
+ * Legacy `unlockMapId` / `unlockEncounterId` values on existing stories are preserved
+ * untouched when omitted (`undefined`) from the draft.
  */
 export function buildStorySavePayload(params: {
   originalStory: (StoryEvent & Record<string, unknown>) | null;
@@ -956,12 +958,14 @@ export function buildStorySavePayload(params: {
   baseRewards.xp = safeXp;
   baseRewards.gold = safeGold;
 
-  const optionalRewardFields: Array<[string, string]> = [
+  const optionalRewardFields: Array<[string, string | undefined]> = [
     ['unlockMapId', draft.unlockMapId],
     ['unlockEncounterId', draft.unlockEncounterId],
     ['storyFlag', draft.storyFlag],
   ];
   for (const [key, raw] of optionalRewardFields) {
+    // When omitted (undefined), preserve existing historical value untouched without creating empty keys.
+    if (raw === undefined) continue;
     const trimmed = raw.trim();
     if (trimmed) {
       baseRewards[key] = trimmed;

@@ -16,10 +16,15 @@ import { Settings, Moon, Sun, Lock, Unlock, Check, ShieldAlert } from "lucide-re
 import { StoryPlayer } from "@/components/StoryPlayer";
 import { LoadingScreen } from "@/components/LoadingScreen";
 import { GameIcon } from "@/components/GameIcon";
-import { Character, EncounterDoc, StoryEvent } from "@/types/game";
+import { Character, EncounterDoc, GameItem, StoryEvent } from "@/types/game";
 import { isValidPkmId } from "@/lib/pkm";
 import { buildSavePkmIdTransaction, type TxBuildOutcome } from "@/lib/shopTransactions";
-import { buildStoryCompletionPlan } from "@/lib/storyRewards";
+import {
+  applyAuthoritativeStoryPatchToCharacter,
+  buildStoryCompletionTransaction,
+} from "@/lib/storyRewards";
+import { loadEquippedGameItems } from "@/lib/equippedItems";
+import { getLevelsGainedList } from "@/lib/storyQueue";
 import {
   hasPendingProgression,
   isSameStoryOrigin,
@@ -63,6 +68,12 @@ export default function HomePage() {
   const storyBootstrapInFlightRef = useRef(false);
   const activeCharOriginRef = useRef<StoryOrigin | null>(null);
   const activeStoryOriginRef = useRef<StoryOrigin | null>(null);
+  const equippedItemsCacheRef = useRef<Record<string, GameItem>>({});
+  const checkedLoginStoryKeyRef = useRef<string | null>(null);
+  const pendingLevelStoriesRef = useRef<StoryEvent[]>([]);
+  const seenChainStoryIdsRef = useRef<Set<string>>(new Set());
+
+  const getLoginSessionKey = (uid: string, runId: string | null) => `mq_login_story_checked:${uid}:${runId ?? 'legacy'}`;
 
   const clearActiveStory = useCallback(() => {
     storyBootstrapGenerationRef.current += 1;
@@ -70,16 +81,21 @@ export default function HomePage() {
     storyBootstrapInFlightRef.current = false;
     storyToPlayRef.current = null;
     activeStoryOriginRef.current = null;
+    pendingLevelStoriesRef.current = [];
+    seenChainStoryIdsRef.current.clear();
     setIsStoryBootstrapping(false);
     setStoryToPlay(null);
     setActiveStoryOrigin(null);
   }, []);
 
   const bootInitialStory = useCallback(async (charData: Character, origin: StoryOrigin) => {
-    const needsLoginStory = !charData.completedStoryEvents || charData.completedStoryEvents.length === 0;
+    const sessionKey = getLoginSessionKey(origin.uid, origin.runId);
+    const alreadyCheckedThisSession =
+      checkedLoginStoryKeyRef.current === sessionKey ||
+      (typeof window !== 'undefined' && window.sessionStorage.getItem(sessionKey) === '1');
 
-    if (!needsLoginStory || storyToPlayRef.current || storyBootstrapInFlightRef.current) {
-      if (!needsLoginStory) {
+    if (alreadyCheckedThisSession || storyToPlayRef.current || storyBootstrapInFlightRef.current) {
+      if (alreadyCheckedThisSession) {
         setIsStoryBootstrapping(false);
         setLoading(false);
       }
@@ -88,11 +104,15 @@ export default function HomePage() {
 
     const generation = ++storyBootstrapGenerationRef.current;
     storyBootstrapInFlightRef.current = true;
+    checkedLoginStoryKeyRef.current = sessionKey;
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem(sessionKey, '1');
+    }
     setIsStoryBootstrapping(true);
     setLoading(true);
 
     try {
-      const loginStory = await callApi<StoryEvent>(
+      const loginStory = await callApi<StoryEvent | null>(
         'getStoryForTrigger',
         { trigger: 'ON_LOGIN' },
         { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
@@ -104,10 +124,11 @@ export default function HomePage() {
         return;
       }
 
-      if (loginStory && !storyToPlayRef.current) {
+      if (loginStory && loginStory.id && !storyToPlayRef.current) {
         storySessionGenRef.current += 1;
         activeStoryOriginRef.current = origin;
         storyToPlayRef.current = loginStory;
+        seenChainStoryIdsRef.current = new Set([loginStory.id]);
         setActiveStoryOrigin(origin);
         setStoryToPlay(loginStory);
       }
@@ -189,7 +210,8 @@ export default function HomePage() {
   const handleStoryComplete = useCallback(async () => {
     if (!user || !storyToPlay) return;
     const origin = activeStoryOriginRef.current;
-    const storyId = storyToPlay.id;
+    const completedStory = storyToPlay;
+    const storyId = completedStory.id;
     const sessionGen = storySessionGenRef.current;
 
     // Never fall back to activeCharOriginRef: an unknown origin must never write,
@@ -198,33 +220,96 @@ export default function HomePage() {
       return;
     }
 
+    let nextStoryToShow: StoryEvent | null = null;
     try {
-      const liveChar = characterRef.current;
-      const updates =
-        liveChar && normalizeRunId(liveChar.runId) === origin.runId
-          ? buildStoryCompletionPlan({
-              character: liveChar,
-              story: storyToPlay,
-              buildArrayUnion: (...vals) => arrayUnion(...vals),
-              buildIncrement: (val) => increment(val),
-            }).firestoreUpdates
-          : { completedStoryEvents: arrayUnion(storyId) };
-      await updateCharacterIfRunMatches(user.uid, origin.runId, updates);
+      const equippedItems = await loadEquippedGameItems(
+        characterRef.current,
+        equippedItemsCacheRef.current
+      );
+      const txOutcome = await updateCharacterIfRunMatches(
+        user.uid,
+        origin.runId,
+        (currentData) => {
+          const built = buildStoryCompletionTransaction(currentData, {
+            story: completedStory,
+            gameItems: equippedItems,
+            buildArrayUnion: (...vals) => arrayUnion(...vals),
+            buildIncrement: (val) => increment(val),
+          });
+          return { data: built.data, result: built.result };
+        }
+      );
+
+      if (
+        txOutcome.applied &&
+        txOutcome.result &&
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+      ) {
+        const { plan, authoritativePatch } = txOutcome.result;
+        setCharacter((prev) =>
+          prev && normalizeRunId(prev.runId) === origin.runId
+            ? applyAuthoritativeStoryPatchToCharacter(prev, authoritativePatch)
+            : prev
+        );
+
+        const gainedLevels = getLevelsGainedList(plan.oldLevel, plan.newLevel);
+        if (gainedLevels.length > 0) {
+          for (const lvl of gainedLevels) {
+            try {
+              const lvlStory = await callApi<StoryEvent | null>(
+                'getStoryForTrigger',
+                {
+                  trigger: 'ON_LEVEL_UP',
+                  triggerCondition: String(lvl),
+                  excludeStoryIds: Array.from(seenChainStoryIdsRef.current),
+                },
+                { timeoutMs: LOAD_TIMEOUTS.STORY_MS, rejectEmptyResponse: true }
+              );
+              if (
+                lvlStory &&
+                lvlStory.id &&
+                !seenChainStoryIdsRef.current.has(lvlStory.id)
+              ) {
+                seenChainStoryIdsRef.current.add(lvlStory.id);
+                pendingLevelStoriesRef.current.push(lvlStory);
+              }
+            } catch (lvlErr) {
+              console.warn(`Could not fetch ON_LEVEL_UP story for level ${lvl}:`, lvlErr);
+            }
+          }
+        }
+      }
+
       if (
         storySessionGenRef.current === sessionGen &&
         storyId === 'name' &&
-        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId) &&
+        pendingLevelStoriesRef.current.length === 0
       ) {
         router.push('/map');
+      } else if (
+        pendingLevelStoriesRef.current.length > 0 &&
+        isSameStoryOrigin(activeCharOriginRef.current, origin.uid, origin.runId)
+      ) {
+        nextStoryToShow = pendingLevelStoriesRef.current.shift() || null;
       }
     } catch (e) {
       if (!isStaleRunError(e)) {
         console.error("Error updating completed stories", e);
+        setMapStoryError("Could not save story completion. Please try again.");
       }
     } finally {
       // Only clear if this exact story session is still active (never close a newer run's story).
       if (storySessionGenRef.current === sessionGen) {
-        clearActiveStory();
+        if (nextStoryToShow) {
+          storySessionGenRef.current += 1;
+          storyToPlayRef.current = nextStoryToShow;
+          setStoryToPlay(nextStoryToShow);
+          setActiveStoryOrigin(origin);
+          activeStoryOriginRef.current = origin;
+        } else {
+          clearActiveStory();
+        }
       }
     }
   }, [user, storyToPlay, router, clearActiveStory]);
@@ -275,6 +360,12 @@ export default function HomePage() {
   };
 
   const handleLogout = async () => {
+    if (typeof window !== 'undefined') {
+      Object.keys(window.sessionStorage)
+        .filter((k) => k.startsWith('mq_login_story_checked:'))
+        .forEach((k) => window.sessionStorage.removeItem(k));
+    }
+    checkedLoginStoryKeyRef.current = null;
     clearActiveStory();
     activeCharOriginRef.current = null;
     await signOut(auth);
@@ -286,6 +377,12 @@ export default function HomePage() {
 
     if (window.confirm("Are you sure you want to start a new game? Your current progress will be lost.")) {
         setIsCreatingNewGame(true);
+        if (typeof window !== 'undefined') {
+          Object.keys(window.sessionStorage)
+            .filter((k) => k.startsWith('mq_login_story_checked:'))
+            .forEach((k) => window.sessionStorage.removeItem(k));
+        }
+        checkedLoginStoryKeyRef.current = null;
         clearActiveStory();
         setIsStoryBootstrapping(true);
         setLoading(true);
@@ -429,6 +526,7 @@ export default function HomePage() {
       } = { current: null };
 
       let encounterSources: Array<{ id: string; title?: string; pkmActivityId?: string }> | undefined;
+      let encountersLoadFailed = false;
       try {
         const encSnap = await getDocs(collection(db, "encounters"));
         encounterSources = encSnap.docs.map((d) => {
@@ -440,6 +538,7 @@ export default function HomePage() {
           };
         });
       } catch (fetchErr) {
+        encountersLoadFailed = true;
         console.warn("Could not load encounters for PKM recovery:", fetchErr);
       }
 
@@ -459,12 +558,16 @@ export default function HomePage() {
         return;
       }
 
-      setSettingsMsg("✅ Pokemáticos Public ID saved! All past codes have been synchronized.");
-      setTimeout(() => {
-        setSettingsMsg("");
-        setIsPinUnlocked(false);
-        setPinInput("");
-      }, 3000);
+      if (encountersLoadFailed) {
+        setSettingsMsg("⚠️ ID saved. Some previous codes couldn't be recovered. Please sync again.");
+      } else {
+        setSettingsMsg("✅ Pokemáticos Public ID saved! All past codes have been synchronized.");
+        setTimeout(() => {
+          setSettingsMsg("");
+          setIsPinUnlocked(false);
+          setPinInput("");
+        }, 3000);
+      }
     } catch (err: any) {
       if (isStaleRunError(err)) {
         setSettingsMsg(STALE_RUN_ACTION_MSG);

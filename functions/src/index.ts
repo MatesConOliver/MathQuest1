@@ -22,6 +22,7 @@ import {
   setAccessCodeStatusCore,
   updateCharacterNameCore,
 } from "./accessCodes";
+import { selectStoriesForTrigger, selectStoryForTrigger } from "./storySelection";
 
 // Initialize Firebase Admin SDK
 initializeApp();
@@ -269,9 +270,9 @@ export const getStoryForTrigger = https.onRequest((req, res) => {
     }
     authenticate(req, res, async () => {
       const uid = (req as any).user.uid;
-      const { trigger, triggerCondition } = req.body;
+      const { trigger, triggerCondition, triggerConditions, excludeStoryIds, includeAllMatches } = req.body || {};
 
-      if (!trigger) {
+      if (!trigger || typeof trigger !== 'string') {
         res.status(400).send({ error: "Trigger not specified." });
         return;
       }
@@ -286,26 +287,51 @@ export const getStoryForTrigger = https.onRequest((req, res) => {
         }
 
         const character = charSnap.data();
-        const completedStories = character?.completedStoryEvents || [];
-        
-        const storiesQuery = db.collection("stories")
+        const completedStories = Array.isArray(character?.completedStoryEvents)
+          ? character.completedStoryEvents
+          : [];
+
+        // Single-field filter avoids requiring a new composite index while supporting
+        // both oneTime: true (or legacy missing oneTime) and repeatable oneTime: false docs.
+        const storiesSnap = await db.collection("stories")
           .where("triggerType", "==", trigger)
-          .where("oneTime", "==", true);
-        
-        const storiesSnap = await storiesQuery.get();
+          .get();
+
         if (storiesSnap.empty) {
-          res.status(200).json(null);
+          res.status(200).json(includeAllMatches === true ? { stories: [] } : null);
           return;
         }
 
-        // Find the first story that hasn't been completed yet
-        const storyToDo = storiesSnap.docs.find(storyDoc => {
-          const story = storyDoc.data();
-          return !completedStories.includes(storyDoc.id) &&
-            (!triggerCondition || story.triggerCondition === triggerCondition);
+        const candidates = storiesSnap.docs.map((storyDoc) => ({
+          id: storyDoc.id,
+          data: (storyDoc.data() || {}) as Record<string, unknown>,
+        }));
+
+        if (includeAllMatches === true) {
+          const matches = selectStoriesForTrigger({
+            docs: candidates,
+            trigger,
+            triggerCondition,
+            triggerConditions,
+            completedStoryEvents: completedStories,
+            excludeStoryIds,
+          });
+          res.status(200).json({
+            stories: matches.map((m) => ({ id: m.id, ...m.data })),
+          });
+          return;
+        }
+
+        const storyToDo = selectStoryForTrigger({
+          docs: candidates,
+          trigger,
+          triggerCondition,
+          triggerConditions,
+          completedStoryEvents: completedStories,
+          excludeStoryIds,
         });
 
-        res.status(200).json(storyToDo ? { id: storyToDo.id, ...storyToDo.data() } : null);
+        res.status(200).json(storyToDo ? { id: storyToDo.id, ...storyToDo.data } : null);
       } catch (error) {
         console.error(`Error in getStoryForTrigger for trigger ${trigger}:`, error);
         res.status(500).send({ error: "An error occurred while fetching the story." });

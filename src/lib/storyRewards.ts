@@ -48,6 +48,55 @@ export interface StoryCompletionPlan {
   firestoreUpdates: Record<string, unknown>;
 }
 
+/**
+ * Authoritative post-transaction character fields computed from live Firestore state.
+ * Applying these directly prevents double-summing when an onSnapshot arrives before
+ * the transaction promise resolves.
+ */
+export interface AuthoritativeStoryCharacterPatch {
+  completedStoryEvents: string[];
+  rewardedStoryIds?: string[];
+  storyFlags?: string[];
+  pendingProgressionFlags?: string[];
+  pendingManualStoryRewards?: Record<string, PendingManualStoryReward>;
+  level?: number;
+  xp?: number;
+  hp?: number;
+  maxHp?: number;
+  unspentPoints?: number;
+  gold?: number;
+  inventory?: InventoryItem[];
+  pkmAchievements?: Record<string, PkmAchievementEntry>;
+}
+
+export interface StoryCompletionTransactionResult {
+  plan: StoryCompletionPlan;
+  granted: boolean;
+  alreadyRewarded: boolean;
+  authoritativePatch: AuthoritativeStoryCharacterPatch;
+}
+
+/**
+ * Returns unique item definition IDs currently referenced by equipped slots.
+ * Callers use this to load only the 0-4 equipped item docs instead of the full catalog.
+ */
+export function getEquippedItemDefinitionIds(
+  character: Pick<Character, 'equipment' | 'inventory'> | null | undefined
+): string[] {
+  if (!character?.equipment || !Array.isArray(character.inventory)) return [];
+  const equippedInstanceIds = new Set(
+    Object.values(character.equipment).filter((id): id is string => typeof id === 'string' && id.length > 0)
+  );
+  if (equippedInstanceIds.size === 0) return [];
+  const itemIds = new Set<string>();
+  for (const item of character.inventory) {
+    if (item && equippedInstanceIds.has(item.instanceId) && item.itemId) {
+      itemIds.add(item.itemId);
+    }
+  }
+  return Array.from(itemIds);
+}
+
 function normalizeFlagValue(flag: string): string {
   return flag.trim().toLowerCase();
 }
@@ -193,7 +242,7 @@ export function buildStoryCompletionPlan(params: {
     character,
     story,
     originFlag,
-    gameItems = {},
+    gameItems,
     buildArrayUnion,
     buildIncrement,
   } = params;
@@ -406,4 +455,153 @@ export function applyStoryCompletionPlanToCharacter(
     ...(plan.updatedInventory !== undefined ? { inventory: plan.updatedInventory } : {}),
     ...(mergedAchievements !== undefined ? { pkmAchievements: mergedAchievements } : {}),
   };
+}
+
+/**
+ * Builds the pure Firestore update map and authoritative post-commit patch inside
+ * a retriable `updateCharacterIfRunMatches` transaction callback.
+ *
+ * Strictly uses live `currentData` (never stale React closures) so concurrent completions
+ * cannot double-grant gold, XP, maxHp, unspentPoints, storyFlags, or PKM milestones.
+ * Contains zero external I/O, RNG, or UI side effects.
+ */
+export function buildStoryCompletionTransaction(
+  currentData: Record<string, unknown>,
+  params: {
+    story: Pick<StoryEvent, 'id' | 'rewards'>;
+    originFlag?: string;
+    gameItems?: Record<string, GameItem>;
+    buildArrayUnion: (...values: string[]) => unknown;
+    buildIncrement: (value: number) => unknown;
+    buildArrayRemove?: (...values: string[]) => unknown;
+  }
+): { data: Record<string, unknown>; result: StoryCompletionTransactionResult } {
+  const liveChar = currentData as unknown as Character;
+  const storyId = params.story.id;
+  const plan = buildStoryCompletionPlan({
+    character: liveChar,
+    story: params.story,
+    originFlag: params.originFlag,
+    gameItems: params.gameItems,
+    buildArrayUnion: params.buildArrayUnion,
+    buildIncrement: params.buildIncrement,
+  });
+
+  const data: Record<string, unknown> = { ...plan.firestoreUpdates };
+  const completedStoryEvents = Array.from(
+    new Set([...(Array.isArray(liveChar.completedStoryEvents) ? liveChar.completedStoryEvents : []), storyId])
+  );
+
+  const authoritativePatch: AuthoritativeStoryCharacterPatch = {
+    completedStoryEvents,
+  };
+
+  if (params.originFlag) {
+    const cleanFlag = params.originFlag.trim();
+    if (cleanFlag) {
+      if (params.buildArrayRemove) {
+        data.pendingProgressionFlags = params.buildArrayRemove(cleanFlag);
+      }
+      authoritativePatch.pendingProgressionFlags = (
+        Array.isArray(liveChar.pendingProgressionFlags) ? liveChar.pendingProgressionFlags : []
+      ).filter((f) => f !== cleanFlag);
+    }
+  }
+
+  if (plan.shouldQueuePendingManual && plan.pendingManualEntry) {
+    authoritativePatch.pendingManualStoryRewards = {
+      ...(liveChar.pendingManualStoryRewards || {}),
+      [storyId]: plan.pendingManualEntry,
+    };
+  } else if (plan.shouldGrantNow) {
+    authoritativePatch.rewardedStoryIds = Array.from(
+      new Set([...(Array.isArray(liveChar.rewardedStoryIds) ? liveChar.rewardedStoryIds : []), storyId])
+    );
+    if (plan.storyFlagGranted) {
+      authoritativePatch.storyFlags = Array.from(
+        new Set([...(Array.isArray(liveChar.storyFlags) ? liveChar.storyFlags : []), plan.storyFlagGranted])
+      );
+    }
+    if (plan.xpGain > 0) {
+      authoritativePatch.level = plan.newLevel;
+      authoritativePatch.xp = plan.newXp;
+      authoritativePatch.hp = plan.newHp;
+      authoritativePatch.maxHp = (Number.isFinite(liveChar.maxHp) ? liveChar.maxHp : 0) + plan.hpGain;
+      authoritativePatch.unspentPoints =
+        (typeof liveChar.unspentPoints === 'number' && Number.isFinite(liveChar.unspentPoints)
+          ? liveChar.unspentPoints
+          : 0) + plan.pointsGain;
+      if (plan.updatedInventory !== undefined) {
+        authoritativePatch.inventory = plan.updatedInventory;
+      }
+      const mergedAchievements = mergePkmAchievements(
+        liveChar.pkmAchievements,
+        null,
+        plan.missingLevelMilestones
+      );
+      if (mergedAchievements !== undefined) {
+        authoritativePatch.pkmAchievements = mergedAchievements;
+      }
+    }
+    if (plan.goldGain > 0) {
+      authoritativePatch.gold =
+        (typeof liveChar.gold === 'number' && Number.isFinite(liveChar.gold) ? liveChar.gold : 0) +
+        plan.goldGain;
+    }
+  }
+
+  return {
+    data,
+    result: {
+      plan,
+      granted: plan.shouldGrantNow,
+      alreadyRewarded: plan.alreadyRewarded,
+      authoritativePatch,
+    },
+  };
+}
+
+/**
+ * Applies the transaction-returned authoritative patch idempotently to local React state.
+ * Never adds deltas on top of prev, preventing double-application when a Firestore snapshot
+ * arrives before the transaction promise resolves.
+ */
+export function applyAuthoritativeStoryPatchToCharacter(
+  prev: Character,
+  patch: AuthoritativeStoryCharacterPatch
+): Character {
+  const next: Character = {
+    ...prev,
+    completedStoryEvents: Array.from(
+      new Set([...(prev.completedStoryEvents || []), ...patch.completedStoryEvents])
+    ),
+  };
+
+  if (patch.pendingProgressionFlags !== undefined) {
+    next.pendingProgressionFlags = patch.pendingProgressionFlags;
+  }
+  if (patch.rewardedStoryIds !== undefined) {
+    next.rewardedStoryIds = Array.from(
+      new Set([...(prev.rewardedStoryIds || []), ...patch.rewardedStoryIds])
+    );
+  }
+  if (patch.storyFlags !== undefined) {
+    next.storyFlags = Array.from(new Set([...(prev.storyFlags || []), ...patch.storyFlags]));
+  }
+  if (patch.pendingManualStoryRewards !== undefined) {
+    next.pendingManualStoryRewards = {
+      ...(prev.pendingManualStoryRewards || {}),
+      ...patch.pendingManualStoryRewards,
+    };
+  }
+  if (patch.level !== undefined) next.level = patch.level;
+  if (patch.xp !== undefined) next.xp = patch.xp;
+  if (patch.hp !== undefined) next.hp = patch.hp;
+  if (patch.maxHp !== undefined) next.maxHp = patch.maxHp;
+  if (patch.unspentPoints !== undefined) next.unspentPoints = patch.unspentPoints;
+  if (patch.gold !== undefined) next.gold = patch.gold;
+  if (patch.inventory !== undefined) next.inventory = patch.inventory;
+  if (patch.pkmAchievements !== undefined) next.pkmAchievements = patch.pkmAchievements;
+
+  return next;
 }

@@ -6,9 +6,19 @@ interface DefeatScreenProps {
   msg: string;
   onTryAgain: () => void;
   onReturnToMap?: () => void;
+  tryAgainDisabled?: boolean;
+  tryAgainDisabledReason?: string;
+  pendingNotice?: string;
 }
 
-export function DefeatScreen({ msg, onTryAgain, onReturnToMap }: DefeatScreenProps) {
+export function DefeatScreen({
+  msg,
+  onTryAgain,
+  onReturnToMap,
+  tryAgainDisabled = false,
+  tryAgainDisabledReason = "Complete the upcoming story event before trying again.",
+  pendingNotice,
+}: DefeatScreenProps) {
   const router = useRouter();
 
   const handleReturn = () => {
@@ -37,17 +47,36 @@ export function DefeatScreen({ msg, onTryAgain, onReturnToMap }: DefeatScreenPro
         <div className="pt-4 flex flex-col gap-2">
           <button 
             onClick={handleReturn}
-            className="w-full bg-gray-900 text-white hover:bg-black dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg flex items-center justify-center gap-2"
+            disabled={Boolean(pendingNotice)}
+            className="w-full bg-gray-900 text-white hover:bg-black dark:bg-white dark:text-black dark:hover:bg-gray-200 py-4 rounded-xl font-bold text-xl hover:scale-105 transition-transform shadow-lg flex items-center justify-center gap-2 disabled:opacity-70 disabled:hover:scale-100"
           >
             <span>Return to Location</span>
             <GameIcon name="map" fallback="🗺️" size="md" />
           </button>
+          {pendingNotice && (
+            <p className="text-xs font-medium text-gray-500 dark:text-gray-400">
+              {pendingNotice}
+            </p>
+          )}
           <button 
-            onClick={onTryAgain}
-            className="w-full bg-gray-200 text-gray-700 hover:bg-gray-300 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600 py-2 rounded-xl font-bold text-md transition-transform"
+            type="button"
+            disabled={tryAgainDisabled}
+            onClick={() => {
+              if (!tryAgainDisabled) onTryAgain();
+            }}
+            className={
+              tryAgainDisabled
+                ? "w-full bg-gray-100 text-gray-400 border border-gray-300 dark:bg-gray-800 dark:text-gray-500 dark:border-gray-700 py-2 rounded-xl font-bold text-md cursor-not-allowed"
+                : "w-full bg-gray-200 text-gray-700 hover:bg-gray-300 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600 py-2 rounded-xl font-bold text-md transition-transform"
+            }
           >
             Try Again
           </button>
+          {tryAgainDisabled && (
+            <p className="text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-700/50 rounded-lg px-3 py-2 leading-snug">
+              {tryAgainDisabledReason}
+            </p>
+          )}
         </div>
       </div>
     </main>

@@ -11,7 +11,7 @@ import {
   deleteDoc,
   query,
 } from 'firebase/firestore';
-import { StoryEvent, StoryTrigger, StoryScene } from '@/types/game';
+import { EncounterDoc, GameLocation, StoryEvent, StoryTrigger, StoryScene } from '@/types/game';
 import { Input } from '@/app/gm/components/Input';
 import {
   buildStorySavePayload,
@@ -26,6 +26,9 @@ type DraftScene = StoryScene & { _draftKey?: string };
 
 export function StoriesPanel() {
   const [stories, setStories] = useState<StoryEvent[]>([]);
+  const [locations, setLocations] = useState<GameLocation[]>([]);
+  const [battleEncounters, setBattleEncounters] = useState<EncounterDoc[]>([]);
+  const [encounterFilter, setEncounterFilter] = useState('');
   const [msg, setMsg] = useState('');
   const [editingId, setEditingId] = useState('');
   const [editingOriginalStory, setEditingOriginalStory] = useState<(StoryEvent & Record<string, unknown>) | null>(null);
@@ -37,17 +40,15 @@ export function StoriesPanel() {
   const [id, setId] = useState('');
   const [title, setTitle] = useState('');
   const [triggerType, setTriggerType] = useState<StoryTrigger>('ON_LOGIN');
-  const [triggerCondition, setTriggerCondition] = useState(''); // e.g., 'rat_king_id'
+  const [triggerCondition, setTriggerCondition] = useState(''); // e.g., encounterId, locationId, level, or progression flag
   const [oneTime, setOneTime] = useState(true);
 
   // Scenes Management (deep-cloned draft)
   const [scenes, setScenes] = useState<DraftScene[]>([]);
 
-  // Rewards
+  // Rewards (legacy unlockMapId/unlockEncounterId are preserved untouched in buildStorySavePayload)
   const [rewardXp, setRewardXp] = useState(0);
   const [rewardGold, setRewardGold] = useState(0);
-  const [unlockMapId, setUnlockMapId] = useState('');
-  const [unlockEncounterId, setUnlockEncounterId] = useState('');
   const [storyFlag, setStoryFlag] = useState('');
 
   const nextDraftKey = () => {
@@ -57,6 +58,7 @@ export function StoriesPanel() {
 
   useEffect(() => {
     loadStories();
+    loadTriggerReferences();
   }, []);
 
   async function loadStories() {
@@ -73,6 +75,26 @@ export function StoriesPanel() {
     }
   }
 
+  async function loadTriggerReferences() {
+    try {
+      const [locSnap, encSnap] = await Promise.all([
+        getDocs(collection(db, 'locations')),
+        getDocs(collection(db, 'encounters')),
+      ]);
+      const loadedLocs = locSnap.docs
+        .map((d) => ({ ...(d.data() as GameLocation), id: d.id }))
+        .sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || (a.name || a.id).localeCompare(b.name || b.id));
+      const loadedBattles = encSnap.docs
+        .map((d) => ({ ...(d.data() as EncounterDoc), id: d.id }))
+        .filter((enc) => enc.encounterType !== 'shop')
+        .sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id));
+      setLocations(loadedLocs);
+      setBattleEncounters(loadedBattles);
+    } catch (e) {
+      console.warn('Could not load trigger reference lists:', e);
+    }
+  }
+
   function resetForm() {
     setEditingId('');
     setEditingOriginalStory(null);
@@ -80,12 +102,11 @@ export function StoriesPanel() {
     setTitle('');
     setTriggerType('ON_LOGIN');
     setTriggerCondition('');
+    setEncounterFilter('');
     setOneTime(true);
     setScenes([]);
     setRewardXp(0);
     setRewardGold(0);
-    setUnlockMapId('');
-    setUnlockEncounterId('');
     setStoryFlag('');
     setMsg('');
   }
@@ -98,6 +119,7 @@ export function StoriesPanel() {
     setTitle(cloned.title);
     setTriggerType(cloned.triggerType);
     setTriggerCondition(cloned.triggerCondition || '');
+    setEncounterFilter('');
     setOneTime(cloned.oneTime !== false);
     setScenes(
       (Array.isArray(cloned.scenes) ? cloned.scenes : []).map((scene) => ({
@@ -107,8 +129,6 @@ export function StoriesPanel() {
     );
     setRewardXp(typeof cloned.rewards?.xp === 'number' && Number.isFinite(cloned.rewards.xp) ? cloned.rewards.xp : 0);
     setRewardGold(typeof cloned.rewards?.gold === 'number' && Number.isFinite(cloned.rewards.gold) ? cloned.rewards.gold : 0);
-    setUnlockMapId(cloned.rewards?.unlockMapId || '');
-    setUnlockEncounterId(cloned.rewards?.unlockEncounterId || '');
     setStoryFlag(cloned.rewards?.storyFlag || '');
     setMsg(`✏️ Editing: ${cloned.title}`);
   }
@@ -236,10 +256,23 @@ export function StoriesPanel() {
       return;
     }
 
+    if (triggerType === 'ON_LEVEL_UP') {
+      const trimmedLevel = triggerCondition.trim();
+      const parsedLevel = Number(trimmedLevel);
+      if (!trimmedLevel || !Number.isInteger(parsedLevel) || parsedLevel < 2) {
+        setMsg('❌ Target level must be a whole number of 2 or higher.');
+        return;
+      }
+    }
+
     setIsSaving(true);
     setMsg('Saving...');
 
     const isEditingSameId = Boolean(editingId && trimmedId === editingId);
+    const normalizedCondition =
+      triggerType === 'ON_LOGIN' || triggerType === 'ON_FIRST_MAP_ENTER'
+        ? ''
+        : triggerCondition.trim();
 
     try {
       const idCheck = await validateDocumentIdBeforeSave({
@@ -263,13 +296,12 @@ export function StoriesPanel() {
           id: idCheck.id,
           title,
           triggerType,
-          triggerCondition,
+          triggerCondition: normalizedCondition,
           oneTime,
           scenes,
           rewardXp,
           rewardGold,
-          unlockMapId,
-          unlockEncounterId,
+          // Omit legacy metadata-only fields so existing historical values remain intact.
           storyFlag,
         },
       });
@@ -364,7 +396,7 @@ export function StoriesPanel() {
           <h3 className='text-xs font-bold uppercase text-gray-600 dark:text-gray-300'>
             Trigger Logic
           </h3>
-          <div className='grid grid-cols-2 gap-4'>
+          <div className='grid grid-cols-1 sm:grid-cols-2 gap-4'>
             <div>
               <label className='text-xs font-bold text-gray-500 uppercase'>
                 Trigger Type
@@ -372,35 +404,168 @@ export function StoriesPanel() {
               <select
                 className='w-full p-2 rounded border text-sm dark:bg-gray-800 dark:border-gray-600'
                 value={triggerType}
-                onChange={(e: any) => setTriggerType(e.target.value)}
+                onChange={(e: any) => {
+                  const nextType = e.target.value as StoryTrigger;
+                  setTriggerType(nextType);
+                  setEncounterFilter('');
+                  if (nextType === 'ON_LOGIN' || nextType === 'ON_FIRST_MAP_ENTER') {
+                    setTriggerCondition('');
+                  }
+                }}
               >
                 <option value='ON_LOGIN'>ON_LOGIN (Start of game)</option>
-                <option value='ON_FIRST_MAP_ENTER'>ON_FIRST_MAP_ENTER</option>
-                <option value='ON_ENTER_MAP'>
-                  ON_ENTER_MAP (Specific Location)
-                </option>
-                <option value='ON_VICTORY'>ON_VICTORY (After Fight)</option>
-                <option value='ON_DEFEAT'>ON_DEFEAT (After Loss)</option>
-                <option value='ON_LEVEL_UP'>ON_LEVEL_UP (XP Milestone)</option>
-                <option value='ON_OBJECT_CONDITIONS'>
-                  ON_OBJECT_CONDITIONS
-                </option>
+                <option value='ON_FIRST_MAP_ENTER'>ON_FIRST_MAP_ENTER (First map entry)</option>
+                <option value='ON_ENTER_MAP'>ON_ENTER_MAP (Specific Location)</option>
+                <option value='ON_VICTORY'>ON_VICTORY (After Win)</option>
+                <option value='ON_DEFEAT'>ON_DEFEAT (After Defeat)</option>
+                <option value='ON_LEVEL_UP'>ON_LEVEL_UP (Target Level)</option>
+                <option value='ON_OBJECT_CONDITIONS'>ON_OBJECT_CONDITIONS (Progression Flag)</option>
               </select>
             </div>
-            <Input
-              label="Condition ID (e.g. 'rat_king')"
-              value={triggerCondition}
-              onChange={(e: any) => setTriggerCondition(e.target.value)}
-            />
+
+            <div>
+              {(triggerType === 'ON_LOGIN' || triggerType === 'ON_FIRST_MAP_ENTER') && (
+                <div className='h-full flex flex-col justify-end'>
+                  <p className='text-xs text-gray-500 dark:text-gray-300 bg-white dark:bg-gray-800 border dark:border-gray-600 rounded p-2'>
+                    No Condition ID needed for this trigger.
+                  </p>
+                </div>
+              )}
+
+              {triggerType === 'ON_ENTER_MAP' && (() => {
+                const missingLoc =
+                  Boolean(triggerCondition.trim()) &&
+                  !locations.some((loc) => loc.id === triggerCondition.trim());
+                return (
+                  <div className='space-y-1'>
+                    <label className='text-xs font-bold text-gray-500 uppercase'>
+                      Location
+                    </label>
+                    <select
+                      className={`w-full p-2 rounded border text-sm dark:bg-gray-800 ${
+                        missingLoc ? 'border-amber-400' : 'dark:border-gray-600'
+                      }`}
+                      value={triggerCondition}
+                      onChange={(e) => setTriggerCondition(e.target.value)}
+                    >
+                      <option value=''>Select a location...</option>
+                      {locations.map((loc) => (
+                        <option key={loc.id} value={loc.id}>
+                          {loc.name || loc.id} ({loc.id})
+                        </option>
+                      ))}
+                      {missingLoc && (
+                        <option value={triggerCondition}>
+                          {triggerCondition} (missing location)
+                        </option>
+                      )}
+                    </select>
+                    {missingLoc && (
+                      <p className='text-[11px] text-amber-700 dark:text-amber-300'>
+                        Saved location ID &ldquo;{triggerCondition}&rdquo; was not found. It is preserved until you change it.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {(triggerType === 'ON_VICTORY' || triggerType === 'ON_DEFEAT') && (() => {
+                const trimmedCond = triggerCondition.trim();
+                const filterLower = encounterFilter.trim().toLowerCase();
+                const filteredEncounters = filterLower
+                  ? battleEncounters.filter(
+                      (enc) =>
+                        (enc.title || '').toLowerCase().includes(filterLower) ||
+                        (enc.id || '').toLowerCase().includes(filterLower)
+                    )
+                  : battleEncounters;
+                const missingEnc =
+                  Boolean(trimmedCond) && !battleEncounters.some((enc) => enc.id === trimmedCond);
+                return (
+                  <div className='space-y-1'>
+                    <label className='text-xs font-bold text-gray-500 uppercase'>
+                      Battle Encounter
+                    </label>
+                    <input
+                      type='text'
+                      className='w-full px-2 py-1 rounded border text-xs dark:bg-gray-800 dark:border-gray-600'
+                      placeholder='Filter encounters by name or ID...'
+                      value={encounterFilter}
+                      onChange={(e) => setEncounterFilter(e.target.value)}
+                    />
+                    <select
+                      className={`w-full p-2 rounded border text-sm dark:bg-gray-800 ${
+                        missingEnc ? 'border-amber-400' : 'dark:border-gray-600'
+                      }`}
+                      value={triggerCondition}
+                      onChange={(e) => setTriggerCondition(e.target.value)}
+                    >
+                      <option value=''>Select a battle encounter...</option>
+                      {filteredEncounters.map((enc) => (
+                        <option key={enc.id} value={enc.id}>
+                          {enc.title || enc.id} ({enc.id})
+                        </option>
+                      ))}
+                      {missingEnc && (
+                        <option value={triggerCondition}>
+                          {triggerCondition} (missing encounter)
+                        </option>
+                      )}
+                    </select>
+                    {missingEnc && (
+                      <p className='text-[11px] text-amber-700 dark:text-amber-300'>
+                        Saved encounter ID &ldquo;{triggerCondition}&rdquo; was not found. It is preserved until you change it.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {triggerType === 'ON_LEVEL_UP' && (
+                <div className='space-y-1'>
+                  <Input
+                    label='Target Level (e.g. 5, 10)'
+                    type='number'
+                    min={2}
+                    step={1}
+                    value={triggerCondition}
+                    onChange={(e: any) => setTriggerCondition(e.target.value)}
+                  />
+                  <p className='text-[11px] text-gray-500 dark:text-gray-400'>
+                    Triggers when reaching this level via combat XP, story XP, or Rare Candy.
+                  </p>
+                </div>
+              )}
+
+              {triggerType === 'ON_OBJECT_CONDITIONS' && (
+                <Input
+                  label="Progression Flag / Condition (e.g. 'library_exit')"
+                  value={triggerCondition}
+                  onChange={(e: any) => setTriggerCondition(e.target.value)}
+                />
+              )}
+            </div>
           </div>
-          <label className='flex items-center gap-2 text-sm cursor-pointer'>
-            <input
-              type='checkbox'
-              checked={oneTime}
-              onChange={(e) => setOneTime(e.target.checked)}
-            />
-            <span>Play Only Once? (Recommended)</span>
-          </label>
+
+          {triggerType === 'ON_DEFEAT' && (
+            <p className='text-[11px] text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded p-2'>
+              Defeat gives no ordinary battle rewards, but this story&apos;s own completion rewards still apply once per game.
+            </p>
+          )}
+
+          <div className='space-y-1'>
+            <label className='flex items-center gap-2 text-sm cursor-pointer'>
+              <input
+                type='checkbox'
+                checked={oneTime}
+                onChange={(e) => setOneTime(e.target.checked)}
+              />
+              <span>Play Only Once? (Recommended)</span>
+            </label>
+            <p className='text-[11px] text-gray-500 dark:text-gray-400 pl-6'>
+              Rewards are granted only once per game, even if this story can be replayed.
+            </p>
+          </div>
         </div>
 
         {/* SCENES EDITOR */}
@@ -666,7 +831,7 @@ export function StoriesPanel() {
           <h3 className='text-xs font-bold uppercase text-yellow-600'>
             Completion Rewards
           </h3>
-          <div className='grid grid-cols-2 sm:grid-cols-3 gap-2'>
+          <div className='grid grid-cols-1 sm:grid-cols-3 gap-2'>
             <Input
               label='XP'
               type='number'
@@ -680,23 +845,13 @@ export function StoriesPanel() {
               onChange={(e: any) => setRewardGold(Number(e.target.value))}
             />
             <Input
-              label='Unlock Map ID (metadata only)'
-              value={unlockMapId}
-              onChange={(e: any) => setUnlockMapId(e.target.value)}
-            />
-            <Input
-              label='Unlock Encounter ID (metadata only)'
-              value={unlockEncounterId}
-              onChange={(e: any) => setUnlockEncounterId(e.target.value)}
-            />
-            <Input
               label='Story Flag'
               value={storyFlag}
               onChange={(e: any) => setStoryFlag(e.target.value)}
             />
           </div>
-          <p className='text-[10px] text-amber-700 dark:text-amber-300 leading-snug'>
-            XP, Gold, and Story Flag are granted once per run on story completion (deferred until a matching victory if reached via manual code). Unlock Map ID and Unlock Encounter ID remain metadata-only pending design. Note: trigger-based loading currently only queries stories with oneTime enabled.
+          <p className='text-[11px] text-amber-700 dark:text-amber-300 leading-snug'>
+            XP, Gold, and Story Flag are granted once per game on story completion (deferred until a matching victory if reached via manual code). Use Story Flag to unlock map locations or sub-areas through their unlock requirements.
           </p>
         </div>
 

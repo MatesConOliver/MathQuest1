@@ -762,6 +762,7 @@ function createBattleHarness(opts: HarnessOptions) {
           return null;
         },
         getDocServer: async () => db.getDocServer(),
+        callApi: async () => null,
         updateCharacterIfRunMatches: (
           uid: string,
           expectedRunId: string | null,
