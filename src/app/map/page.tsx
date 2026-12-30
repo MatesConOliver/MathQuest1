@@ -10,7 +10,7 @@ import {
   STALE_RUN_ACTION_MSG,
 } from "@/lib/characterRun";
 import { onAuthStateChanged, signOut, User } from "firebase/auth";
-import { arrayRemove, arrayUnion, collection, getDocs, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
+import { arrayRemove, arrayUnion, collection, getDocs, limit, orderBy, query, doc, getDoc, where, onSnapshot } from "firebase/firestore";
 import Link from "next/link";
 import { GameLocation, EncounterDoc, FoeDoc, Character, SubArea, UnlockedSubArea, CharacterSkills, StoryEvent, SubAreaNodeType, AccessGrant, RedeemAccessCodeResponse } from "@/types/game";
 import { useAudio } from "@/context/AudioContext";
@@ -30,6 +30,19 @@ import {
   parseAccessGrantDoc,
   validateAccessCodeInput,
 } from "@/lib/accessCodes";
+import {
+  buildPendingProgressionFlagTransactionUpdate,
+  CodeRedemptionMode,
+  createProgressionCodeCache,
+  getProgressionCodeStudentMessage,
+  MAX_PROGRESSION_ENCOUNTER_DOCS,
+  PendingProgressionQueueOutcome,
+  PROGRESSION_CODE_MODE_DESCRIPTION,
+  PROGRESSION_CODE_MODE_LABEL,
+  redeemProgressionCodeCore,
+  TEACHER_CODE_MODE_DESCRIPTION,
+  TEACHER_CODE_MODE_LABEL,
+} from "@/lib/progressionCodes";
 import {
   applyFinalizedProgressionToCharacter,
   applyPendingFlagToCharacter,
@@ -210,6 +223,7 @@ function MapContent() {
   const [panelLoading, setPanelLoading] = useState(false);
 
   const [mapMounted, setMapMounted] = useState(false);
+  const [codeMode, setCodeMode] = useState<CodeRedemptionMode>("progression");
   const [codeInput, setCodeInput] = useState("");
   const [codeMessage, setCodeMessage] = useState("");
   const [codeMessageSuccess, setCodeMessageSuccess] = useState(false);
@@ -234,6 +248,7 @@ function MapContent() {
   const storyRetryInFlightRef = useRef(false);
   const animatedFlagsRef = useRef<Set<string>>(new Set());
   const redeemingRef = useRef(false);
+  const progressionCodeCacheRef = useRef(createProgressionCodeCache());
   const restoredSubAreaParamRef = useRef<string | null>(null);
   const hasExplicitlyClosedLocationRef = useRef(false);
   
@@ -354,6 +369,93 @@ function MapContent() {
     }
   };
 
+  const handleProgressionCodeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (isRedeeming || redeemingRef.current || !user || !character) return;
+
+    redeemingRef.current = true;
+    setIsRedeeming(true);
+    setCodeMessage("");
+    setCodeMessageSuccess(false);
+
+    const requestUid = user.uid;
+    const requestRunId = activeRunIdRef.current;
+
+    try {
+      const result = await redeemProgressionCodeCore({
+        rawInput: codeInput,
+        uid: requestUid,
+        expectedRunId: requestRunId,
+        cache: progressionCodeCacheRef.current,
+        locations,
+        character,
+        accessGrants,
+        getCurrentOrigin: () => ({
+          uid: activeUidRef.current,
+          runId: activeRunIdRef.current,
+        }),
+        loadEncounters: async () => {
+          const q = query(collection(db, "encounters"), limit(MAX_PROGRESSION_ENCOUNTER_DOCS));
+          const snap = await getDocs(q);
+          return {
+            encounters: snap.docs.map((d) => d.data() as EncounterDoc),
+            truncated: snap.docs.length >= MAX_PROGRESSION_ENCOUNTER_DOCS,
+          };
+        },
+        lookupExactFlag: async (exactValue) => {
+          const q = query(
+            collection(db, "encounters"),
+            where("winRewardStoryFlag", "==", exactValue)
+          );
+          const snap = await getDocs(q);
+          return snap.docs.map((d) => d.data() as EncounterDoc);
+        },
+        persistPendingFlag: async (targetUid, expectedRunId, canonicalFlag) => {
+          let skippedStatus: PendingProgressionQueueOutcome | null = null;
+          const txResult = await updateCharacterIfRunMatches<PendingProgressionQueueOutcome>(
+            targetUid,
+            expectedRunId,
+            (currentData) => {
+              const decision = buildPendingProgressionFlagTransactionUpdate(
+                currentData,
+                canonicalFlag,
+                (flag) => arrayUnion(flag)
+              );
+              if (decision.action === "skip") {
+                skippedStatus = decision.status;
+                return null;
+              }
+              return {
+                data: decision.data!,
+                result: decision.status,
+              };
+            }
+          );
+          return skippedStatus ?? txResult.result ?? "queued";
+        },
+      });
+
+      if (activeUidRef.current !== requestUid) {
+        return;
+      }
+
+      const feedback = getProgressionCodeStudentMessage(result);
+      setCodeMessageSuccess(feedback.isSuccess);
+      setCodeMessage(feedback.message);
+
+      if (
+        result.status === "queued" ||
+        result.status === "already-unlocked" ||
+        result.status === "already-pending"
+      ) {
+        setCodeInput("");
+      }
+    } finally {
+      redeemingRef.current = false;
+      setIsRedeeming(false);
+    }
+  };
+
   useEffect(() => {
     playTrack("/the-minstrels-return-loopable-fantasy-medieval-rpg-music-447849.mp3");
     setMapMounted(true);
@@ -366,6 +468,10 @@ function MapContent() {
         activeUidRef.current = nextUid;
         activeCharOriginRef.current = null;
         activeRunIdRef.current = null;
+        progressionCodeCacheRef.current.invalidate();
+        setCodeMessage("");
+        setCodeMessageSuccess(false);
+        setCodeInput("");
         invalidateNarrativeState();
       }
       setUser(currentUser);
@@ -1121,25 +1227,81 @@ function MapContent() {
               </div>
               <div className="flex flex-col items-start gap-2 lg:items-end">
                 <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                      Teacher Access Code
-                    </span>
-                    <form onSubmit={handleCodeSubmit} className="flex min-w-0 gap-2">
+                  <div className="flex flex-col gap-1.5">
+                    <div
+                      role="tablist"
+                      aria-label="Code type"
+                      className="inline-flex w-fit rounded-lg border border-gray-700 bg-gray-900 p-0.5"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={codeMode === "progression"}
+                        disabled={isRedeeming}
+                        onClick={() => {
+                          setCodeMode("progression");
+                          setCodeMessage("");
+                          setCodeMessageSuccess(false);
+                        }}
+                        className={classNames(
+                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
+                          codeMode === "progression"
+                            ? "bg-blue-600 text-white"
+                            : "text-gray-300 hover:text-white"
+                        )}
+                      >
+                        {PROGRESSION_CODE_MODE_LABEL}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={codeMode === "teacher"}
+                        disabled={isRedeeming}
+                        onClick={() => {
+                          setCodeMode("teacher");
+                          setCodeMessage("");
+                          setCodeMessageSuccess(false);
+                        }}
+                        className={classNames(
+                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
+                          codeMode === "teacher"
+                            ? "bg-blue-600 text-white"
+                            : "text-gray-300 hover:text-white"
+                        )}
+                      >
+                        {TEACHER_CODE_MODE_LABEL}
+                      </button>
+                    </div>
+                    <form
+                      onSubmit={
+                        codeMode === "teacher" ? handleCodeSubmit : handleProgressionCodeSubmit
+                      }
+                      className="flex min-w-0 gap-2"
+                    >
                       <input
-                        aria-label="Teacher Access Code"
+                        aria-label={
+                          codeMode === "teacher"
+                            ? TEACHER_CODE_MODE_LABEL
+                            : PROGRESSION_CODE_MODE_LABEL
+                        }
                         autoComplete="off"
                         value={codeInput}
                         onChange={event => setCodeInput(event.target.value)}
-                        placeholder="Enter your access code"
+                        placeholder={
+                          codeMode === "teacher"
+                            ? "Enter your access code"
+                            : "Enter a progression code"
+                        }
                         className="h-10 w-44 rounded-lg border border-gray-700 bg-gray-800 px-3 text-sm text-white placeholder:text-gray-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:w-52"
                       />
                       <button type="submit" disabled={isRedeeming} className={`${topActionClass} disabled:cursor-wait disabled:opacity-60`}>
                         {isRedeeming ? "Checking..." : "Unlock"}
                       </button>
                     </form>
-                    <p className="text-[11px] text-gray-400">
-                      Your teacher can give you a code to access a region or area directly.
+                    <p className="max-w-xs text-[11px] text-gray-400 sm:max-w-sm">
+                      {codeMode === "teacher"
+                        ? TEACHER_CODE_MODE_DESCRIPTION
+                        : PROGRESSION_CODE_MODE_DESCRIPTION}
                     </p>
                   </div>
                   <Link href="/character" className={topActionClass}><GameIcon name="character" fallback="🦉" size="md" className="mr-1.5" />Character</Link>
