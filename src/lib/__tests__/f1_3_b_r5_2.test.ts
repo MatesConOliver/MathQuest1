@@ -617,17 +617,15 @@ service firebase.storage {
 /*  GROUP D — Client & GM Panel Alignment                                     */
 /* -------------------------------------------------------------------------- */
 
-test('R5.2-D01', 'SolutionModal restricts Firestore aiSolution writes to GM while preserving student in-memory cache and reads', () => {
+test('R5.2-D01', 'SolutionModal removes live Gemini generation and question writes while preserving published reads and issue reporting', () => {
   const src = fs.readFileSync(path.join(ROOT, 'src/components/SolutionModal.tsx'), 'utf8');
-  assert.ok(src.includes('question.aiSolution = aiPayload;'), 'In-memory battle cache must remain');
-  assert.match(
-    src,
-    /const isGM = \(user\?\.email \|\| ""\)\.toLowerCase\(\) === "oliveru1996@gmail\.com";\s*if \(isGM && cleanSolutionText && question\.id\)/,
-    'Firestore updateDoc on questions must be gated by isGM'
-  );
-  assert.ok(src.includes('question.solutionText && question.solutionText.trim()'), 'GM manual solution priority preserved');
-  assert.ok(src.includes('question.aiSolution && question.aiSolution.text'), 'Cached AI solution read path preserved');
-  assert.ok(src.includes('if (onQuestionUpdated)'), 'onQuestionUpdated callback preserved');
+  assert.equal(src.includes('/api/questions/solve'), false, 'Student combat must never call Gemini solver');
+  assert.equal(src.includes('gemini_api_key_override'), false, 'No client API key override in SolutionModal');
+  assert.equal(src.includes('question.aiSolution ='), false, 'Must not mutate question.aiSolution in memory');
+  assert.equal(src.includes('updateDoc('), false, 'Must not write to questions collection from SolutionModal');
+  assert.ok(src.includes('resolvePublishedExplanation(question)'), 'Published explanation priority helper used');
+  assert.ok(src.includes('submitExplanationRequest('), 'Fallback explanation request flow wired');
+  assert.ok(src.includes('<ReportIssueModal'), 'Independent report modal preserved');
   assert.equal(src.includes('Client could not cache solution to Firestore'), false);
 });
 

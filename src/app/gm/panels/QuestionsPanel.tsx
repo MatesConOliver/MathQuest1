@@ -1,14 +1,15 @@
 "use client";
 
 import { useEffect, useState, useMemo, useCallback, useRef } from "react";
-import { db } from "@/lib/firebase";
+import { publishExplanation, saveNewBatchDraft } from "@/lib/explanationPublishing";
+import { auth, db } from "@/lib/firebase";
 import {
   collection,
   doc,
   getDoc,
   getDocs,
   setDoc,
-  addDoc,
+  writeBatch,
   deleteDoc,
   query,
   where,
@@ -19,7 +20,7 @@ import {
 } from "firebase/firestore";
 
 import { InlineMath, BlockMath } from 'react-katex';
-import { QuestionDoc, ContentBlock, GameLocation } from "@/types/game";
+import { QuestionDoc, ContentBlock, GameLocation, ExplanationDraftDoc } from "@/types/game";
 import { Input } from "@/app/gm/components/Input";
 import { QuestionBatchImporter } from "./QuestionBatchImporter";
 import { IB_MATH_AA_HL_SYLLABUS } from "@/lib/syllabus";
@@ -29,10 +30,17 @@ import {
   type CurriculumScopeMode,
   formatSearchableLocations,
   normalizeTag,
-  resolveBatchAiLocationDecision,
   resolveEffectiveSingleAiScope,
   resolveQuestionLocations,
 } from "@/lib/gmDataIntegrity";
+import {
+  buildDraftFromAiResult,
+  buildPublishPatch,
+  EXPLANATION_DRAFTS_COLLECTION,
+  generateAiSolutionForQuestion,
+  isDraftStaleForQuestion,
+  runExplanationBatch,
+} from "@/lib/explanations";
 
 // ==================================================================================
 // 👇 CONTENT BLOCK HELPERS for structured content
@@ -91,159 +99,17 @@ const renderContent = (blocks: ContentBlock[] | undefined, isBlockMath = false) 
     );
 };
 
-// Parse AI response to extract formatted explanation text and verification block
-function parseStreamingContent(fullText: string) {
-  if (!fullText) {
-    return {
-      displayText: "",
-      verifiedIndex: null,
-      isDiscrepancy: false,
-      discrepancyNote: "",
-      hasVerification: false,
-    };
-  }
-
-  const markerMatch = fullText.match(/(?:###\s*Verification|##\s*Verification|---VERIFICATION---)/i);
-  const markerIndex = markerMatch && markerMatch.index !== undefined ? markerMatch.index : -1;
-
-  let displayText = fullText;
-  let vBlock = "";
-
-  if (markerIndex !== -1) {
-    const candidateText = fullText.slice(0, markerIndex).trim();
-    vBlock = fullText.slice(markerIndex);
-    if (candidateText.length > 0) {
-      displayText = candidateText;
-    }
-  }
-
-  const optMatch = vBlock.match(/CORRECT_OPTION:\s*([A-D])/i);
-  const discMatch = vBlock.match(/IS_DISCREPANCY:\s*(TRUE|FALSE)/i);
-  const noteMatch = vBlock.match(/DISCREPANCY_NOTE:\s*([^\n\r]+)/i);
-
-  const optionLetter = optMatch ? optMatch[1].toUpperCase() : null;
-  const verifiedIndex = optionLetter ? optionLetter.charCodeAt(0) - 65 : null;
-  const isDiscrepancy = discMatch ? discMatch[1].toUpperCase() === "TRUE" : false;
-  const note = noteMatch && noteMatch[1].trim().toLowerCase() !== "none" ? noteMatch[1].trim() : "";
-
-  return {
-    displayText,
-    verifiedIndex,
-    isDiscrepancy,
-    discrepancyNote: note,
-    hasVerification: verifiedIndex !== null,
-  };
-}
-
-// Reusable function to call /api/questions/solve and stream/parse answer
-async function generateAiSolutionForQuestion(
-  q: QuestionDoc,
-  locOrder: number | null,
-  signal?: AbortSignal
-): Promise<{ text: string; verifiedIndex: number; isDiscrepancy: boolean; discrepancyNote: string }> {
-  const res = await fetch("/api/questions/solve", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      questionId: q.id,
-      questionData: q,
-      forceRefresh: true,
-      locationOrder: locOrder,
-    }),
-    signal,
-  });
-
-  const contentType = res.headers.get("content-type") || "";
-  if (!res.ok) {
-    const errorJson = await res.json().catch(() => ({}));
-    throw new Error(errorJson.error || `HTTP ${res.status}`);
-  }
-
-  if (contentType.includes("application/json")) {
-    const data = await res.json();
-    return {
-      text: data.solutionText || "",
-      verifiedIndex: data.verifiedCorrectIndex ?? (q.correctIndex ?? 0),
-      isDiscrepancy: Boolean(data.isDiscrepancy),
-      discrepancyNote: data.discrepancyNote || "",
-    };
-  }
-
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error("No response body stream");
-
-  const decoder = new TextDecoder();
-  let rawAccumulated = "";
-  let streamBuffer = "";
-  let streamError = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    streamBuffer += decoder.decode(value, { stream: true });
-    const parts = streamBuffer.split("\n\n");
-    streamBuffer = parts.pop() || "";
-
-    for (const part of parts) {
-      const lines = part.split("\n");
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data: ")) continue;
-        const jsonStr = trimmed.slice(6);
-        try {
-          const data = JSON.parse(jsonStr);
-          if (data.type === "chunk" && data.text) {
-            rawAccumulated += data.text;
-          } else if (data.type === "error") {
-            streamError = data.error || "Streaming error";
-          }
-        } catch {}
-      }
-    }
-  }
-
-  // Process any leftover trailing events in streamBuffer when stream ends
-  if (streamBuffer.trim()) {
-    const lines = streamBuffer.split("\n");
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data: ")) continue;
-      const jsonStr = trimmed.slice(6);
-      try {
-        const data = JSON.parse(jsonStr);
-        if (data.type === "chunk" && data.text) {
-          rawAccumulated += data.text;
-        } else if (data.type === "error") {
-          streamError = data.error || "Streaming error";
-        }
-      } catch {}
-    }
-  }
-
-  if (streamError && !rawAccumulated.trim()) {
-    throw new Error(streamError);
-  }
-
-  const parsed = parseStreamingContent(rawAccumulated);
-  const cleanSolutionText = (parsed.displayText || rawAccumulated).trim();
-  if (!cleanSolutionText) {
-    throw new Error(streamError || "AI returned empty solution (no text received from model stream)");
-  }
-
-  return {
-    text: cleanSolutionText,
-    verifiedIndex: parsed.verifiedIndex ?? (q.correctIndex ?? 0),
-    isDiscrepancy: parsed.isDiscrepancy,
-    discrepancyNote: parsed.discrepancyNote || "",
-  };
-}
-
 interface QuestionsPanelProps {
   initialQuestionId?: string | null;
   onClearInitialQuestion?: () => void;
+  onSwitchToExplanations?: () => void;
 }
 
-export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: QuestionsPanelProps = {}) {
+export function QuestionsPanel({
+  initialQuestionId,
+  onClearInitialQuestion,
+  onSwitchToExplanations,
+}: QuestionsPanelProps = {}) {
     const [msg, setMsg] = useState("");
     const [editingId, setEditingId] = useState("");
   
@@ -274,6 +140,8 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
     const [singleScopeMode, setSingleScopeMode] = useState<CurriculumScopeMode>("auto");
     const [manualLocOrder, setManualLocOrder] = useState<number | null>(null);
     const [isSingleGenerating, setIsSingleGenerating] = useState(false);
+    const [unsavedDraftPreview, setUnsavedDraftPreview] = useState<ExplanationDraftDoc | null>(null);
+    const [draftsByQuestionId, setDraftsByQuestionId] = useState<Map<string, ExplanationDraftDoc>>(new Map());
 
     // BATCH SELECTION & GENERATION STATE
     const [selectedQIds, setSelectedQIds] = useState<Set<string>>(new Set());
@@ -286,8 +154,11 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       processed: 0,
       generated: 0,
       skipped: 0,
+      alreadyHasDraft: 0,
       ambiguousSkipped: 0,
+      discrepancies: 0,
       errors: 0,
+      fatalErrorMessage: "" as string,
       currentTitle: "",
       currentStatus: "",
       isComplete: false,
@@ -326,6 +197,27 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         }
       );
       return () => unsub();
+    }, []);
+
+    // Load private explanation drafts once on mount (updated locally when generating/publishing)
+    useEffect(() => {
+      let active = true;
+      getDocs(collection(db, EXPLANATION_DRAFTS_COLLECTION))
+        .then((snap) => {
+          if (!active) return;
+          const map = new Map<string, ExplanationDraftDoc>();
+          for (const d of snap.docs) {
+            const data = d.data() as ExplanationDraftDoc;
+            map.set(d.id, { ...data, questionId: data.questionId || d.id });
+          }
+          setDraftsByQuestionId(map);
+        })
+        .catch(() => {
+          // Non-fatal: batch generation will still succeed on the server side.
+        });
+      return () => {
+        active = false;
+      };
     }, []);
 
     // 2. ACTIVE TAG DERIVATION (case-insensitive, deduped per question; read-only, never prunes locations)
@@ -486,6 +378,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       // Start in auto mode so editing tags recalculates scope without altering historical AI metadata
       setSingleScopeMode("auto");
       setManualLocOrder(null);
+      setUnsavedDraftPreview(null);
       const totalSecs = q.timeLimit || 30; 
       setQMinutes(Math.floor(totalSecs / 60));
       setQSeconds(totalSecs % 60);
@@ -499,6 +392,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       setQMinutes(0); setQSeconds(30);
       setTagsText(""); setOrder(""); setGroupId("");
       setSolutionUrl(""); setSolutionText(""); setCurrentAiSolution("");
+      setUnsavedDraftPreview(null);
       setSingleScopeMode("auto");
       setManualLocOrder(null);
       setMsg("");
@@ -570,7 +464,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         updatedAt: serverTimestamp(),
       };
 
-      // Preserve existing AI solution metadata without overwriting historical locationOrder unless explicitly changed
+      // Preserve existing published AI solution metadata without inventing a model name
       if (currentAiSolution.trim()) {
         const existingAi = allQuestions.find(q => q.id === editingId)?.aiSolution;
         const currentTagsForScope = tagsArray;
@@ -587,16 +481,23 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
               ? existingAi.locationOrder
               : effectiveScope.locationOrder;
 
-        docData.aiSolution = {
+        const nextAiSolution: Record<string, unknown> = {
           ...(existingAi || {}),
           text: currentAiSolution.trim(),
           verifiedCorrectIndex: existingAi?.verifiedCorrectIndex ?? correctIndex,
           isDiscrepancy: existingAi?.isDiscrepancy ?? false,
           discrepancyNote: existingAi?.discrepancyNote ?? "",
-          generatedAt: existingAi?.generatedAt ?? Date.now(),
-          model: existingAi?.model ?? "gemini-3.8-flash",
           locationOrder: preservedLocationOrder,
         };
+        if (typeof existingAi?.generatedAt === "number") {
+          nextAiSolution.generatedAt = existingAi.generatedAt;
+        }
+        if (typeof existingAi?.model === "string" && existingAi.model.trim()) {
+          nextAiSolution.model = existingAi.model.trim();
+        } else {
+          delete nextAiSolution.model;
+        }
+        docData.aiSolution = nextAiSolution;
       } else {
         docData.aiSolution = null;
       }
@@ -607,7 +508,19 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           setMsg("✅ Updated & Saved Question!");
         } else {
           docData.createdAt = serverTimestamp();
-          await addDoc(collection(db, "questions"), docData);
+          const ref = doc(collection(db, "questions"));
+          const batch = writeBatch(db);
+          batch.set(ref, docData);
+          if (unsavedDraftPreview) {
+            batch.set(doc(db, EXPLANATION_DRAFTS_COLLECTION, ref.id), {
+              ...unsavedDraftPreview, questionId: ref.id,
+            });
+          }
+          await batch.commit();
+          if (unsavedDraftPreview) {
+            const saved = { ...unsavedDraftPreview, questionId: ref.id, updatedAt: Date.now() };
+            setDraftsByQuestionId(prev => new Map(prev).set(ref.id, saved));
+          }
           setMsg("✅ Created New Question!");
         }
 
@@ -631,17 +544,24 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
     }
 
     // ==================================================================================
-    // 💡 SINGLE QUESTION AI SOLUTION GENERATION & CLEAR
+    // 💡 SINGLE QUESTION PRIVATE DRAFT GENERATION & CLEAR
     // ==================================================================================
+    const getGmIdToken = useCallback(async () => {
+      const user = auth.currentUser;
+      if (!user) throw new Error("You must be signed in as GM.");
+      return user.getIdToken();
+    }, []);
+
     async function handleGenerateSingleAi() {
       const hasGm = Boolean(solutionText && solutionText.trim());
-      const hasAi = Boolean(currentAiSolution && currentAiSolution.trim());
+      const hasPublishedAi = Boolean(currentAiSolution && currentAiSolution.trim());
 
-      if (hasGm || hasAi) {
-        setMsg("⚠️ An answer already exists (GM or AI). Clear it first to generate a new one.");
+      if (hasGm || hasPublishedAi || solutionUrl.trim()) {
+        setMsg("⚠️ A published explanation already exists. Clear it first to generate a new draft.");
         return;
       }
 
+      if (editingId && draftsByQuestionId.has(editingId) && !confirm("Replace the existing private draft?")) return;
       const currentTags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
       const resolvedAiLoc = resolveEffectiveSingleAiScope({
         tags: currentTags,
@@ -658,7 +578,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       const effectiveSingleLocOrder = resolvedAiLoc.locationOrder;
 
       setIsSingleGenerating(true);
-      setMsg("⏳ Generating AI explanation...");
+      setMsg("⏳ Generating private AI draft...");
 
       try {
         const questionDataToSolve: QuestionDoc = {
@@ -673,33 +593,95 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           groupId: groupId.trim() || undefined,
         };
 
-        const result = await generateAiSolutionForQuestion(questionDataToSolve, effectiveSingleLocOrder);
-        setCurrentAiSolution(result.text);
-
-        const aiPayload = {
-          text: result.text,
-          verifiedCorrectIndex: result.verifiedIndex,
-          isDiscrepancy: result.isDiscrepancy,
-          discrepancyNote: result.discrepancyNote || "",
-          generatedAt: Date.now(),
-          model: "gemini-3.8-flash",
+        const result = await generateAiSolutionForQuestion({
+          question: questionDataToSolve,
           locationOrder: effectiveSingleLocOrder,
-        };
+          getIdToken: getGmIdToken,
+        });
 
         if (editingId) {
-          await updateDoc(doc(db, "questions", editingId), {
-            aiSolution: aiPayload,
-            updatedAt: serverTimestamp(),
-          });
-          setAllQuestions((prev) =>
-            prev.map((q) => (q.id === editingId ? { ...q, aiSolution: aiPayload } : q))
+          const draftDoc = buildDraftFromAiResult(
+            questionDataToSolve,
+            result,
+            Date.now(),
+            serverTimestamp()
           );
+          await setDoc(doc(db, EXPLANATION_DRAFTS_COLLECTION, editingId), draftDoc);
+          setDraftsByQuestionId((prev) => {
+            const next = new Map(prev);
+            next.set(editingId, { ...draftDoc, updatedAt: Date.now() });
+            return next;
+          });
+          setMsg(
+            result.isDiscrepancy
+              ? "⚠️ Private draft saved. Discrepancy detected — review in Explanations before publishing."
+              : "✅ Private draft saved! Review and publish from here or the Explanations tab."
+          );
+        } else {
+          setUnsavedDraftPreview(buildDraftFromAiResult(questionDataToSolve, result, Date.now(), serverTimestamp()));
+          setMsg("✅ Preview generated (save the question first to store a private draft).");
         }
-        setMsg("✅ AI Solution generated and saved!");
       } catch (err: any) {
-        setMsg(`❌ Error generating AI solution: ${err.message || err}`);
+        setMsg(`❌ Error generating AI draft: ${err.message || err}`);
       } finally {
         setIsSingleGenerating(false);
+      }
+    }
+
+    async function handlePublishActiveDraft() {
+      if (!editingId) return;
+      const draft = draftsByQuestionId.get(editingId);
+      const question = allQuestions.find((q) => q.id === editingId);
+      if (!draft || !question) return;
+
+      const patchResult = buildPublishPatch(question, draft, serverTimestamp());
+      if (!patchResult.ok) {
+        setMsg(`⚠️ ${patchResult.message}`);
+        return;
+      }
+
+      try {
+        if (solutionText.trim() || solutionUrl.trim() || currentAiSolution.trim()) {
+          setMsg("Check the existing solution before publishing.");
+          return;
+        }
+        await publishExplanation(db, draft, draft);
+      } catch (err: any) {
+        setMsg(`❌ Could not publish draft (draft kept intact): ${err.message || err}`);
+        return;
+      }
+
+      setAllQuestions((prev) =>
+        prev.map((q) =>
+          q.id === editingId ? ({ ...q, ...patchResult.patch, updatedAt: Date.now() } as QuestionDoc) : q
+        )
+      );
+      if (draft.origin === "manual") {
+        setSolutionText(draft.text);
+      } else {
+        setCurrentAiSolution(draft.text);
+      }
+
+      setDraftsByQuestionId(prev => {
+        const next = new Map(prev);
+        next.delete(editingId);
+        return next;
+      });
+      setMsg("✅ Draft published to students.");
+    }
+
+    async function handleDiscardActiveDraft() {
+      if (!editingId || !draftsByQuestionId.has(editingId)) return;
+      try {
+        await deleteDoc(doc(db, EXPLANATION_DRAFTS_COLLECTION, editingId));
+        setDraftsByQuestionId((prev) => {
+          const next = new Map(prev);
+          next.delete(editingId);
+          return next;
+        });
+        setMsg("🗑️ Private draft discarded.");
+      } catch (err: any) {
+        setMsg(`Error discarding draft: ${err.message || err}`);
       }
     }
 
@@ -774,17 +756,67 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         processed: 0,
         generated: 0,
         skipped: 0,
+        alreadyHasDraft: 0,
         ambiguousSkipped: 0,
+        discrepancies: 0,
         errors: 0,
+        fatalErrorMessage: "",
         currentTitle: "",
-        currentStatus: "Starting batch queue...",
+        currentStatus: "Starting private draft queue...",
         isComplete: false,
       });
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
-      runBatchProcess(targetQuestions, controller.signal);
+      void runExplanationBatch({
+        targets: targetQuestions,
+        existingDraftQuestionIds: new Set(draftsByQuestionId.keys()),
+        locationsOrIndex: tagToLocationsMap,
+        autoDetect: batchAutoDetectLoc,
+        fallbackLocationOrder: batchLocOrder,
+        signal: controller.signal,
+        generate: (question, locOrder, signal) =>
+          generateAiSolutionForQuestion({
+            question,
+            locationOrder: locOrder,
+            getIdToken: getGmIdToken,
+            signal,
+          }),
+        saveDraft: async (question, result) => {
+          const qId = question.id!;
+          const draftDoc = buildDraftFromAiResult(
+            question,
+            result,
+            Date.now(),
+            serverTimestamp()
+          );
+          await saveNewBatchDraft(db, draftDoc);
+          setDraftsByQuestionId((prev) => {
+            const next = new Map(prev);
+            next.set(qId, { ...draftDoc, updatedAt: Date.now() });
+            return next;
+          });
+        },
+        onProgress: (stats) => {
+          setBatchStats({
+            total: stats.total,
+            processed: stats.processed,
+            generated: stats.generated,
+            skipped: stats.skipped,
+            alreadyHasDraft: stats.alreadyHasDraft,
+            ambiguousSkipped: stats.ambiguousSkipped,
+            discrepancies: stats.discrepancies,
+            errors: stats.errors,
+            fatalErrorMessage: stats.fatalErrorMessage || "",
+            currentTitle: stats.currentTitle,
+            currentStatus: stats.currentStatus,
+            isComplete: stats.isComplete,
+          });
+        },
+      }).finally(() => {
+        setBatchRunning(false);
+      });
     }
 
     function stopBatchGeneration() {
@@ -792,179 +824,6 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         abortControllerRef.current.abort();
       }
       setBatchRunning(false);
-      setBatchStats((prev) => ({
-        ...prev,
-        currentStatus: "🛑 Stopped by user.",
-        isComplete: true,
-      }));
-    }
-
-    async function runBatchProcess(targetList: QuestionDoc[], signal: AbortSignal) {
-      let genCount = 0;
-      let skipCount = 0;
-      let ambiguousSkipCount = 0;
-      let errCount = 0;
-
-      for (let i = 0; i < targetList.length; i++) {
-        if (signal.aborted) break;
-
-        const q = targetList[i];
-        const qTitle = q.title || getQuestionDisplayText(q) || `Question ${i + 1}`;
-
-        // RULE 3: Only questions with no answer at all will ask for a new AI answer
-        // (if either GM answer or AI answer already exists, skip question)
-        const hasGm = Boolean(q.solutionText && q.solutionText.trim());
-        const hasAi = Boolean(q.aiSolution && q.aiSolution.text && q.aiSolution.text.trim());
-
-        if (hasGm || hasAi) {
-          skipCount++;
-          setBatchStats((prev) => ({
-            ...prev,
-            processed: i + 1,
-            skipped: skipCount,
-            currentTitle: qTitle,
-            currentStatus: `Skipped: Already has ${hasGm ? "GM solution" : "AI solution"}`,
-          }));
-          await new Promise((r) => setTimeout(r, 150));
-          continue;
-        }
-
-        // Determine effective location order (never guess when multiple locations match)
-        const locDecision = resolveBatchAiLocationDecision({
-          tags: q.tags,
-          locationsOrIndex: tagToLocationsMap,
-          autoDetect: batchAutoDetectLoc,
-          fallbackLocationOrder: batchLocOrder,
-        });
-
-        if (locDecision.action === "skip") {
-          skipCount++;
-          ambiguousSkipCount++;
-          setBatchStats((prev) => ({
-            ...prev,
-            processed: i + 1,
-            skipped: skipCount,
-            ambiguousSkipped: ambiguousSkipCount,
-            currentTitle: qTitle,
-            currentStatus: locDecision.note,
-          }));
-          await new Promise((r) => setTimeout(r, 150));
-          continue;
-        }
-
-        const effectiveLocOrder = locDecision.locationOrder;
-        const locSourceNote = locDecision.note;
-
-        // Generate AI solution for question with no existing answer
-        setBatchStats((prev) => ({
-          ...prev,
-          processed: i + 1,
-          currentTitle: qTitle,
-          currentStatus: `Generating AI answer [${locSourceNote}] (${i + 1}/${targetList.length})...`,
-        }));
-
-        let result: { text: string; verifiedIndex: number; isDiscrepancy: boolean; discrepancyNote: string } | null = null;
-        let attempt = 0;
-        const maxAttempts = 2;
-        let lastBatchErr: any = null;
-
-        while (attempt < maxAttempts) {
-          try {
-            attempt++;
-            result = await generateAiSolutionForQuestion(q, effectiveLocOrder, signal);
-            break;
-          } catch (genErr: any) {
-            lastBatchErr = genErr;
-            if (signal.aborted) break;
-            if (attempt < maxAttempts) {
-              setBatchStats((prev) => ({
-                ...prev,
-                currentStatus: `Network/API hiccup on #${i + 1}. Retrying in 2.5s (attempt 2/2)...`,
-              }));
-              await new Promise((r) => setTimeout(r, 2500));
-            }
-          }
-        }
-
-        if (signal.aborted) break;
-
-        if (!result) {
-          errCount++;
-          console.warn(`[Batch AI] Error on question ${q.id}:`, lastBatchErr);
-          setBatchStats((prev) => ({
-            ...prev,
-            errors: errCount,
-            currentStatus: `⚠️ Error on #${i + 1} (${qTitle}): ${lastBatchErr?.message || "Failed"}. Moving to next question...`,
-          }));
-          if (i < targetList.length - 1 && !signal.aborted) {
-            await new Promise((r) => setTimeout(r, 3500));
-          }
-          continue;
-        }
-
-        try {
-          const aiPayload = {
-            text: result.text,
-            verifiedCorrectIndex: result.verifiedIndex,
-            isDiscrepancy: result.isDiscrepancy,
-            discrepancyNote: result.discrepancyNote || "",
-            generatedAt: Date.now(),
-            model: "gemini-3.8-flash",
-            locationOrder: effectiveLocOrder,
-          };
-
-          if (q.id) {
-            await updateDoc(doc(db, "questions", q.id), {
-              aiSolution: aiPayload,
-              updatedAt: serverTimestamp(),
-            });
-            setAllQuestions((prev) =>
-              prev.map((item) => (item.id === q.id ? { ...item, aiSolution: aiPayload } : item))
-            );
-          }
-
-          genCount++;
-          setBatchStats((prev) => ({
-            ...prev,
-            generated: genCount,
-            currentStatus: `✅ Generated successfully.`,
-          }));
-
-          // Pacing delay (~3.5s) to safely respect Google AI Studio's 15 RPM free tier limits
-          if (i < targetList.length - 1 && !signal.aborted) {
-            setBatchStats((prev) => ({
-              ...prev,
-              currentStatus: `Pacing delay (3.5s) to protect API rate limit...`,
-            }));
-            await new Promise((r) => setTimeout(r, 3500));
-          }
-        } catch (saveErr: any) {
-          errCount++;
-          console.warn(`[Batch AI] Firestore save error on ${q.id}:`, saveErr);
-          setBatchStats((prev) => ({
-            ...prev,
-            errors: errCount,
-            currentStatus: `⚠️ Firestore save error on #${i + 1}: ${saveErr?.message || "Save failed"}. Moving on...`,
-          }));
-          if (i < targetList.length - 1 && !signal.aborted) {
-            await new Promise((r) => setTimeout(r, 3500));
-          }
-        }
-      }
-
-      setBatchRunning(false);
-      const ambiguousSummary =
-        ambiguousSkipCount > 0
-          ? ` ${ambiguousSkipCount} question${ambiguousSkipCount === 1 ? "" : "s"} skipped: multiple matching locations.`
-          : "";
-      setBatchStats((prev) => ({
-        ...prev,
-        ambiguousSkipped: ambiguousSkipCount,
-        currentStatus: signal.aborted
-          ? `🛑 Batch cancelled.${ambiguousSummary}`
-          : `🎉 Batch complete!${ambiguousSummary}`,
-        isComplete: true,
-      }));
     }
 
     const hasAnyExistingAnswer = Boolean(solutionText?.trim() || currentAiSolution?.trim());
@@ -1221,12 +1080,12 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                     {isSingleGenerating ? (
                       <>
                         <span className="animate-spin text-sm">⏳</span>
-                        <span>Generating AI Solution...</span>
+                        <span>Generating Private Draft...</span>
                       </>
                     ) : (
                       <>
                         <span>⚡</span>
-                        <span>Generate AI Solution</span>
+                        <span>Generate Private AI Draft</span>
                       </>
                     )}
                   </button>
@@ -1235,16 +1094,78 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                     type="button"
                     onClick={handleClearSingleAi}
                     disabled={!currentAiSolution.trim() || isSingleGenerating}
-                    title="Clear the AI solution to re-enable generation"
+                    title="Clear the published AI solution to re-enable generation"
                     className="px-3 py-2 bg-gray-200 hover:bg-red-100 hover:text-red-700 dark:bg-gray-700 dark:hover:bg-red-900/40 dark:hover:text-red-300 text-gray-700 dark:text-gray-200 rounded-lg font-bold text-xs transition-all disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
                   >
-                    🗑️ Clear AI
+                    🗑️ Clear Published AI
                   </button>
                 </div>
 
+                {editingId && draftsByQuestionId.has(editingId) && (() => {
+                  const activeDraft = draftsByQuestionId.get(editingId)!;
+                  const editingQuestion = allQuestions.find((q) => q.id === editingId) || null;
+                  const stale = isDraftStaleForQuestion(activeDraft, editingQuestion);
+                  return (
+                    <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-2 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-amber-900 dark:text-amber-200">
+                          Private Draft Ready{activeDraft.isDiscrepancy ? " (Needs Review — Discrepancy)" : ""}
+                          {stale ? " • Question Edited" : ""}
+                        </span>
+                        {activeDraft.model && (
+                          <span className="font-mono text-[10px] text-amber-800 dark:text-amber-300">
+                            Model: {activeDraft.model}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-gray-700 dark:text-gray-300 line-clamp-3 whitespace-pre-wrap">
+                        {activeDraft.text}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handlePublishActiveDraft}
+                          disabled={stale || activeDraft.isDiscrepancy}
+                          title={stale || activeDraft.isDiscrepancy ? "Open Explanations to review this draft" : undefined}
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold disabled:opacity-40"
+                        >
+                          Publish Draft
+                        </button>
+                        {onSwitchToExplanations && (
+                          <button
+                            type="button"
+                            onClick={onSwitchToExplanations}
+                            className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold"
+                          >
+                            Review in Explanations
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleDiscardActiveDraft}
+                          className="px-2.5 py-1 rounded bg-gray-200 hover:bg-red-100 text-gray-800 hover:text-red-700 dark:bg-gray-700 dark:text-gray-200 font-bold"
+                        >
+                          Discard Draft
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {!editingId && unsavedDraftPreview && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-1 text-[11px]">
+                    <div className="font-bold text-amber-900 dark:text-amber-200">
+                      Unsaved Preview (not published to students)
+                    </div>
+                    <p className="text-gray-700 dark:text-gray-300 whitespace-pre-wrap max-h-32 overflow-y-auto">
+                      {unsavedDraftPreview.text}
+                    </p>
+                  </div>
+                )}
+
                 {hasAnyExistingAnswer && (
                   <p className="text-[10px] text-gray-500 dark:text-gray-400 italic">
-                    ℹ️ Answer exists ({solutionText.trim() ? "GM manual" : "AI stored"}). Erase it or click Clear AI to re-enable the Generate button.
+                    ℹ️ Published explanation exists ({solutionText.trim() ? "GM manual" : "AI published"}). Clear it to generate a new private draft.
                   </p>
                 )}
              </div>
@@ -1265,7 +1186,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           </div>
           
           <div className="flex gap-2 pt-2 border-t dark:border-gray-700">
-              <button onClick={saveQuestion} className="btn-primary flex-1 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-3 rounded-lg font-bold text-base">
+              <button disabled={isSingleGenerating} onClick={saveQuestion} className="btn-primary flex-1 bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 py-3 rounded-lg font-bold text-base">
                 {editingId ? "Update & Save" : "Create Question"}
               </button>
               {editingId && (
@@ -1709,6 +1630,23 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
                 <div className="text-lg font-black text-red-600">{batchStats.errors}</div>
               </div>
             </div>
+            {(batchStats.discrepancies > 0 || batchStats.alreadyHasDraft > 0 || batchStats.fatalErrorMessage) && (
+              <div className="text-[11px] space-y-1 text-gray-600 dark:text-gray-300">
+                {batchStats.alreadyHasDraft > 0 && (
+                  <div>{batchStats.alreadyHasDraft} skipped because a private draft already exists.</div>
+                )}
+                {batchStats.discrepancies > 0 && (
+                  <div className="text-amber-700 dark:text-amber-300 font-bold">
+                    {batchStats.discrepancies} discrepancy draft{batchStats.discrepancies === 1 ? "" : "s"} flagged for review in Explanations.
+                  </div>
+                )}
+                {batchStats.fatalErrorMessage && (
+                  <div className="text-red-700 dark:text-red-300 font-bold">
+                    Stopped early: {batchStats.fatalErrorMessage}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Actions */}
             <div className="flex justify-end gap-2 pt-2 border-t dark:border-gray-800">

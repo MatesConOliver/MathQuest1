@@ -6,8 +6,17 @@ import React, { useState, useEffect } from "react";
 import { User } from "firebase/auth";
 import { CombatEffect, CombatBuffs } from "../hooks/useBattle";
 import { SolutionModal } from "@/components/SolutionModal";
+import { ReportIssueModal } from "@/components/ReportIssueModal";
 import { getSpecialFightById } from "./specialFights/registry";
 import { GameIcon } from "@/components/GameIcon";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { db } from "@/lib/firebase";
+import {
+  EXPLANATION_REQUESTS_COLLECTION,
+  hasPublishedExplanation,
+  isValidQuestionIdForRequest,
+  submitExplanationRequest,
+} from "@/lib/explanations";
 import {
   getFactorPercentBonus,
   getHealPercentFraction,
@@ -393,6 +402,12 @@ export function BattleScreen(props: BattleScreenProps) {
 
   const [showAnswers, setShowAnswers] = useState(false);
   const [showSolutionModal, setShowSolutionModal] = useState(false);
+  const [showDirectReportModal, setShowDirectReportModal] = useState(false);
+  const [explanationRequestStates, setExplanationRequestStates] = useState<
+    Record<string, 'sending' | 'sent' | 'already' | 'error'>
+  >({});
+  const [sentNoticeQuestionId, setSentNoticeQuestionId] = useState<string | null>(null);
+  const explanationReqInFlightRef = React.useRef<Set<string>>(new Set());
   const currentQ = currentQuestion;
 
   // Special fight transition states:
@@ -433,7 +448,59 @@ export function BattleScreen(props: BattleScreenProps) {
   useEffect(() => {
     setShowAnswers(false);
     setShowSolutionModal(false);
+    setShowDirectReportModal(false);
+    setSentNoticeQuestionId(null);
   }, [currentQIndex]);
+
+  const handleRequestExplanation = async (questionId: string | undefined) => {
+    if (!user || !isValidQuestionIdForRequest(questionId)) {
+      if (questionId) {
+        setExplanationRequestStates((prev) => ({ ...prev, [questionId]: 'error' }));
+      }
+      return;
+    }
+    const cleanId = questionId.trim();
+    const existingState = explanationRequestStates[cleanId];
+    if (
+      existingState === 'sending' ||
+      existingState === 'sent' ||
+      existingState === 'already' ||
+      explanationReqInFlightRef.current.has(cleanId)
+    ) {
+      return;
+    }
+
+    explanationReqInFlightRef.current.add(cleanId);
+    setExplanationRequestStates((prev) => ({ ...prev, [cleanId]: 'sending' }));
+
+    try {
+      const outcome = await submitExplanationRequest({
+        uid: user.uid,
+        questionId: cleanId,
+        checkExists: async (requestId) => {
+          const snap = await getDoc(doc(db, EXPLANATION_REQUESTS_COLLECTION, requestId));
+          return snap.exists();
+        },
+        createDoc: async (requestId, payload) => {
+          await setDoc(doc(db, EXPLANATION_REQUESTS_COLLECTION, requestId), payload);
+        },
+        serverTimestamp: () => serverTimestamp(),
+      });
+
+      if (outcome.status === 'created') {
+        setExplanationRequestStates((prev) => ({ ...prev, [cleanId]: 'sent' }));
+        setSentNoticeQuestionId(cleanId);
+      } else if (outcome.status === 'already_requested') {
+        setExplanationRequestStates((prev) => ({ ...prev, [cleanId]: 'already' }));
+        setSentNoticeQuestionId(null);
+      } else {
+        setExplanationRequestStates((prev) => ({ ...prev, [cleanId]: 'error' }));
+        setSentNoticeQuestionId(null);
+      }
+    } finally {
+      explanationReqInFlightRef.current.delete(cleanId);
+    }
+  };
 
   if (!currentQ) {
     return (
@@ -765,16 +832,75 @@ export function BattleScreen(props: BattleScreenProps) {
               {/* MODE 3: POST-ANSWER REVIEW CONSOLE (ONLY WHEN QUESTION IS GENUINELY RESOLVED) */}
               {showReview && (
                 <div className="flex flex-col h-full overflow-hidden">
-                  {/* Outcome Header with Ask for Explanation Button */}
-                  <div className="shrink-0 flex justify-end items-center pb-2 border-b border-gray-800">
-                    {/* SINGLE EXPLANATION BUTTON */}
-                    <button
-                      onClick={() => setShowSolutionModal(true)}
-                      className="px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 hover:from-indigo-500 hover:to-purple-500 text-white font-black text-xs rounded-xl shadow-lg transition-transform hover:scale-105 active:scale-95 flex items-center gap-1.5 border border-indigo-400/40"
-                    >
-                      <GameIcon name="hint" fallback="💡" size="xs" />
-                      <span>Ask for Explanation</span>
-                    </button>
+                  {/* Outcome Header with View Explanation / Request Explanation Button */}
+                  <div className="shrink-0 flex flex-wrap justify-end items-center gap-2 pb-2 border-b border-gray-800">
+                    {hasPublishedExplanation(currentQ) ? (
+                      <button
+                        onClick={() => setShowSolutionModal(true)}
+                        className="px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 hover:from-indigo-500 hover:to-purple-500 text-white font-black text-xs rounded-xl shadow-lg transition-transform hover:scale-105 active:scale-95 flex items-center gap-1.5 border border-indigo-400/40"
+                      >
+                        <GameIcon name="hint" fallback="💡" size="xs" />
+                        <span>View Explanation</span>
+                      </button>
+                    ) : (
+                      <>
+                        {(() => {
+                          const qId = currentQ.id?.trim() || '';
+                          const canRequest = Boolean(user && isValidQuestionIdForRequest(qId));
+                          const reqState = qId ? explanationRequestStates[qId] : undefined;
+                          const isLocked =
+                            !canRequest ||
+                            reqState === 'sending' ||
+                            reqState === 'sent' ||
+                            reqState === 'already';
+
+                          const label =
+                            reqState === 'sending'
+                              ? 'Sending...'
+                              : reqState === 'sent'
+                                ? 'Explanation Requested ✓'
+                                : reqState === 'already'
+                                  ? 'Already Requested ✓'
+                                  : reqState === 'error'
+                                    ? 'Could not send request. Try again.'
+                                    : 'Request Explanation';
+
+                          return (
+                            <div className="flex items-center gap-2 flex-wrap justify-end">
+                              {sentNoticeQuestionId === qId && reqState === 'sent' && (
+                                <span className="text-[11px] text-emerald-300 font-semibold">
+                                  Your teacher has received your request.
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleRequestExplanation(qId)}
+                                disabled={isLocked}
+                                className={`px-3.5 py-1.5 text-white font-black text-xs rounded-xl shadow-lg transition-transform flex items-center gap-1.5 border ${
+                                  reqState === 'sent' || reqState === 'already'
+                                    ? 'bg-emerald-800/80 border-emerald-500/50 text-emerald-100 cursor-default'
+                                    : reqState === 'error'
+                                      ? 'bg-red-800 hover:bg-red-700 border-red-500/50 active:scale-95'
+                                      : 'bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 hover:from-indigo-500 hover:to-purple-500 border-indigo-400/40 hover:scale-105 active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed'
+                                }`}
+                              >
+                                <GameIcon name="hint" fallback="💡" size="xs" />
+                                <span>{label}</span>
+                              </button>
+                            </div>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={() => setShowDirectReportModal(true)}
+                          className="px-3 py-1.5 bg-amber-950/80 hover:bg-amber-900 text-amber-200 border border-amber-600/50 font-bold text-xs rounded-xl shadow transition-colors flex items-center gap-1.5"
+                          title="Report issue with question or answer"
+                        >
+                          <GameIcon name="bounty" fallback="🎁" size="xs" />
+                          <span>Report Issue</span>
+                        </button>
+                      </>
+                    )}
                   </div>
 
                   {/* Choices in Review State: Scrollable middle area */}
@@ -966,8 +1092,18 @@ export function BattleScreen(props: BattleScreenProps) {
           user={user || null}
           character={character}
           subArea={subArea}
-          locationOrder={locationOrder ?? subArea?.order ?? null}
           onClose={() => setShowSolutionModal(false)}
+        />
+      )}
+
+      {showDirectReportModal && (
+        <ReportIssueModal
+          user={user || null}
+          character={character}
+          question={currentQ}
+          selectedChoice={selectedChoice}
+          subArea={subArea}
+          onClose={() => setShowDirectReportModal(false)}
         />
       )}
 

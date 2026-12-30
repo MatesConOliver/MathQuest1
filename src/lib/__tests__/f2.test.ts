@@ -102,7 +102,8 @@ async function run() {
     assert.match(questionsSrc, /buildLocationTagIndex/);
     assert.match(questionsSrc, /resolveQuestionLocations/);
     assert.match(questionsSrc, /resolveEffectiveSingleAiScope/);
-    assert.match(questionsSrc, /resolveBatchAiLocationDecision/);
+    assert.match(questionsSrc, /runExplanationBatch/);
+    assert.match(readRepoFile('src/lib/explanations.ts'), /resolveBatchAiLocationDecision/);
   });
 
   // ============================================================================

@@ -12,6 +12,7 @@ import SubAreasPanel from "./panels/SubAreasPanel"; // Import the new panel
 import { EncountersPanel } from "./panels/EncountersPanel";
 import { StoriesPanel } from "./panels/StoriesPanel";
 import { ReportsPanel } from "./panels/ReportsPanel";
+import { ExplanationsPanel } from "./panels/ExplanationsPanel";
 import { LoadingTipsPanel } from "./panels/LoadingTipsPanel";
 import { SpecialFightsPanel } from "./panels/SpecialFightsPanel";
 import { AssetManagerPanel } from "./panels/AssetManagerPanel";
@@ -33,6 +34,7 @@ type ActiveTab =
   | "items"
   | "stories"
   | "reports"
+  | "explanations"
   | "loadingTips"
   | "specialFights"
   | "assets"
@@ -47,6 +49,7 @@ const VALID_TABS = new Set<ActiveTab>([
   "items",
   "stories",
   "reports",
+  "explanations",
   "loadingTips",
   "specialFights",
   "assets",
@@ -99,6 +102,7 @@ function GMDashboardContent() {
 
         <div className="flex flex-wrap gap-2 bg-gray-100 dark:bg-gray-800 p-1 rounded-xl transition-colors">
           <TabButton label="Reports 🚩" active={activeTab === "reports"} onClick={() => setActiveTab("reports")} />
+          <TabButton label="Explanations" active={activeTab === "explanations"} onClick={() => setActiveTab("explanations")} />
           <TabButton label="Questions" active={activeTab === "questions"} onClick={() => setActiveTab("questions")} />
           <TabButton label="Stories" active={activeTab === "stories"} onClick={() => setActiveTab("stories")} />
           <TabButton label="Item Factory" active={activeTab === "items"} onClick={() => setActiveTab("items")} />
@@ -116,10 +120,14 @@ function GMDashboardContent() {
 
       <div className="bg-gray-50 dark:bg-gray-800/50 p-1 rounded-2xl min-h-[600px] border dark:border-gray-700">
         {activeTab === "reports" && <ReportsPanel onSwitchToQuestions={handleSwitchToQuestions} />}
+        {activeTab === "explanations" && (
+          <ExplanationsPanel onSwitchToQuestions={handleSwitchToQuestions} />
+        )}
         {activeTab === "questions" && (
           <QuestionsPanel 
             initialQuestionId={selectedQuestionId} 
             onClearInitialQuestion={() => setSelectedQuestionId(null)} 
+            onSwitchToExplanations={() => setActiveTab("explanations")}
           />
         )}
         {activeTab === "locations" && <LocationsPanel />}
