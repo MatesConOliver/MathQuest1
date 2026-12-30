@@ -26,11 +26,12 @@ import { IB_MATH_AA_HL_SYLLABUS } from "@/lib/syllabus";
 import {
   buildLocationTagIndex,
   buildQuestionTagCounts,
+  type CurriculumScopeMode,
   formatSearchableLocations,
   normalizeTag,
   resolveBatchAiLocationDecision,
+  resolveEffectiveSingleAiScope,
   resolveQuestionLocations,
-  resolveSingleAiLocationOrder,
 } from "@/lib/gmDataIntegrity";
 
 // ==================================================================================
@@ -270,7 +271,8 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
     const [qSeconds, setQSeconds] = useState(30);
 
     // AI SOLUTION GENERATION STATE (SINGLE QUESTION)
-    const [singleLocOrder, setSingleLocOrder] = useState<number | null>(null);
+    const [singleScopeMode, setSingleScopeMode] = useState<CurriculumScopeMode>("auto");
+    const [manualLocOrder, setManualLocOrder] = useState<number | null>(null);
     const [isSingleGenerating, setIsSingleGenerating] = useState(false);
 
     // BATCH SELECTION & GENERATION STATE
@@ -481,8 +483,9 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       setSolutionUrl(q.solutionUrl || "");
       setSolutionText(q.solutionText || "");
       setCurrentAiSolution(q.aiSolution?.text || "");
-      const resolvedLoc = getQuestionLocation(q);
-      setSingleLocOrder(q.aiSolution?.locationOrder ?? resolvedLoc.locationOrder ?? null);
+      // Start in auto mode so editing tags recalculates scope without altering historical AI metadata
+      setSingleScopeMode("auto");
+      setManualLocOrder(null);
       const totalSecs = q.timeLimit || 30; 
       setQMinutes(Math.floor(totalSecs / 60));
       setQSeconds(totalSecs % 60);
@@ -496,7 +499,8 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       setQMinutes(0); setQSeconds(30);
       setTagsText(""); setOrder(""); setGroupId("");
       setSolutionUrl(""); setSolutionText(""); setCurrentAiSolution("");
-      setSingleLocOrder(null);
+      setSingleScopeMode("auto");
+      setManualLocOrder(null);
       setMsg("");
     }
 
@@ -566,9 +570,23 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
         updatedAt: serverTimestamp(),
       };
 
-      // Preserve existing AI solution metadata if user edited it
+      // Preserve existing AI solution metadata without overwriting historical locationOrder unless explicitly changed
       if (currentAiSolution.trim()) {
         const existingAi = allQuestions.find(q => q.id === editingId)?.aiSolution;
+        const currentTagsForScope = tagsArray;
+        const effectiveScope = resolveEffectiveSingleAiScope({
+          tags: currentTagsForScope,
+          locationsOrIndex: tagToLocationsMap,
+          scopeMode: singleScopeMode,
+          manualLocationOrder: manualLocOrder,
+        });
+        const preservedLocationOrder =
+          singleScopeMode === "manual"
+            ? manualLocOrder
+            : existingAi && Object.prototype.hasOwnProperty.call(existingAi, "locationOrder")
+              ? existingAi.locationOrder
+              : effectiveScope.locationOrder;
+
         docData.aiSolution = {
           ...(existingAi || {}),
           text: currentAiSolution.trim(),
@@ -577,7 +595,7 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
           discrepancyNote: existingAi?.discrepancyNote ?? "",
           generatedAt: existingAi?.generatedAt ?? Date.now(),
           model: existingAi?.model ?? "gemini-3.8-flash",
-          locationOrder: singleLocOrder,
+          locationOrder: preservedLocationOrder,
         };
       } else {
         docData.aiSolution = null;
@@ -625,10 +643,11 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
       }
 
       const currentTags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
-      const resolvedAiLoc = resolveSingleAiLocationOrder({
+      const resolvedAiLoc = resolveEffectiveSingleAiScope({
         tags: currentTags,
         locationsOrIndex: tagToLocationsMap,
-        explicitLocationOrder: singleLocOrder,
+        scopeMode: singleScopeMode,
+        manualLocationOrder: manualLocOrder,
       });
 
       if (!resolvedAiLoc.ok) {
@@ -1127,18 +1146,55 @@ export function QuestionsPanel({ initialQuestionId, onClearInitialQuestion }: Qu
 
                   <div className="flex items-center gap-1.5">
                     <span className="text-[10px] text-gray-500 dark:text-gray-400">Curriculum Scope:</span>
-                    <select
-                      value={singleLocOrder ?? ""}
-                      onChange={(e) => setSingleLocOrder(e.target.value ? Number(e.target.value) : null)}
-                      className="text-xs py-0.5 px-1.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 dark:text-gray-200"
-                    >
-                      <option value="">Universal (Topics 1–16)</option>
-                      {IB_MATH_AA_HL_SYLLABUS.map((t) => (
-                        <option key={t.number} value={t.number}>
-                          Loc {t.number}: {t.title.slice(0, 22)}... (1–{t.number})
-                        </option>
-                      ))}
-                    </select>
+                    {(() => {
+                      const curTags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
+                      const autoScope = resolveEffectiveSingleAiScope({
+                        tags: curTags,
+                        locationsOrIndex: tagToLocationsMap,
+                        scopeMode: "auto",
+                        manualLocationOrder: null,
+                      });
+                      const autoLabel =
+                        autoScope.source === "ambiguous"
+                          ? "Auto (Multiple — choose scope)"
+                          : autoScope.locationOrder !== null
+                            ? `Auto (Loc ${autoScope.locationOrder})`
+                            : "Auto (Universal)";
+                      const selectValue =
+                        singleScopeMode === "auto"
+                          ? ""
+                          : manualLocOrder === null
+                            ? "universal"
+                            : String(manualLocOrder);
+
+                      return (
+                        <select
+                          value={selectValue}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "") {
+                              setSingleScopeMode("auto");
+                              setManualLocOrder(null);
+                            } else if (val === "universal") {
+                              setSingleScopeMode("manual");
+                              setManualLocOrder(null);
+                            } else {
+                              setSingleScopeMode("manual");
+                              setManualLocOrder(Number(val));
+                            }
+                          }}
+                          className="text-xs py-0.5 px-1.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 dark:text-gray-200"
+                        >
+                          <option value="">{autoLabel}</option>
+                          <option value="universal">Universal (Topics 1–16)</option>
+                          {IB_MATH_AA_HL_SYLLABUS.map((t) => (
+                            <option key={t.number} value={t.number}>
+                              Loc {t.number}: {t.title.slice(0, 22)}... (1–{t.number})
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
                   </div>
                 </div>
 

@@ -5,6 +5,7 @@ import {
   collection,
   onSnapshot,
   doc,
+  getDoc,
   setDoc,
   deleteDoc,
   query,
@@ -15,9 +16,12 @@ import { Input } from '@/app/gm/components/Input';
 import {
   buildLocationTagIndex,
   buildQuestionTagCounts,
+  deepClone,
   formatLocationConflictMessage,
   getSharedTagConflicts,
   normalizeTag,
+  stripUndefinedDeep,
+  validateDocumentIdBeforeSave,
 } from '@/lib/gmDataIntegrity';
 
 export function LocationsPanel() {
@@ -88,8 +92,9 @@ export function LocationsPanel() {
 
     const selectLocationToEdit = (loc: GameLocation) => {
         setIsCreating(false);
+        const cloned = deepClone(loc);
         setEditingLocation({
-            ...JSON.parse(JSON.stringify(loc)),
+            ...cloned,
             assignedTags: loc.assignedTags ? [...loc.assignedTags] : []
         });
         setStoryFlagsInput(loc.unlockRequirements?.storyFlags?.join(', ') ?? '');
@@ -198,15 +203,31 @@ export function LocationsPanel() {
 
     const handleSave = async () => {
         if (isSaving) return;
-        if (!editingLocation || !editingLocation.id?.trim() || !editingLocation.name?.trim()) {
+        const trimmedId = (editingLocation?.id ?? '').trim();
+        if (!editingLocation || !trimmedId || !editingLocation.name?.trim()) {
             setMsg("❌ Location ID and Name are required.");
             return;
         }
 
         setIsSaving(true);
         try {
-            const locToSave: Partial<GameLocation> = JSON.parse(JSON.stringify(editingLocation));
-            locToSave.id = editingLocation.id.trim();
+            const idCheck = await validateDocumentIdBeforeSave({
+                rawId: trimmedId,
+                isEditingSameId: !isCreating,
+                knownIds: locs.map((l) => l.id),
+                checkRemoteExists: async (candidateId) => {
+                    const snap = await getDoc(doc(db, 'locations', candidateId));
+                    return snap.exists();
+                },
+            });
+
+            if (!idCheck.ok) {
+                setMsg(`❌ ${idCheck.message}`);
+                return;
+            }
+
+            const locToSave: Partial<GameLocation> = deepClone(editingLocation);
+            locToSave.id = idCheck.id;
 
             const flags = storyFlagsInput.split(',').map((s: string) => s.trim()).filter(Boolean);
             if (flags.length > 0) {
@@ -230,7 +251,7 @@ export function LocationsPanel() {
             locToSave.assignedTags = (locToSave.assignedTags || []).map(t => t.trim()).filter(Boolean);
 
             const { id, ...data } = locToSave;
-            await setDoc(doc(db, 'locations', id!), data);
+            await setDoc(doc(db, 'locations', id!), stripUndefinedDeep(data));
 
             setMsg(isCreating ? "✅ Created New Location" : "✅ Updated Location");
             startNewLocation();

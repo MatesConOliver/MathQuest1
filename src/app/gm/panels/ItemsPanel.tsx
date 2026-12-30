@@ -5,6 +5,7 @@ import { db } from "@/lib/firebase";
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   setDoc,
   deleteDoc
@@ -21,7 +22,11 @@ import {
   getCategoryIcon,
   getSlotLabel
 } from "@/lib/itemSorting";
-import { buildItemSavePayload, deepClone } from "@/lib/gmDataIntegrity";
+import {
+  buildItemSavePayload,
+  deepClone,
+  validateDocumentIdBeforeSave,
+} from "@/lib/gmDataIntegrity";
 
 const ITEM_TABS = [
   { id: "potion", label: "Potions", icon: "🧪" },
@@ -157,13 +162,30 @@ export function ItemsPanel() {
       const trimmedId = id.trim();
       if (!trimmedId || !name.trim()) { setMsg("❌ ID & Name required"); return; }
 
+      const isEditingSameId = Boolean(editingOriginalItem && editingOriginalItem.id === trimmedId);
+
       setIsSaving(true);
       try {
+        const idCheck = await validateDocumentIdBeforeSave({
+          rawId: trimmedId,
+          isEditingSameId,
+          knownIds: items.map((item) => item.id),
+          checkRemoteExists: async (candidateId) => {
+            const snap = await getDoc(doc(db, "items", candidateId));
+            return snap.exists();
+          },
+        });
+
+        if (!idCheck.ok) {
+          setMsg(`❌ ${idCheck.message}`);
+          return;
+        }
+
         const payload = buildItemSavePayload({
           originalItem: editingOriginalItem,
           inShopTouched,
           form: {
-            id: trimmedId,
+            id: idCheck.id,
             name,
             description: desc,
             price,
@@ -188,10 +210,15 @@ export function ItemsPanel() {
           },
         });
 
-        await setDoc(doc(db, "items", trimmedId), payload);
+        await setDoc(doc(db, "items", idCheck.id), payload);
         setEditingOriginalItem(deepClone(payload) as GameItem & Record<string, unknown>);
+        setId(idCheck.id);
         setInShopTouched(false);
-        setMsg(`✅ Saved Item: ${name} (Order: ${payload.order})`);
+        setMsg(
+          isEditingSameId
+            ? `✅ Updated Item: ${name} (Order: ${payload.order})`
+            : `✅ Saved Item: ${name} (Order: ${payload.order})`
+        );
         loadItems();
       } catch (e: any) {
         setMsg("❌ Error: " + e.message);
@@ -210,7 +237,7 @@ export function ItemsPanel() {
       } catch (e: any) { setMsg("Error: " + e.message); }
     }
   
-    const isEditing = id && items.some(i => i.id === id);
+    const isEditing = Boolean(editingOriginalItem && id.trim() === editingOriginalItem.id);
   
     return (
       <div className="space-y-6">

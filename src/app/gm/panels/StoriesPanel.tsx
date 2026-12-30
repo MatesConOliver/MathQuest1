@@ -5,6 +5,7 @@ import { db } from '@/lib/firebase';
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   setDoc,
   deleteDoc,
@@ -17,6 +18,7 @@ import {
   cloneStoryEvent,
   deepClone,
   generateUniqueSceneId,
+  validateDocumentIdBeforeSave,
   validateStoryDraft,
 } from '@/lib/gmDataIntegrity';
 
@@ -237,25 +239,42 @@ export function StoriesPanel() {
     setIsSaving(true);
     setMsg('Saving...');
 
-    const cleanData = buildStorySavePayload({
-      originalStory: editingOriginalStory,
-      draft: {
-        id: trimmedId,
-        title,
-        triggerType,
-        triggerCondition,
-        oneTime,
-        scenes,
-        rewardXp,
-        rewardGold,
-        unlockMapId,
-        unlockEncounterId,
-        storyFlag,
-      },
-    });
+    const isEditingSameId = Boolean(editingId && trimmedId === editingId);
 
     try {
-      await setDoc(doc(db, 'stories', trimmedId), cleanData);
+      const idCheck = await validateDocumentIdBeforeSave({
+        rawId: trimmedId,
+        isEditingSameId,
+        knownIds: stories.map((s) => s.id),
+        checkRemoteExists: async (candidateId) => {
+          const snap = await getDoc(doc(db, 'stories', candidateId));
+          return snap.exists();
+        },
+      });
+
+      if (!idCheck.ok) {
+        setMsg(`❌ ${idCheck.message}`);
+        return;
+      }
+
+      const cleanData = buildStorySavePayload({
+        originalStory: editingOriginalStory,
+        draft: {
+          id: idCheck.id,
+          title,
+          triggerType,
+          triggerCondition,
+          oneTime,
+          scenes,
+          rewardXp,
+          rewardGold,
+          unlockMapId,
+          unlockEncounterId,
+          storyFlag,
+        },
+      });
+
+      await setDoc(doc(db, 'stories', idCheck.id), cleanData);
       setMsg('✅ Story Saved!');
       if (!editingId) {
         resetForm();

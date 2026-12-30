@@ -15,34 +15,126 @@ export { normalizeTag };
 // SHARED DEEP CLONE & SANITIZATION HELPERS
 // ============================================================================
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively clones arrays, plain objects, and Dates while preserving
+ * non-plain class instances (e.g., Firestore Timestamp, GeoPoint,
+ * DocumentReference, FieldValue) intact with their original prototype.
+ */
 export function deepClone<T>(value: T): T {
   if (value === undefined || value === null || typeof value !== 'object') {
     return value;
   }
-  if (typeof structuredClone === 'function') {
-    try {
-      return structuredClone(value);
-    } catch {
-      // Fallback below for values with non-cloneable internals
-    }
+  if (Array.isArray(value)) {
+    return value.map((item) => deepClone(item)) as unknown as T;
   }
-  return JSON.parse(JSON.stringify(value)) as T;
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as unknown as T;
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = deepClone(v);
+  }
+  return out as T;
 }
 
+/**
+ * Strips `undefined` properties recursively from plain objects and recurses
+ * through arrays, leaving Dates and non-plain instances (Firestore native
+ * types such as Timestamp, GeoPoint, DocumentReference) untouched.
+ */
 export function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
   }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefinedDeep(v);
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) {
+      out[k] = stripUndefinedDeep(v);
+    }
+  }
+  return out as T;
+}
+
+// ============================================================================
+// F2-R1: DOCUMENT ID OVERWRITE PROTECTION
+// ============================================================================
+
+export const DUPLICATE_ID_ERROR_MSG = 'This ID already exists. Choose another ID.';
+export const ID_CHECK_READ_ERROR_MSG =
+  'Could not verify whether this ID already exists. Please try again.';
+
+export type DocumentIdCheckResult =
+  | { ok: true; id: string }
+  | { ok: false; reason: 'empty' | 'duplicate' | 'read_error'; message: string };
+
+/**
+ * Checks whether a trimmed document ID is safe to save.
+ * Skips the existence check only when editing the exact same document ID.
+ * When creating a new document or saving a copy under a different ID, checks
+ * both loaded IDs and the remote existence callback before allowing `setDoc`.
+ */
+export async function validateDocumentIdBeforeSave(params: {
+  rawId: string;
+  isEditingSameId: boolean;
+  knownIds?: Iterable<string>;
+  checkRemoteExists: (trimmedId: string) => Promise<boolean>;
+}): Promise<DocumentIdCheckResult> {
+  const trimmedId = params.rawId.trim();
+  if (!trimmedId) {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: 'ID is required.',
+    };
+  }
+
+  if (params.isEditingSameId) {
+    return { ok: true, id: trimmedId };
+  }
+
+  if (params.knownIds) {
+    for (const existingId of params.knownIds) {
+      if (existingId === trimmedId) {
+        return {
+          ok: false,
+          reason: 'duplicate',
+          message: DUPLICATE_ID_ERROR_MSG,
+        };
       }
     }
-    return out as T;
   }
-  return value;
+
+  try {
+    const exists = await params.checkRemoteExists(trimmedId);
+    if (exists) {
+      return {
+        ok: false,
+        reason: 'duplicate',
+        message: DUPLICATE_ID_ERROR_MSG,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: 'read_error',
+      message: ID_CHECK_READ_ERROR_MSG,
+    };
+  }
+
+  return { ok: true, id: trimmedId };
 }
 
 // ============================================================================
@@ -331,6 +423,73 @@ export function resolveSingleAiLocationOrder(params: {
   return { ok: true, locationOrder: null, source: 'universal' };
 }
 
+export type CurriculumScopeMode = 'auto' | 'manual';
+
+export interface EffectiveSingleAiScope {
+  ok: boolean;
+  locationOrder: number | null;
+  source:
+    | 'explicit_unit'
+    | 'explicit_universal'
+    | 'auto_detected'
+    | 'auto_universal'
+    | 'ambiguous';
+  matchedLocations: LocationTagEntry[];
+  message?: string;
+}
+
+/**
+ * Resolves single-question AI curriculum scope while distinguishing automatic
+ * tag-based detection from an explicit GM selection (including explicit Universal).
+ */
+export function resolveEffectiveSingleAiScope(params: {
+  tags: string[] | undefined;
+  locationsOrIndex:
+    | Array<Pick<GameLocation, 'id' | 'name' | 'order' | 'assignedTags'>>
+    | Map<string, LocationTagEntry[]>;
+  scopeMode: CurriculumScopeMode;
+  manualLocationOrder: number | null;
+}): EffectiveSingleAiScope {
+  const { tags, locationsOrIndex, scopeMode, manualLocationOrder } = params;
+
+  if (scopeMode === 'manual') {
+    return {
+      ok: true,
+      locationOrder: manualLocationOrder,
+      source: manualLocationOrder === null ? 'explicit_universal' : 'explicit_unit',
+      matchedLocations: [],
+    };
+  }
+
+  const resolved = resolveQuestionLocations(tags, locationsOrIndex);
+  if (resolved.isAmbiguous) {
+    const names = resolved.matchedLocations.map((l) => `Loc ${l.order} (${l.name})`).join(', ');
+    return {
+      ok: false,
+      locationOrder: null,
+      source: 'ambiguous',
+      matchedLocations: resolved.matchedLocations,
+      message: `Multiple matching locations (${names}). Select a Curriculum Scope before generating.`,
+    };
+  }
+
+  if (resolved.locationOrder !== null) {
+    return {
+      ok: true,
+      locationOrder: resolved.locationOrder,
+      source: 'auto_detected',
+      matchedLocations: resolved.matchedLocations,
+    };
+  }
+
+  return {
+    ok: true,
+    locationOrder: null,
+    source: 'auto_universal',
+    matchedLocations: [],
+  };
+}
+
 export type BatchAiLocationDecision =
   | { action: 'generate'; locationOrder: number | null; note: string }
   | { action: 'skip'; reason: 'ambiguous'; matchedLocations: LocationTagEntry[]; note: string };
@@ -430,9 +589,6 @@ function parseOptionalNumber(raw: number | string | ''): number | undefined {
   return Number.isFinite(num) ? num : undefined;
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
-}
 
 /**
  * Builds a complete Firestore item document preserving unrelated unknown fields

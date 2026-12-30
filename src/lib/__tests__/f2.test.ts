@@ -101,7 +101,7 @@ async function run() {
     assert.match(questionsSrc, /buildQuestionTagCounts/);
     assert.match(questionsSrc, /buildLocationTagIndex/);
     assert.match(questionsSrc, /resolveQuestionLocations/);
-    assert.match(questionsSrc, /resolveSingleAiLocationOrder/);
+    assert.match(questionsSrc, /resolveEffectiveSingleAiScope/);
     assert.match(questionsSrc, /resolveBatchAiLocationDecision/);
   });
 
