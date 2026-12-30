@@ -156,6 +156,22 @@ function getEmbeddableVideoUrl(url: string): string | null {
   }
 }
 
+function ChoiceImage({ src, alt }: { src: string; alt: string }) {
+  return <img src={src} alt={alt} className="max-h-20 sm:max-h-24 max-w-full object-contain pointer-events-none" />;
+}
+
+function renderCorrectChoice(question: QuestionDoc) {
+  const idx = question.correctIndex;
+  const image = getChoiceImage(question, idx);
+  if (!image) return renderChoiceContent(question, idx);
+  return (
+    <>
+      <span className="rounded bg-white p-1"><ChoiceImage src={image} alt="Correct answer" /></span>
+      {getChoiceTextOnly(question, idx)}
+    </>
+  );
+}
+
 // PROP TYPES
 interface BattleScreenProps {
   character: Character | null;
@@ -164,6 +180,7 @@ interface BattleScreenProps {
   totalWaves?: number;
   nextFoeName?: string;
   currentQuestion: QuestionDoc | null;
+  answerOrder: readonly number[];
   currentQIndex: number;
   totalQuestions: number;
   playerHp: number;
@@ -382,7 +399,7 @@ function StatusPlate({
 // MAIN BATTLE SCREEN COMPONENT
 export function BattleScreen(props: BattleScreenProps) {
   const {
-    character, foe, waveIndex = 0, totalWaves = 1, nextFoeName, currentQuestion, currentQIndex, totalQuestions, playerHp, playerMaxHp, foeHp, msg, timeLeft, totalTime,
+    character, foe, waveIndex = 0, totalWaves = 1, nextFoeName, currentQuestion, answerOrder, currentQIndex, totalQuestions, playerHp, playerMaxHp, foeHp, msg, timeLeft, totalTime,
     isPaused, isEscaping, isQuestionResolved, isResolvingBattle = false, resolvingOutcome = null, selectedChoice, gameItems, inventory, showInventory, setShowInventory, showEscapeConfirm,
     setShowEscapeConfirm, activeEscapeConfirm = null, cancelEscapeConfirm, showSubquestionMenu, abandonGroupTurnCost, handleAnswer, nextQuestion, continueSubquestion, abandonGroup,
     skipQuestion, executeEscape, usePotion, subArea, locationOrder, locationName, combatEffect, user,
@@ -762,7 +779,7 @@ export function BattleScreen(props: BattleScreenProps) {
                 </div>
               )}
 
-              {/* MODE 2: MULTIPLE CHOICE OPTIONS (A, B, C, D) - CRISP, FRAMED IMAGES & READABLE MATH */}
+              {/* Shuffle once per question. Original letters appear only after grading. */}
               {showAnswers && !isPaused && !isEscapeInProgress && !showReview && (
                 <div className="flex flex-col h-full overflow-hidden">
                   <div className="shrink-0 flex justify-start items-center mb-1.5 pb-1 border-b border-gray-800">
@@ -776,8 +793,7 @@ export function BattleScreen(props: BattleScreenProps) {
 
                   <div className="flex-1 min-h-0 overflow-y-auto pr-1 custom-scrollbar">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {(currentQ.choicesContent || currentQ.choices || []).map((_: any, idx: number) => {
-                        const optionLetter = String.fromCharCode(65 + idx); // A, B, C, D
+                      {answerOrder.map((idx, position) => {
                         const choiceImgUrl = getChoiceImage(currentQ, idx);
                         const choiceText = getChoiceTextOnly(currentQ, idx);
 
@@ -789,15 +805,8 @@ export function BattleScreen(props: BattleScreenProps) {
                               disabled={isActionBlocked}
                               className="relative flex flex-col items-center justify-center p-2 rounded-xl bg-gray-800/90 border border-white/20 hover:border-yellow-400 hover:ring-2 hover:ring-yellow-400/40 disabled:opacity-50 disabled:cursor-not-allowed shadow-md transition-all active:scale-95 group overflow-hidden min-h-[110px] max-h-[135px]"
                             >
-                              <span className="absolute top-2 left-2 w-6 h-6 rounded-md bg-black/90 text-yellow-300 font-black text-xs flex items-center justify-center border border-white/20 z-10 shadow">
-                                {optionLetter}
-                              </span>
                               <div className="w-full flex-1 flex items-center justify-center p-1 bg-white rounded-lg overflow-hidden shadow-inner my-auto">
-                                <img
-                                  src={choiceImgUrl}
-                                  alt={`Option ${optionLetter}`}
-                                  className="max-h-20 sm:max-h-24 max-w-full object-contain pointer-events-none"
-                                />
+                                <ChoiceImage src={choiceImgUrl} alt={`Choice ${position + 1}`} />
                               </div>
                               {choiceText && (
                                 <div className="text-[11px] font-semibold text-gray-200 mt-1 truncate max-w-full">
@@ -815,9 +824,6 @@ export function BattleScreen(props: BattleScreenProps) {
                             disabled={isActionBlocked}
                             className="bg-gray-800/95 hover:bg-yellow-400 disabled:opacity-50 disabled:cursor-not-allowed text-white hover:text-gray-950 font-bold p-3 rounded-xl border border-white/20 hover:border-yellow-200 shadow-md transition-all hover:scale-[1.01] active:scale-95 text-xs sm:text-sm flex items-center gap-3 text-left justify-start group min-h-[56px]"
                           >
-                            <span className="w-7 h-7 rounded-lg bg-black/80 text-yellow-400 group-hover:bg-black group-hover:text-yellow-300 font-black text-xs flex items-center justify-center shrink-0 border border-white/20">
-                              {optionLetter}
-                            </span>
                             <div className="flex-1 font-semibold overflow-x-auto py-0.5 break-words leading-snug">
                               {renderChoiceContent(currentQ, idx)}
                             </div>
@@ -906,7 +912,7 @@ export function BattleScreen(props: BattleScreenProps) {
                   {/* Choices in Review State: Scrollable middle area */}
                   <div className="flex-1 min-h-0 overflow-y-auto pr-1 custom-scrollbar my-2">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {(currentQ.choicesContent || currentQ.choices || []).map((_: any, idx: number) => {
+                      {answerOrder.map((idx) => {
                         const optionLetter = String.fromCharCode(65 + idx);
                         const isCorrectOption = idx === currentQ.correctIndex;
                         const isSelectedOption = idx === selectedChoice;
@@ -939,11 +945,7 @@ export function BattleScreen(props: BattleScreenProps) {
                                 </span>
                               )}
                               <div className="w-full flex-1 flex items-center justify-center p-1 bg-white rounded-lg overflow-hidden shadow-inner my-auto">
-                                <img
-                                  src={choiceImgUrl}
-                                  alt={`Option ${optionLetter}`}
-                                  className="max-h-20 sm:max-h-24 max-w-full object-contain pointer-events-none"
-                                />
+                                <ChoiceImage src={choiceImgUrl} alt={`Option ${optionLetter}`} />
                               </div>
                               {choiceText && (
                                 <div className="text-[11px] font-semibold text-gray-200 mt-1 truncate max-w-full">
@@ -1088,6 +1090,7 @@ export function BattleScreen(props: BattleScreenProps) {
       {showSolutionModal && (
         <SolutionModal
           question={currentQ}
+          correctChoice={renderCorrectChoice(currentQ)}
           selectedChoice={selectedChoice}
           user={user || null}
           character={character}

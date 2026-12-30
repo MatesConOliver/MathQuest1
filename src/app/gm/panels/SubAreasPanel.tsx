@@ -6,7 +6,8 @@ import { GameLocation, SubArea, CharacterSkills, SubAreaNodeType, FlagLogic, Fla
 import { Input } from '@/app/gm/components/Input';
 import { TabButton } from '@/app/gm/components/TabButton';
 import { buildMapPath } from '@/lib/mapPath';
-import { formatFlagLogic, parseFlagExpression } from '@/lib/flagLogic';
+import { readSubAreaLogic, serializeSubAreaLogic } from '@/lib/subAreaFlags';
+import { formatFlagLogic, normalizeFlag, parseFlagExpression, expressionFlags } from '@/lib/flagLogic';
 
 export default function SubAreasPanel() {
   const [locations, setLocations] = useState<GameLocation[]>([]);
@@ -18,10 +19,11 @@ export default function SubAreasPanel() {
 
   // Boolean Flag Logic State
   const [flagLogicState, setFlagLogicState] = useState<FlagLogic>({
-    rootOperator: 'AND',
+    rootOp: 'AND',
     groups: [],
   });
   const [flagExpressionInput, setFlagExpressionInput] = useState('');
+  const [invalidExpression, setInvalidExpression] = useState(false);
   const [newFlagInputs, setNewFlagInputs] = useState<Record<string, string>>({});
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -83,32 +85,23 @@ export default function SubAreasPanel() {
     setIsCreating(false);
     setEditingSubArea(JSON.parse(JSON.stringify(sa)));
 
-    const existingLogic = sa.unlockRequirements?.flagLogic;
-    const existingExpr = sa.unlockRequirements?.flagExpression;
-    const existingFlags = sa.unlockRequirements?.storyFlags || [];
-
-    if (existingLogic && Array.isArray(existingLogic.groups) && existingLogic.groups.length > 0) {
-      setFlagLogicState(existingLogic);
-      setFlagExpressionInput(existingExpr || formatFlagLogic(existingLogic));
-    } else if (existingExpr && existingExpr.trim()) {
-      const parsed = parseFlagExpression(existingExpr);
-      setFlagLogicState(parsed);
-      setFlagExpressionInput(existingExpr);
-    } else if (existingFlags.length > 0) {
-      const defaultLogic: FlagLogic = {
-        rootOperator: 'AND',
-        groups: [{ id: 'g1', operator: 'AND', flags: [...existingFlags] }],
-      };
-      setFlagLogicState(defaultLogic);
-      setFlagExpressionInput(existingFlags.join(' AND '));
-    } else {
-      setFlagLogicState({ rootOperator: 'AND', groups: [] });
-      setFlagExpressionInput('');
+    setNewFlagInputs({});
+    try {
+      const logic = readSubAreaLogic(sa);
+      setFlagLogicState(logic);
+      setFlagExpressionInput(formatFlagLogic(logic));
+      setInvalidExpression(false);
+    } catch {
+      setFlagLogicState({ rootOp: 'AND', groups: [] });
+      setFlagExpressionInput(sa.unlockRequirements?.flagLogic?.expressionText || sa.unlockRequirements?.flagExpression || '');
+      setInvalidExpression(true);
     }
   };
 
   const startNewSubArea = () => {
     setIsCreating(true);
+    setInvalidExpression(false);
+    setNewFlagInputs({});
     setEditingSubArea({
       id: '',
       name: '',
@@ -121,7 +114,7 @@ export default function SubAreasPanel() {
       previousSubAreaIds: [],
       unlockRequirements: { skills: {} }
     });
-    setFlagLogicState({ rootOperator: 'AND', groups: [] });
+    setFlagLogicState({ rootOp: 'AND', groups: [] });
     setFlagExpressionInput('');
   };
 
@@ -142,7 +135,7 @@ export default function SubAreasPanel() {
   const handleAddFlagGroup = () => {
     const newGroup: FlagLogicGroup = {
       id: `group_${Date.now()}`,
-      operator: 'OR',
+      op: 'OR',
       flags: [],
     };
     const nextLogic: FlagLogic = {
@@ -165,20 +158,24 @@ export default function SubAreasPanel() {
   const handleGroupOperatorChange = (groupId: string, op: 'AND' | 'OR') => {
     const nextLogic: FlagLogic = {
       ...flagLogicState,
-      groups: flagLogicState.groups.map(g => g.id === groupId ? { ...g, operator: op } : g),
+      groups: flagLogicState.groups.map(g => g.id === groupId ? { ...g, op } : g),
     };
     setFlagLogicState(nextLogic);
     setFlagExpressionInput(formatFlagLogic(nextLogic));
   };
 
   const handleAddFlagToGroup = (groupId: string) => {
-    const flagVal = (newFlagInputs[groupId] || '').trim().toUpperCase();
+    const flagVal = (newFlagInputs[groupId] || '').trim();
     if (!flagVal) return;
+    if (expressionFlags(flagVal)[0] !== flagVal) {
+      alert('Enter one code here. Use the expression field for AND or OR.');
+      return;
+    }
     const nextLogic: FlagLogic = {
       ...flagLogicState,
       groups: flagLogicState.groups.map(g => {
         if (g.id !== groupId) return g;
-        if (g.flags.includes(flagVal)) return g;
+        if (g.flags.some(f => normalizeFlag(f) === normalizeFlag(flagVal))) return g;
         return { ...g, flags: [...g.flags, flagVal] };
       }),
     };
@@ -202,21 +199,22 @@ export default function SubAreasPanel() {
   const handleRootOperatorChange = (op: 'AND' | 'OR') => {
     const nextLogic: FlagLogic = {
       ...flagLogicState,
-      rootOperator: op,
+      rootOp: op,
     };
     setFlagLogicState(nextLogic);
     setFlagExpressionInput(formatFlagLogic(nextLogic));
   };
 
-  const handleExpressionInputBlur = () => {
-    if (!flagExpressionInput.trim()) {
-      setFlagLogicState({ rootOperator: 'AND', groups: [] });
-      return;
+  const handleExpressionChange = (input: string) => {
+    setFlagExpressionInput(input);
+    try {
+      setFlagLogicState(parseFlagExpression(input));
+      setInvalidExpression(false);
+    } catch {
+      setInvalidExpression(true);
     }
-    const parsed = parseFlagExpression(flagExpressionInput);
-    setFlagLogicState(parsed);
   };
-  
+
   const handleSkillChange = (skill: keyof CharacterSkills, value: string) => {
       if (!editingSubArea) return;
       const level = Number(value);
@@ -245,27 +243,15 @@ export default function SubAreasPanel() {
 
     const subAreaToSave: Partial<SubArea> = JSON.parse(JSON.stringify(editingSubArea));
 
-    // Resolve Boolean Flag Logic
-    let finalLogic = flagLogicState;
-    if (flagExpressionInput.trim()) {
-      try {
-        finalLogic = parseFlagExpression(flagExpressionInput.trim());
-      } catch {
-        finalLogic = flagLogicState;
-      }
+    if (invalidExpression) {
+      alert('Check the code expression before saving.');
+      return;
     }
-
-    const allDistinctFlags = Array.from(
-      new Set(finalLogic.groups.flatMap(g => g.flags.map(f => f.trim().toUpperCase())).filter(Boolean))
-    );
-
-    if (finalLogic.groups.length > 0 && allDistinctFlags.length > 0) {
-      const expr = formatFlagLogic(finalLogic);
+    const requirements = serializeSubAreaLogic(flagLogicState, flagExpressionInput);
+    if (requirements.storyFlags.length) {
       subAreaToSave.unlockRequirements = {
         ...(subAreaToSave.unlockRequirements || {}),
-        flagLogic: finalLogic,
-        flagExpression: expr,
-        storyFlags: allDistinctFlags, // Backward compatibility
+        ...requirements,
       };
     } else if (subAreaToSave.unlockRequirements) {
       delete subAreaToSave.unlockRequirements.flagLogic;
@@ -981,9 +967,10 @@ export default function SubAreasPanel() {
                               <span className="text-[10px] font-bold text-gray-500 dark:text-gray-400 px-1 uppercase">Root:</span>
                               <button
                                 type="button"
+                                disabled={invalidExpression}
                                 onClick={() => handleRootOperatorChange('AND')}
                                 className={`px-2 py-0.5 rounded text-xs font-bold transition-all ${
-                                  flagLogicState.rootOperator === 'AND'
+                                  flagLogicState.rootOp === 'AND'
                                     ? 'bg-blue-600 text-white shadow-xs'
                                     : 'text-gray-600 dark:text-gray-400 hover:text-white'
                                 }`}
@@ -992,9 +979,10 @@ export default function SubAreasPanel() {
                               </button>
                               <button
                                 type="button"
+                                disabled={invalidExpression}
                                 onClick={() => handleRootOperatorChange('OR')}
                                 className={`px-2 py-0.5 rounded text-xs font-bold transition-all ${
-                                  flagLogicState.rootOperator === 'OR'
+                                  flagLogicState.rootOp === 'OR'
                                     ? 'bg-purple-600 text-white shadow-xs'
                                     : 'text-gray-600 dark:text-gray-400 hover:text-white'
                                 }`}
@@ -1020,15 +1008,20 @@ export default function SubAreasPanel() {
                             <input
                               type="text"
                               value={flagExpressionInput}
-                              onChange={(e) => setFlagExpressionInput(e.target.value)}
-                              onBlur={handleExpressionInputBlur}
+                              onChange={(e) => handleExpressionChange(e.target.value)}
+                              aria-invalid={invalidExpression}
                               placeholder="e.g. (FOUND_KEY OR TALKED_TO_ELDER) AND DEFEATED_GOBLIN"
                               className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                             />
                           </div>
 
+                          {invalidExpression && (
+                            <p role="alert" className="text-sm text-red-500">
+                              Check the codes, operators and parentheses. Use one level of groups, e.g. (a OR b) AND c.
+                            </p>
+                          )}
                           {/* Groups List */}
-                          <div className="space-y-2.5 pt-1">
+                          <fieldset disabled={invalidExpression} className="space-y-2.5 pt-1 min-w-0">
                             {flagLogicState.groups.map((group, gIdx) => (
                               <div
                                 key={group.id || gIdx}
@@ -1042,7 +1035,7 @@ export default function SubAreasPanel() {
                                         type="button"
                                         onClick={() => handleGroupOperatorChange(group.id!, 'OR')}
                                         className={`px-1.5 py-0.5 rounded font-bold ${
-                                          group.operator === 'OR' ? 'bg-purple-600 text-white' : 'text-gray-400'
+                                          group.op === 'OR' ? 'bg-purple-600 text-white' : 'text-gray-400'
                                         }`}
                                       >
                                         OR
@@ -1051,14 +1044,14 @@ export default function SubAreasPanel() {
                                         type="button"
                                         onClick={() => handleGroupOperatorChange(group.id!, 'AND')}
                                         className={`px-1.5 py-0.5 rounded font-bold ${
-                                          group.operator === 'AND' ? 'bg-blue-600 text-white' : 'text-gray-400'
+                                          group.op === 'AND' ? 'bg-blue-600 text-white' : 'text-gray-400'
                                         }`}
                                       >
                                         AND
                                       </button>
                                     </div>
                                     <span className="text-[10px] text-gray-400">
-                                      ({group.operator === 'OR' ? 'Requires ANY of these' : 'Requires ALL of these'})
+                                      ({group.op === 'OR' ? 'Requires ANY of these' : 'Requires ALL of these'})
                                     </span>
                                   </div>
 
@@ -1118,10 +1111,11 @@ export default function SubAreasPanel() {
                                 </div>
                               </div>
                             ))}
-                          </div>
+                          </fieldset>
 
                           <button
                             type="button"
+                            disabled={invalidExpression}
                             onClick={handleAddFlagGroup}
                             className="w-full py-2 border-2 border-dashed border-gray-300 dark:border-gray-600 hover:border-amber-400 dark:hover:border-amber-400 rounded-lg text-xs font-bold text-gray-600 dark:text-gray-300 hover:text-amber-500 transition-colors flex items-center justify-center gap-1.5"
                           >

@@ -13,14 +13,14 @@ export function normalizeFlag(f: string): string {
  */
 export function formatFlagLogic(logic: FlagLogic): string {
   if (!logic.groups || logic.groups.length === 0) return '';
-  const rootOperator = logic.rootOp || (logic as any).rootOperator || 'AND';
+  const rootOperator = logic.rootOp || logic.rootOperator || 'AND';
 
   const groupStrings = logic.groups
     .map((grp) => {
       const flags = grp.flags.filter((f) => f && f.trim() !== '');
       if (flags.length === 0) return '';
       if (flags.length === 1) return flags[0].trim();
-      const groupOp = grp.op || (grp as any).operator || 'AND';
+      const groupOp = grp.op || grp.operator || 'AND';
       return `(${flags.map((f) => f.trim()).join(` ${groupOp} `)})`;
     })
     .filter(Boolean);
@@ -30,171 +30,78 @@ export function formatFlagLogic(logic: FlagLogic): string {
   return groupStrings.join(` ${rootOperator} `);
 }
 
-/**
- * Parses a boolean flag expression string (e.g. "(a OR b) AND c", "(a AND b) OR d", or "A, B")
- * into a structured FlagLogic object.
- */
-export function parseFlagExpression(expr: string): FlagLogic {
-  if (!expr || !expr.trim()) {
-    return { rootOp: 'AND', groups: [] };
-  }
+type Op = 'AND' | 'OR';
+type Expression = string | { op: Op; children: Expression[] };
 
-  const clean = expr.trim();
-
-  // Split top-level by matching parentheses
-  const splitTopLevel = (str: string, op: 'OR' | 'AND'): string[] | null => {
-    const parts: string[] = [];
-    let depth = 0;
-    let current = '';
-    const regex = op === 'OR' ? /^(\s*OR\s*|\s*\|\|\s*)/i : /^(\s*AND\s*|\s*&&\s*)/i;
-
-    let i = 0;
-    while (i < str.length) {
-      if (str[i] === '(') depth++;
-      else if (str[i] === ')') depth--;
-
-      if (depth === 0) {
-        const match = str.slice(i).match(regex);
-        if (match) {
-          parts.push(current.trim());
-          current = '';
-          i += match[0].length;
-          continue;
-        }
-      }
-      current += str[i];
-      i++;
-    }
-    if (current.trim()) parts.push(current.trim());
-    return parts.length > 1 ? parts : null;
-  };
-
-  const orTop = splitTopLevel(clean, 'OR');
-  const andTop = splitTopLevel(clean, 'AND');
-
-  const extractFlags = (sub: string): string[] => {
-    return sub
-      .replace(/[()]/g, '')
-      .split(/\s*(?:AND|OR|&&|\|\||,)\s*/i)
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean);
-  };
-
-  const detectGroupOp = (sub: string): 'AND' | 'OR' => {
-    if (/\bOR\b|\|\|/i.test(sub)) return 'OR';
-    return 'AND';
-  };
-
-  if (orTop && (!andTop || orTop.length >= andTop.length)) {
-    // Root is OR
-    const groups: FlagLogicGroup[] = orTop.map((part, idx) => ({
-      id: `g_${idx + 1}`,
-      op: detectGroupOp(part),
-      flags: extractFlags(part),
-    }));
-    return {
-      rootOp: 'OR',
-      groups,
-      expressionText: clean,
-    };
-  }
-
-  // Root is AND (default)
-  const andParts = andTop || clean.split(',').map((s) => s.trim()).filter(Boolean);
-  const groups: FlagLogicGroup[] = andParts.map((part, idx) => ({
-    id: `g_${idx + 1}`,
-    op: detectGroupOp(part),
-    flags: extractFlags(part),
-  }));
-
-  return {
-    rootOp: 'AND',
-    groups,
-    expressionText: clean,
-  };
+// A mathematical prefix followed by a suffix, as in (n-1)_glyph, is
+// part of a code. AND and OR are operators only as complete tokens.
+function tokensOf(expr: string): string[] {
+  return (expr.match(/\([^()\s,&|]+\)[_-][^()\s,&|]+|[^()\s,&|]+|&&|\|\||[(),&|]/g) || [])
+    .map(t => t === '&&' || t === ',' ? 'AND' : t === '||' ? 'OR'
+      : /^(and|or)$/i.test(t) ? t.toUpperCase() : t);
 }
 
+function isCode(t: string): boolean {
+  return !!t && !['AND', 'OR', '(', ')', '&', '|'].includes(t);
+}
 
-/**
- * Evaluates a raw boolean expression string against player flags.
- * Supports: identifiers, AND, OR, &&, ||, and parentheses ( ).
- * Example: "(FLAG_A OR FLAG_B) AND FLAG_C"
- * Example: "(A AND B AND C) OR D"
- */
+export function expressionFlags(expr: string): string[] {
+  return tokensOf(expr).filter(isCode);
+}
+
+function parseTree(expr: string): Expression {
+  const tokens = tokensOf(expr);
+  let i = 0;
+  function factor(): Expression {
+    const token = tokens[i++];
+    if (isCode(token)) return token;
+    if (token !== '(') throw new Error('Expected a code');
+    const group = sequence('OR');
+    if (tokens[i++] !== ')') throw new Error('Missing closing parenthesis');
+    return group;
+  }
+  function sequence(op: Op): Expression {
+    const next = op === 'OR' ? () => sequence('AND') : factor;
+    const children = [next()];
+    while (tokens[i] === op) {
+      i++;
+      children.push(next());
+    }
+    return children.length === 1 ? children[0] : { op, children };
+  }
+  const result = sequence('OR');
+  if (i !== tokens.length) throw new Error('Expected AND or OR');
+  return result;
+}
+
+// The visual editor represents a root operator and one level of groups.
+// Reject deeper nesting instead of changing its meaning on save.
+export function parseFlagExpression(expr: string): FlagLogic {
+  if (!expr.trim()) return { rootOp: 'AND', groups: [] };
+  const tree = parseTree(expr);
+  const root = typeof tree === 'string' ? { op: 'AND' as const, children: [tree] } : tree;
+  const groups = root.children.map((part, i): FlagLogicGroup => {
+    const id = 'g_' + (i + 1);
+    if (typeof part === 'string') return { id, op: 'AND', flags: [part] };
+    const flags = part.children.map(child => {
+      if (typeof child !== 'string') throw new Error('Too many nested groups');
+      return child;
+    });
+    return { id, op: part.op, flags };
+  });
+  return { rootOp: root.op, groups };
+}
+
 export function evaluateBooleanExpression(expr: string, playerFlags: string[]): boolean {
-  if (!expr || expr.trim() === '') return true;
-
-  const playerSet = new Set(playerFlags.map(normalizeFlag));
-
-  // Tokenize
-  const rawTokens = expr
-    .replace(/\(/g, ' ( ')
-    .replace(/\)/g, ' ) ')
-    .replace(/&&/g, ' AND ')
-    .replace(/\|\|/g, ' OR ')
-    .split(/\s+/)
-    .filter(Boolean);
-
-  if (rawTokens.length === 0) return true;
-
-  // Recursive descent parser
-  // Grammar:
-  // Expression -> Term (OR Term)*
-  // Term       -> Factor (AND Factor)*
-  // Factor     -> IDENTIFIER | ( Expression )
-
-  let index = 0;
-
-  function peek(): string | null {
-    return index < rawTokens.length ? rawTokens[index] : null;
+  if (!expr.trim()) return true;
+  const owned = new Set(playerFlags.map(normalizeFlag));
+  function matches(node: Expression): boolean {
+    if (typeof node === 'string') return owned.has(normalizeFlag(node));
+    return node.op === 'OR' ? node.children.some(matches) : node.children.every(matches);
   }
-
-  function consume(): string {
-    return rawTokens[index++];
-  }
-
-  function parseFactor(): boolean {
-    const token = peek();
-    if (!token) return true;
-
-    if (token === '(') {
-      consume(); // eat '('
-      const val = parseExpression();
-      if (peek() === ')') {
-        consume(); // eat ')'
-      }
-      return val;
-    }
-
-    const identifier = consume();
-    const normalized = normalizeFlag(identifier);
-    return playerSet.has(normalized);
-  }
-
-  function parseTerm(): boolean {
-    let result = parseFactor();
-    while (peek()?.toUpperCase() === 'AND') {
-      consume(); // eat 'AND'
-      const right = parseFactor();
-      result = result && right;
-    }
-    return result;
-  }
-
-  function parseExpression(): boolean {
-    let result = parseTerm();
-    while (peek()?.toUpperCase() === 'OR') {
-      consume(); // eat 'OR'
-      const right = parseTerm();
-      result = result || right;
-    }
-    return result;
-  }
-
   try {
-    return parseExpression();
-  } catch (err) {
-    console.error('Failed to parse flag boolean expression:', expr, err);
+    return matches(parseTree(expr));
+  } catch {
     return false;
   }
 }
@@ -232,11 +139,12 @@ export function evaluateFlagLogic(
       return logic.expressionText ? evaluateBooleanExpression(logic.expressionText, playerFlags) : true;
     }
 
-    const groupResults = logic.groups.map((group) => {
+    const groups = logic.groups.filter(group => group.flags.some(normalizeFlag));
+    if (!groups.length) return true;
+    const groupResults = groups.map((group) => {
       const cleanFlags = group.flags.map(normalizeFlag).filter(Boolean);
-      if (cleanFlags.length === 0) return true;
 
-      if (group.op === 'OR') {
+      if ((group.op ?? group.operator) === 'OR') {
         return cleanFlags.some((f) => playerSet.has(f));
       } else {
         // AND
@@ -244,7 +152,7 @@ export function evaluateFlagLogic(
       }
     });
 
-    if (logic.rootOp === 'OR') {
+    if ((logic.rootOp ?? logic.rootOperator) === 'OR') {
       return groupResults.some(Boolean);
     } else {
       // AND

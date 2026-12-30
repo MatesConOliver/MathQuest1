@@ -296,7 +296,7 @@ You MUST structure your response into the following two sections in order:
 2. ALTERNATIVE APPROACHES: Only include a brief note if an inspection shortcut or trick is genuinely insightful and distinct from the standard method. For routine direct problems, skip this note entirely.
 3. CLEAR PEDAGOGY: State the relevant rule or theorem concisely, show the intermediate math, and conclude directly.
 4. FORMATTING: Use standard LaTeX ($...$ for inline, $$...$$ for display equations).
-5. Verify which option is mathematically correct (Option A, B, C, or D).
+5. Identify the correct result by its mathematical content. Answer positions are shuffled in play. Use the original option letter only in the verification block below.
 
 ### Verification
 CORRECT_OPTION: [A, B, C, or D]
