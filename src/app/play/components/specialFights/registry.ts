@@ -4,12 +4,12 @@ import Loc2VietaScales from "./Loc2VietaScales";
 export const SPECIAL_FIGHTS: Record<string, SpecialFightDefinition> = {
   loc2_vieta_scales: {
     id: "loc2_vieta_scales",
-    name: "Vieta's Arcane Altar (Sum & Product of Roots)",
+    name: "The Twin Altars",
     locationOrder: 2,
-    locationName: "Location 2: Caves & Underground (Functions & Quadratics)",
-    topicTitle: "Topic 2: Quadratic Equations & Vieta's Properties",
+    locationName: "Location 2: Polynomial Ridge",
+    topicTitle: "Topic 2 · Sum and Product of Polynomial Roots",
     description:
-      "The foe erects an impenetrable quadratic barrier. Place the two root mana stones to balance the scales of Sum and Product across 3 escalating rounds.",
+      "Dodge projectiles and place the sum and product of the roots on the two altars. Solve three rounds to break the barrier.",
     difficulty: "Normal",
     component: Loc2VietaScales,
   },

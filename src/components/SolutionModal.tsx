@@ -6,6 +6,7 @@ import { User } from "firebase/auth";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { BlockMath, InlineMath } from "react-katex";
+import { studentExplanation } from "@/lib/questionDisplay";
 import { MathMarkdown } from "@/components/MathMarkdown";
 import { ReportIssueModal } from "@/components/ReportIssueModal";
 import { GameIcon } from "@/components/GameIcon";
@@ -195,7 +196,7 @@ export function SolutionModal({
                 </span>
               </div>
               <div className="font-serif text-gray-100">
-                {question.promptContent ? (
+                {question.promptContent?.length ? (
                   renderStructuredContent(question.promptContent, true)
                 ) : question.promptType === "latex" ? (
                   <div className="overflow-x-auto py-1">
@@ -223,7 +224,7 @@ export function SolutionModal({
                   <span>📝</span> Explanation
                 </h4>
                 <div className="text-gray-200 font-serif">
-                  <MathMarkdown content={published.text} />
+                  <MathMarkdown content={studentExplanation(published.text)} />
                 </div>
               </div>
             )}

@@ -5,6 +5,7 @@ import { collection, addDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { QuestionDoc, Character, SubArea } from "@/types/game";
 import { User } from "firebase/auth";
+import { reportChoice, reportPrompt } from "@/lib/questionDisplay";
 import { GameIcon } from "@/components/GameIcon";
 
 interface ReportIssueModalProps {
@@ -57,12 +58,6 @@ export function ReportIssueModal({
     setErrorMsg("");
 
     try {
-      // Build a prompt summary for GM preview
-      let promptSummary = question.title || "Untitled Question";
-      if (question.promptText) {
-        promptSummary += `: ${question.promptText.slice(0, 80)}`;
-      }
-
       const reportPayload = {
         category: "question",
         status: "pending",
@@ -73,7 +68,7 @@ export function ReportIssueModal({
         characterName: character?.name || "Player",
         questionId: question.id || "unknown_q",
         questionTitle: question.title || "Untitled Question",
-        questionPrompt: promptSummary,
+        questionPrompt: reportPrompt(question),
         configuredCorrectIndex: question.correctIndex ?? 0,
         selectedChoiceIndex: selectedChoice,
         subAreaId: subArea?.id || null,
@@ -144,8 +139,8 @@ export function ReportIssueModal({
               </div>
               {selectedChoice !== null && (
                 <div className="text-[11px] text-yellow-300">
-                  Your Answer: Option {String.fromCharCode(65 + selectedChoice)}{" "}
-                  {selectedChoice === question.correctIndex ? "(Marked Correct)" : "(Marked Incorrect)"}
+                  Your Answer: {reportChoice(selectedChoice)}{" "}
+                  {selectedChoice >= 0 && (selectedChoice === question.correctIndex ? "(Marked Correct)" : "(Marked Incorrect)")}
                 </div>
               )}
             </div>

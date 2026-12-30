@@ -7,6 +7,7 @@ import { User } from "firebase/auth";
 import { CombatEffect, CombatBuffs } from "../hooks/useBattle";
 import { SolutionModal } from "@/components/SolutionModal";
 import { ReportIssueModal } from "@/components/ReportIssueModal";
+import { NO_PHASE_TWO_TURNS } from "@/lib/twinAltars";
 import { getSpecialFightById } from "./specialFights/registry";
 import { GameIcon } from "@/components/GameIcon";
 import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
@@ -681,7 +682,7 @@ export function BattleScreen(props: BattleScreenProps) {
             <div className="overflow-y-auto pr-2 space-y-2.5 custom-scrollbar max-h-full">
               {/* The Actual Question Content */}
               <div className="leading-relaxed text-sm sm:text-base font-serif text-gray-100">
-                {currentQ.promptContent ? (
+                {currentQ.promptContent?.length ? (
                   renderStructuredContent(currentQ.promptContent, true)
                 ) : currentQ.promptType === 'latex' ? (
                   <div className="overflow-x-auto py-1">
@@ -838,6 +839,9 @@ export function BattleScreen(props: BattleScreenProps) {
               {/* MODE 3: POST-ANSWER REVIEW CONSOLE (ONLY WHEN QUESTION IS GENUINELY RESOLVED) */}
               {showReview && (
                 <div className="flex flex-col h-full overflow-hidden">
+                  {msg === NO_PHASE_TWO_TURNS && (
+                    <p role="status" className="text-center text-xs text-amber-200 font-semibold mb-2">{msg}</p>
+                  )}
                   {/* Outcome Header with View Explanation / Request Explanation Button */}
                   <div className="shrink-0 flex flex-wrap justify-end items-center gap-2 pb-2 border-b border-gray-800">
                     {hasPublishedExplanation(currentQ) ? (
@@ -1045,7 +1049,7 @@ export function BattleScreen(props: BattleScreenProps) {
                         disabled={isActionBlocked}
                         className="w-full bg-yellow-400 hover:bg-yellow-300 disabled:opacity-60 disabled:cursor-not-allowed text-black font-black py-3 px-4 rounded-xl shadow-xl text-sm sm:text-base tracking-wider uppercase transition-all hover:scale-[1.01] active:scale-95 flex items-center justify-center gap-2"
                       >
-                        <span>{isResolvingBattle ? 'Saving your progress...' : 'Next Question'}</span>
+                        <span>{isResolvingBattle ? 'Saving your progress...' : currentQIndex + 1 >= totalQuestions ? 'End Battle' : 'Next Question'}</span>
                         <span className="text-xl">{isResolvingBattle ? '⏳' : '➡️'}</span>
                       </button>
                     )}
