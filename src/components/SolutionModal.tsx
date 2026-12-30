@@ -18,6 +18,7 @@ import {
 
 interface SolutionModalProps {
   question: QuestionDoc;
+  correctChoice: React.ReactNode;
   selectedChoice: number | null;
   user: User | null;
   character: Character | null;
@@ -88,6 +89,7 @@ const renderStructuredContent = (blocks: ContentBlock[] | undefined, isBlock = f
 
 export function SolutionModal({
   question,
+  correctChoice,
   selectedChoice,
   user,
   character,
@@ -189,7 +191,7 @@ export function SolutionModal({
               <div className="flex justify-between items-center text-[10px] font-bold text-gray-400 uppercase tracking-wider">
                 <span>Problem Statement:</span>
                 <span className="text-emerald-400 font-mono text-xs">
-                  Configured Answer: Option ({configuredLetter})
+                  Correct answer · {configuredLetter}
                 </span>
               </div>
               <div className="font-serif text-gray-100">
@@ -208,6 +210,9 @@ export function SolutionModal({
                 ) : (
                   <div>{question.promptText}</div>
                 )}
+              </div>
+              <div className="flex items-center gap-2 text-emerald-300 overflow-x-auto">
+                {correctChoice}
               </div>
             </div>
 

@@ -1,5 +1,6 @@
 
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { shuffleAnswerOrder } from '@/lib/answerOrder';
 import { User } from 'firebase/auth';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -180,6 +181,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
   // Its length is used as the total "turn budget" for the encounter.
   const [questions, setQuestions] = useState<QuestionDoc[]>([]);
   // Question currently displayed to the player.
+  const [answerOrder, setAnswerOrder] = useState<number[]>([]);
   const [currentQuestion, setCurrentQuestion] = useState<QuestionDoc | null>(null);
   // Pending chained sub-questions (same groupId) waiting to be asked in order.
   const [questionQueue, setQuestionQueue] = useState<QuestionDoc[]>([]);
@@ -446,6 +448,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       setShowEscapeConfirm(false);
       setIsQuestionResolved(false);
       setCurrentQuestion(question);
+      setAnswerOrder(shuffleAnswerOrder(question));
       setTotalTime(effectiveTime);
       setTimeLeft(effectiveTime);
       setCurrentQuestionKey(nextKey);
@@ -3219,6 +3222,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     foe,
     questions,
     currentQuestion,
+    answerOrder,
     questionQueue,
     abandonGroupTurnCost: questionQueue.length,
     showSubquestionMenu,

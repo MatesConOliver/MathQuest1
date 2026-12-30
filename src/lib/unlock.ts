@@ -8,7 +8,8 @@ import {
   SubArea,
   UnlockedSubArea,
 } from "@/types/game";
-import { evaluateFlagLogic, normalizeFlag } from "@/lib/flagLogic";
+import { flagsForSubAreaCheck } from "@/lib/subAreaFlags";
+import { evaluateFlagLogic, expressionFlags, normalizeFlag } from "@/lib/flagLogic";
 import {
   filterAccessGrantsForRun,
   filterUnlockedSubAreasForRun,
@@ -29,17 +30,7 @@ function extractReferencedFlags(
   if (!logic) return referenced;
 
   const addFromExpression = (expr: string) => {
-    const tokens = expr
-      .replace(/\(/g, ' ')
-      .replace(/\)/g, ' ')
-      .replace(/&&/g, ' ')
-      .replace(/\|\|/g, ' ')
-      .replace(/,/g, ' ')
-      .split(/\s+/)
-      .filter(Boolean);
-    for (const token of tokens) {
-      const upper = token.toUpperCase();
-      if (upper === 'AND' || upper === 'OR') continue;
+    for (const token of expressionFlags(expr)) {
       const normalized = normalizeFlag(token);
       if (normalized) referenced.add(normalized);
     }
@@ -110,7 +101,9 @@ export function getUnlockStatus(
   const targetLogic = reqs?.flagLogic || reqs?.flagExpression || reqs?.storyFlags;
   if (targetLogic) {
     const playerFlags = (character.storyFlags || []).map(f => typeof f === 'string' ? f.trim() : f);
-    const passesFlags = evaluateFlagLogic(targetLogic, playerFlags);
+    const passesFlags = evaluateFlagLogic(targetLogic,
+      'locationId' in item ? flagsForSubAreaCheck(item.id, playerFlags) : playerFlags
+    );
     if (!passesFlags) {
       return { locked: true, reason: 'story' };
     }

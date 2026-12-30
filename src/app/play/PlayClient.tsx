@@ -189,6 +189,7 @@ export default function PlayClient() {
           totalWaves={battle.waves.length}
           nextFoeName={battle.waves[battle.currentWaveIndex + 1]?.foe?.name}
           currentQuestion={battle.currentQuestion}
+          answerOrder={battle.answerOrder}
           currentQIndex={battle.currentQIndex}
           totalQuestions={battle.questions.length}
           playerHp={battle.playerHp}
