@@ -1,9 +1,17 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { auth, db } from '@/lib/firebase';
 import { doc, onSnapshot, setDoc, deleteField } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
+import {
+  createSystemIconsManager,
+  normalizeIconUrlValue,
+  SYSTEM_ICONS_CACHE_KEY,
+  type IconStorageAdapter,
+  type SystemIconsManager,
+  type SystemIconsManagerState,
+} from '@/lib/systemIcons';
 
 export interface SystemIconDef {
   key: string;
@@ -200,113 +208,97 @@ interface SystemIconsContextType {
   setMultipleIcons: (mapping: Record<string, string>) => Promise<void>;
 }
 
-const LOCAL_STORAGE_KEY = 'mq_system_icons_cache';
+// Keep exact cache key name exported from shared module
+export const LOCAL_STORAGE_KEY = SYSTEM_ICONS_CACHE_KEY;
+
+function getBrowserStorageAdapter(): IconStorageAdapter | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 const SystemIconsContext = createContext<SystemIconsContextType | null>(null);
 
 export function SystemIconsProvider({ children }: { children: React.ReactNode }) {
-  const [icons, setIcons] = useState<Record<string, string>>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (cached) return JSON.parse(cached);
-      } catch {
-        // ignore storage errors
-      }
-    }
-    return {};
+  const managerRef = useRef<SystemIconsManager | null>(null);
+  const [managerState, setManagerState] = useState<SystemIconsManagerState>({
+    icons: {},
+    isLoading: true,
+    hasPermissionNotice: false,
   });
 
-  const [isLoading, setIsLoading] = useState(true);
-  const [hasPermissionNotice, setHasPermissionNotice] = useState(false);
-
-  // Dual-target Firestore document refs (primary system_settings and fallback locations which is already open to signed-in users)
   useEffect(() => {
-    let fallbackUnsub: (() => void) | null = null;
-
-    // Cloud sources are authoritative: an icon missing from every loaded source is dropped locally
-    const sources: Record<'primary' | 'fallback' | 'character', Record<string, string> | null> = {
-      primary: null,
-      fallback: null,
-      character: null,
-    };
-
-    const applySource = (name: keyof typeof sources, data: Record<string, string> | null) => {
-      sources[name] = data || {};
-      const merged: Record<string, string> = {};
-      Object.entries({ ...sources.character, ...sources.fallback, ...sources.primary }).forEach(([k, v]) => {
-        if (typeof v === 'string' && v.trim()) merged[k] = v;
-      });
-      setIcons((prev) => {
-        const prevKeys = Object.keys(prev);
-        const same = prevKeys.length === Object.keys(merged).length && prevKeys.every((k) => prev[k] === merged[k]);
-        return same ? prev : merged;
-      });
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(merged));
-        } catch {
-          // ignore
-        }
-      }
-    };
-
     const primaryDocRef = doc(db, 'system_settings', 'icons');
-    const fallbackDocRef = doc(db, 'locations', 'system_icons');
+    const legacyDocRef = doc(db, 'locations', 'system_icons');
 
-    const primaryUnsub = onSnapshot(
-      primaryDocRef,
-      (docSnap) => {
-        setIsLoading(false);
-        applySource('primary', docSnap.exists() ? (docSnap.data() as Record<string, string>) : null);
+    const manager = createSystemIconsManager({
+      subscribePrimary: (onNext, onError) =>
+        onSnapshot(
+          primaryDocRef,
+          (docSnap) => onNext({ exists: docSnap.exists(), data: docSnap.exists() ? docSnap.data() : undefined }),
+          (err) => onError(err)
+        ),
+      subscribeLegacy: (onNext, onError) =>
+        onSnapshot(
+          legacyDocRef,
+          (docSnap) => onNext({ exists: docSnap.exists(), data: docSnap.exists() ? docSnap.data() : undefined }),
+          (err) => onError(err)
+        ),
+      subscribeCharacter: (uid, onNext, onError) =>
+        onSnapshot(
+          doc(db, 'characters', uid),
+          (charSnap) => onNext({ exists: charSnap.exists(), data: charSnap.exists() ? charSnap.data() : undefined }),
+          (err) => onError(err)
+        ),
+      subscribeAuth: (onChange) =>
+        onAuthStateChanged(auth, (u) => {
+          onChange(u ? { uid: u.uid } : null);
+        }),
+      getCurrentUser: () => (auth.currentUser ? { uid: auth.currentUser.uid } : null),
+      writePrimarySet: async (mapping) => {
+        await setDoc(doc(db, 'system_settings', 'icons'), mapping, { merge: true });
       },
-      () => {
-        // If primary collection is restricted in remote Firestore rules, listen to locations fallback
-        setIsLoading(false);
-        fallbackUnsub = onSnapshot(
-          fallbackDocRef,
-          (fallbackSnap) => {
-            applySource('fallback', fallbackSnap.exists() ? (fallbackSnap.data() as Record<string, string>) : null);
-          },
-          () => {
-            // Quiet fail: local cache and character document still provide icon state
-          }
-        );
-      }
-    );
-
-    // Also listen to the signed-in user's character doc, which holds fallback custom icons
-    let charUnsub: (() => void) | null = null;
-    const authUnsub = onAuthStateChanged(auth, (u) => {
-      if (charUnsub) {
-        charUnsub();
-        charUnsub = null;
-      }
-      if (!u) return;
-      charUnsub = onSnapshot(
-        doc(db, 'characters', u.uid),
-        (charSnap) => {
-          const icons = charSnap.exists() ? charSnap.data()?.customSystemIcons : null;
-          applySource('character', (icons as Record<string, string>) || null);
-        },
-        () => {
-          // ignore
-        }
-      );
+      writeLegacySet: async (mapping) => {
+        await setDoc(doc(db, 'locations', 'system_icons'), mapping, { merge: true });
+      },
+      writeCharacterSet: async (uid, mapping) => {
+        await setDoc(doc(db, 'characters', uid), { customSystemIcons: mapping }, { merge: true });
+      },
+      writePrimaryDelete: async (key) => {
+        await setDoc(doc(db, 'system_settings', 'icons'), { [key]: deleteField() }, { merge: true });
+      },
+      writeLegacyDelete: async (key) => {
+        await setDoc(doc(db, 'locations', 'system_icons'), { [key]: deleteField() }, { merge: true });
+      },
+      writeCharacterDelete: async (uid, key) => {
+        await setDoc(doc(db, 'characters', uid), { customSystemIcons: { [key]: deleteField() } }, { merge: true });
+      },
+      storage: getBrowserStorageAdapter(),
+      onStateChange: (nextState) => {
+        setManagerState(nextState);
+      },
     });
 
+    managerRef.current = manager;
+    manager.start();
+
     return () => {
-      primaryUnsub();
-      if (fallbackUnsub) fallbackUnsub();
-      if (charUnsub) charUnsub();
-      authUnsub();
+      manager.stop();
+      if (managerRef.current === manager) {
+        managerRef.current = null;
+      }
     };
   }, []);
 
+  const { icons, isLoading, hasPermissionNotice } = managerState;
+
   const getIconUrl = useCallback(
     (key: string) => {
-      const url = icons[key]?.trim();
-      return url || undefined;
+      const url = normalizeIconUrlValue(icons[key]);
+      return url ?? undefined;
     },
     [icons]
   );
@@ -317,131 +309,29 @@ export function SystemIconsProvider({ children }: { children: React.ReactNode })
 
   const updateIcon = useCallback(
     async (key: string, url: string): Promise<{ success: boolean; permissionNotice?: boolean }> => {
-      const updated = { ...icons, [key]: url };
-      setIcons(updated);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
-        }
-      }
-
-      let permissionNotice = false;
-      let writtenToCloud = false;
-
-      // 1. Try locations collection (guaranteed accessible in existing production rules)
-      try {
-        await setDoc(doc(db, 'locations', 'system_icons'), { [key]: url }, { merge: true });
-        writtenToCloud = true;
-      } catch {
-        // Will try primary next
-      }
-
-      // 2. Try primary system_settings/icons
-      try {
-        await setDoc(doc(db, 'system_settings', 'icons'), { [key]: url }, { merge: true });
-        writtenToCloud = true;
-        setHasPermissionNotice(false);
-      } catch {
-        if (!writtenToCloud) {
-          permissionNotice = true;
-          setHasPermissionNotice(true);
-        }
-      }
-
-      // 3. Fallback: also save to character doc for the signed in user
-      const u = auth.currentUser;
-      if (u) {
-        try {
-          await setDoc(
-            doc(db, 'characters', u.uid),
-            { customSystemIcons: { [key]: url } },
-            { merge: true }
-          );
-        } catch {
-          // local cache already holds the updated icon
-        }
-      }
-
-      return { success: true, permissionNotice };
+      const manager = managerRef.current;
+      if (!manager) return { success: false, permissionNotice: true };
+      const res = await manager.updateIcon(key, url);
+      return { success: res.success, permissionNotice: res.permissionNotice };
     },
-    [icons]
+    []
   );
 
   const resetIcon = useCallback(
     async (key: string): Promise<{ success: boolean; permissionNotice?: boolean }> => {
-      const updated = { ...icons };
-      delete updated[key];
-      setIcons(updated);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
-        }
-      }
-
-      let permissionNotice = false;
-      let writtenToCloud = false;
-
-      try {
-        await setDoc(doc(db, 'locations', 'system_icons'), { [key]: deleteField() }, { merge: true });
-        writtenToCloud = true;
-      } catch {
-        // fallback
-      }
-
-      try {
-        await setDoc(doc(db, 'system_settings', 'icons'), { [key]: deleteField() }, { merge: true });
-        writtenToCloud = true;
-        setHasPermissionNotice(false);
-      } catch {
-        if (!writtenToCloud) {
-          permissionNotice = true;
-          setHasPermissionNotice(true);
-        }
-      }
-
-      const u = auth.currentUser;
-      if (u) {
-        try {
-          await setDoc(
-            doc(db, 'characters', u.uid),
-            { customSystemIcons: { [key]: deleteField() } },
-            { merge: true }
-          );
-        } catch {
-          // local cache already holds the reset state
-        }
-      }
-
-      return { success: true, permissionNotice };
+      const manager = managerRef.current;
+      if (!manager) return { success: false, permissionNotice: true };
+      const res = await manager.resetIcon(key);
+      return { success: res.success, permissionNotice: res.permissionNotice };
     },
-    [icons]
+    []
   );
 
-  const setMultipleIcons = useCallback(
-    async (mapping: Record<string, string>) => {
-      const updated = { ...icons, ...mapping };
-      setIcons(updated);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
-        }
-      }
-
-      try {
-        const iconDocRef = doc(db, 'system_settings', 'icons');
-        await setDoc(iconDocRef, mapping, { merge: true });
-      } catch {
-        // fallback to local storage
-      }
-    },
-    [icons]
-  );
+  const setMultipleIcons = useCallback(async (mapping: Record<string, string>) => {
+    const manager = managerRef.current;
+    if (!manager) return;
+    await manager.setMultipleIcons(mapping);
+  }, []);
 
   const contextValue = useMemo(
     () => ({

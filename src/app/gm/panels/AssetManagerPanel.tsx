@@ -105,15 +105,23 @@ export function AssetManagerPanel() {
     setOptimizingKey(key);
     try {
       const result = await updateIcon(key, url);
-      setIconFeedback({
-        key,
-        msg: result.permissionNotice
-          ? 'Saved locally & cached for this session!'
-          : 'Icon asset path updated & synchronized!',
-        type: 'success',
-      });
-      setEditingUrlKey(null);
-      setCustomUrlInput('');
+      if (!result.success) {
+        setIconFeedback({
+          key,
+          msg: 'Could not save icon to the cloud. Check your permissions and try again.',
+          type: 'error',
+        });
+      } else {
+        setIconFeedback({
+          key,
+          msg: result.permissionNotice
+            ? 'Saved to your character profile only (global cloud update unavailable).'
+            : 'Icon asset path updated & synchronized!',
+          type: 'success',
+        });
+        setEditingUrlKey(null);
+        setCustomUrlInput('');
+      }
       setTimeout(() => setIconFeedback((prev) => (prev?.key === key ? null : prev)), 3500);
     } catch {
       setIconFeedback({ key, msg: 'Failed to update icon asset', type: 'error' });
@@ -201,11 +209,17 @@ export function AssetManagerPanel() {
       const savingsPct = originalSize > optimizedSize ? Math.round(((originalSize - optimizedSize) / originalSize) * 100) : 0;
       const isDataUrl = iconPath.startsWith('data:');
 
-      if (persistResult?.permissionNotice) {
+      if (!persistResult?.success) {
+        setIconFeedback({
+          key: iconKey,
+          type: 'error',
+          msg: 'Could not save icon to the cloud. Check your permissions and try again.',
+        });
+      } else if (persistResult?.permissionNotice) {
         setIconFeedback({
           key: iconKey,
           type: 'success',
-          msg: `Saved locally & to your character profile (${width}×${height}px, ${formatBytes(optimizedSize)}). Live in game! (Repository Firestore rules must be deployed via a controlled release to broadcast to other players).`,
+          msg: `Saved to your character profile (${width}×${height}px, ${formatBytes(optimizedSize)}). Global cloud update was not permitted.`,
         });
       } else if (isDataUrl) {
         setIconFeedback({
@@ -238,12 +252,22 @@ export function AssetManagerPanel() {
 
   const handleResetIcon = async (iconKey: string) => {
     try {
-      await resetIcon(iconKey);
-      setIconFeedback({
-        key: iconKey,
-        type: 'success',
-        msg: 'Reset to original emoji default.',
-      });
+      const result = await resetIcon(iconKey);
+      if (!result.success) {
+        setIconFeedback({
+          key: iconKey,
+          type: 'error',
+          msg: 'Could not reset icon in the cloud. Check your permissions and try again.',
+        });
+      } else {
+        setIconFeedback({
+          key: iconKey,
+          type: 'success',
+          msg: result.permissionNotice
+            ? 'Reset on your profile, but global cloud reset was not permitted.'
+            : 'Reset to original emoji default.',
+        });
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Reset failed';
       setIconFeedback({
