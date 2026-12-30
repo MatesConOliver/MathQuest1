@@ -16,6 +16,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { GameReport, ReportStatus, InventoryItem } from "@/types/game";
+import { reportChoice } from "@/lib/questionDisplay";
 import { MathMarkdown } from "@/components/MathMarkdown";
 
 interface ReportsPanelProps {
@@ -485,7 +486,7 @@ export function ReportsPanel({ onSwitchToQuestions }: ReportsPanelProps) {
                       </span>
                       {report.selectedChoiceIndex !== undefined && report.selectedChoiceIndex !== null && (
                         <span className="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 px-2 py-0.5 rounded font-mono">
-                          Player Pick: Option {String.fromCharCode(65 + report.selectedChoiceIndex)}
+                          Player Pick: {reportChoice(report.selectedChoiceIndex)}
                         </span>
                       )}
                     </div>

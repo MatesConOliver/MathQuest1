@@ -1405,6 +1405,84 @@ async function run() {
     }
   });
 
+  // F6 exercises the same real hook and fake clock as the stale-callback regression above.
+  for (const [success, hp, expectedHp] of [[true, 100, 100], [false, 100, 70], [false, 30, 0]] as const) {
+    await test('F6-' + hp + '-' + success, 'A', 'Twin Altars outcome respects HP and phase two', async () => {
+      const h = createBattleHarness({
+        initialCharacter: makeCharacter({ hp }),
+        encounter: makeEncounter({ specialFightId: 'loc2_vieta_scales', phase2TimeSpeedPercent: 25 }),
+        foe: makeFoe({ maxHp: 10 }),
+        questions: makeQuestions(4),
+      });
+      try {
+        await h.startAndEnterBattle();
+        const first = h.api.currentQuestion?.id;
+        await h.api.handleAnswer(0);
+        h.render();
+        await h.api.nextQuestion();
+        h.clock.advance(700);
+        h.render();
+        assert.equal(h.api.specialFightActive, true);
+        assert.equal(h.api.currentQIndex, 0);
+        await h.api.handleSpecialFightComplete({ success });
+        await h.settle();
+        assert.equal(h.api.specialFightActive, false);
+        assert.equal(h.api.earnedPkmReward, null);
+        assert.equal(h.api.xpReward, 0);
+        if (!expectedHp) {
+          assert.equal(h.api.mode, 'lose');
+          assert.equal(h.api.isPhase2, false);
+          return;
+        }
+        assert.equal(h.api.playerHp, expectedHp);
+        assert.equal(h.api.foeHp, 10);
+        assert.equal(h.api.isPhase2, true);
+        assert.equal(h.api.currentQIndex, 1);
+        assert.notEqual(h.api.currentQuestion?.id, first);
+        const initialTime = h.api.timeLeft;
+        h.clock.advance(4000);
+        h.render();
+        assert.equal(h.api.timeLeft, initialTime - 5);
+        await h.api.handleAnswer(0);
+        h.render();
+        h.clock.advance(700);
+        h.render();
+        assert.equal(h.api.specialFightActive, false);
+        assert.ok(h.api.foeHp <= 5, "dropping below half again should not restart the trial");
+      } finally {
+        h.dispose();
+      }
+    });
+  }
+
+  await test('F6-last', 'A', 'Last turn gives answer feedback and loss without opening the trial', async () => {
+    const h = createBattleHarness({
+      initialCharacter: makeCharacter(),
+      encounter: makeEncounter({ specialFightId: 'loc2_vieta_scales' }),
+      foe: makeFoe({ maxHp: 10 }),
+      questions: makeQuestions(1),
+    });
+    try {
+      await h.startAndEnterBattle();
+      await h.api.handleAnswer(0);
+      h.render();
+      h.clock.advance(2000);
+      h.render();
+      assert.equal(h.api.isQuestionResolved, true);
+      assert.equal(h.api.specialFightActive, false);
+      assert.match(h.api.msg, /last turn/);
+      await h.api.nextQuestion();
+      await h.settle();
+      assert.equal(h.api.mode, 'lose');
+      assert.match(h.api.msg, /second phase/);
+      assert.equal(h.api.currentQIndex, 0);
+      assert.equal(h.api.xpReward, 0);
+      assert.equal(h.api.earnedPkmReward, null);
+    } finally {
+      h.dispose();
+    }
+  });
+
   await test('A14', 'A', 'Stale timer tick from Battle A does not time out question in Battle B', async () => {
     const h = createBattleHarness({ initialCharacter: makeCharacter() });
     try {

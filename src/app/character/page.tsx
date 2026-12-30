@@ -828,33 +828,32 @@ export default function CharacterPage() {
         });
     };
 
+    let unsubChar: (() => void) | undefined;
     const unsub = onAuthStateChanged(auth, (u) => {
+      unsubChar?.();
+      unsubChar = undefined;
+      clearDeferredSync();
+      setUser(u);
+      setChar(null);
       if (!u) {
-        clearDeferredSync();
         setLoading(false);
         // Optional: redirect to login if you have a router setup
         // router.push('/login'); 
         return;
       }
-      setUser(u);
-
-      const unsubChar = onSnapshot(doc(db, "characters", u.uid), async (charSnap) => {
+      setLoading(true);
+      unsubChar = onSnapshot(doc(db, "characters", u.uid), (charSnap) => {
         if (charSnap.exists()) {
           const charData = charSnap.data() as Character;
           runAchievementLogSync(u.uid, charData);
           setChar(charData);
           setUiClockMs(Date.now());
         } else {
-          // This handles the case where the character document might not be created yet.
-          console.log("Character document not found.");
+          clearDeferredSync();
+          setChar(null);
         }
         setLoading(false);
       });
-
-      return () => {
-        clearDeferredSync();
-        unsubChar();
-      };
     });
 
     // Separately load game items once.
@@ -870,6 +869,7 @@ export default function CharacterPage() {
 
     return () => {
       clearDeferredSync();
+      unsubChar?.();
       unsub();
     };
   }, []);

@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { InlineMath } from 'react-katex';
 import 'katex/dist/katex.min.css';
+import { altarFrameScale } from '@/lib/twinAltars';
 import { SpecialFightProps } from './types';
 import { LOCATION_2_ASSETS } from '@/config/assetStructure';
 import {
@@ -183,7 +184,7 @@ export function isFracEqual(a: Fraction, b: Fraction): boolean {
   return a.num * b.den === b.num * a.den;
 }
 
-interface VietaRound {
+interface AltarRound {
   title: string;
   degree: number;
   latex: string;
@@ -197,7 +198,7 @@ interface VietaRound {
 // Round 1: Quadratic / Cubic (Degree 2 or 3)
 // Round 2: Cubic / Quartic / Quintic (Degree 3, 4, 5)
 // Round 3: High Degree (Degree 50, 77, 100!)
-const ROUND_1_POOL: VietaRound[] = [
+const ROUND_1_POOL: AltarRound[] = [
   {
     title: 'Trial of the Snowy Ridge',
     degree: 2,
@@ -236,7 +237,7 @@ const ROUND_1_POOL: VietaRound[] = [
   },
 ];
 
-const ROUND_2_POOL: VietaRound[] = [
+const ROUND_2_POOL: AltarRound[] = [
   {
     title: 'Crest of the Frozen Gale',
     degree: 3,
@@ -275,7 +276,7 @@ const ROUND_2_POOL: VietaRound[] = [
   },
 ];
 
-const ROUND_3_POOL: VietaRound[] = [
+const ROUND_3_POOL: AltarRound[] = [
   {
     title: 'Summit of the Centenary Colossus',
     degree: 100,
@@ -423,10 +424,10 @@ export default function Loc2VietaScales({
   // Round 2 (1): 1 seal -> breaks last seal (shields = 0, unprotected!)
   // Round 3 (2): Unprotected foe -> direct laser hit -> foe falls!
   const [currentRoundIndex, setCurrentRoundIndex] = useState(0); // 0, 1, or 2
-  const [selectedRounds, setSelectedRounds] = useState<VietaRound[]>([]);
+  const [selectedRounds, setSelectedRounds] = useState<AltarRound[]>([]);
   const [shieldLayers, setShieldLayers] = useState(2); // 2 layers -> 1 -> 0
   const [lives, setLives] = useState(3);
-  const [isGameOver, setIsGameOver] = useState(false);
+  const isGameOver = lives === 0;
   const [isShattering, setIsShattering] = useState(false);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   // Boss defeat & rage state:
@@ -513,7 +514,7 @@ export default function Loc2VietaScales({
 
   // Initialize 3 rounds on mount: Round 1 (Quad/Cubic), Round 2 (Cubic/Quartic), Round 3 (Centenary/High degree)
   useEffect(() => {
-    const pickRandom = (arr: VietaRound[]) => arr[Math.floor(Math.random() * arr.length)];
+    const pickRandom = (arr: AltarRound[]) => arr[Math.floor(Math.random() * arr.length)];
     setSelectedRounds([
       pickRandom(ROUND_1_POOL),
       pickRandom(ROUND_2_POOL),
@@ -550,7 +551,9 @@ export default function Loc2VietaScales({
         bgImgRef.current = bg;
       };
       bg.onerror = () => {
-        bg.src = LOCATION_2_ASSETS.SUMMIT_BACKDROP;
+        bg.onerror = null;
+        bgImgRef.current = null;
+        if (bgSrc !== LOCATION_2_ASSETS.SUMMIT_BACKDROP) bg.src = LOCATION_2_ASSETS.SUMMIT_BACKDROP;
       };
       bg.src = bgSrc;
     }
@@ -745,7 +748,7 @@ export default function Loc2VietaScales({
   const handleInteractRef = useRef<() => void>(() => {});
 
   const handleInteract = useCallback(() => {
-    if (isShattering || isGameOver || bossState !== 'normal') return;
+    if (showHowToPlay || isShattering || isGameOver || bossState !== 'normal') return;
 
     const px = playerRef.current.x;
     const py = playerRef.current.y;
@@ -814,14 +817,20 @@ export default function Loc2VietaScales({
       setHeldRuneId(null);
       createBurstParticles(px, py + 15, '#e0f2fe', 8);
     }
-  }, [pedestals, runes, heldRuneId, isShattering, isGameOver, bossState]);
+  }, [pedestals, runes, heldRuneId, isShattering, isGameOver, showHowToPlay, bossState]);
 
   useEffect(() => {
     handleInteractRef.current = handleInteract;
   }, [handleInteract]);
 
-  // Keyboard listeners
+  // Stop input as well as collisions while the instructions cover the arena.
   useEffect(() => {
+    if (showHowToPlay) {
+      keysRef.current = {};
+      touchDirRef.current = { dx: 0, dy: 0 };
+      const pausedAt = Date.now();
+      return () => { nextShootTimeRef.current += Date.now() - pausedAt; };
+    }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
         e.preventDefault();
@@ -829,7 +838,7 @@ export default function Loc2VietaScales({
       keysRef.current[e.code] = true;
       keysRef.current[e.key.toLowerCase()] = true;
 
-      if (e.code === 'Space' || e.key.toLowerCase() === 'e') {
+      if (!e.repeat && (e.code === 'Space' || e.key.toLowerCase() === 'e')) {
         handleInteractRef.current();
       }
     };
@@ -839,20 +848,26 @@ export default function Loc2VietaScales({
       keysRef.current[e.key.toLowerCase()] = false;
     };
 
+    const releaseInput = () => {
+      keysRef.current = {};
+      touchDirRef.current = { dx: 0, dy: 0 };
+    };
+    window.addEventListener('blur', releaseInput);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     return () => {
+      window.removeEventListener('blur', releaseInput);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, []);
+  }, [showHowToPlay]);
 
   // Check if both platforms are filled
   const bothPedestalsFilled = useMemo(() => {
     return pedestals.every((p) => p.placedRuneId !== null);
   }, [pedestals]);
 
-  // Evaluate the Viète Altars when stepping on the pressure pad (3 Rounds)
+  // Evaluate the Twin Altars when stepping on the pressure pad (3 Rounds)
   const evaluateAltar = useCallback(() => {
     if (!bothPedestalsFilled || isShattering || isGameOver || !currentRound || bossState !== 'normal') return;
 
@@ -933,6 +948,7 @@ export default function Loc2VietaScales({
 
   // Main 2D Canvas Game Loop
   useEffect(() => {
+    if (showHowToPlay || isGameOver) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -940,8 +956,11 @@ export default function Loc2VietaScales({
 
     let running = true;
 
-    const gameLoop = () => {
+    let previousFrame = performance.now();
+    const gameLoop = (timestamp: number) => {
       if (!running) return;
+      const scale = altarFrameScale(timestamp - previousFrame);
+      previousFrame = timestamp;
 
       const p = playerRef.current;
       const keys = keysRef.current;
@@ -970,20 +989,20 @@ export default function Loc2VietaScales({
 
         p.isMoving = dx !== 0 || dy !== 0;
         if (p.isMoving) {
-          p.walkCycle += 0.22;
+          p.walkCycle += 0.22 * scale;
           if (dx > 0) p.facing = 'right';
           else if (dx < 0) p.facing = 'left';
         }
 
-        p.x += dx * p.speed;
-        p.y += dy * p.speed;
+        p.x += dx * p.speed * scale;
+        p.y += dy * p.speed * scale;
 
         // Summit boundaries: left: 65, right: 735, top: 285, bottom: 550
         p.x = Math.max(65, Math.min(735, p.x));
         p.y = Math.max(285, Math.min(550, p.y));
 
-        if (p.invulnerableFrames > 0) p.invulnerableFrames--;
-        if (p.shakeTime > 0) p.shakeTime--;
+        p.invulnerableFrames = Math.max(0, p.invulnerableFrames - scale);
+        p.shakeTime = Math.max(0, p.shakeTime - scale);
 
         // Check if player is on the activation pressure pad
         const distToPad = Math.hypot(p.x - PAD_X, p.y - PAD_Y);
@@ -1044,8 +1063,8 @@ export default function Loc2VietaScales({
       // Update projectiles & check player collisions
       for (let i = projectilesRef.current.length - 1; i >= 0; i--) {
         const proj = projectilesRef.current[i];
-        proj.x += proj.vx;
-        proj.y += proj.vy;
+        proj.x += proj.vx * scale;
+        proj.y += proj.vy * scale;
 
         const distToPlayer = Math.hypot(proj.x - p.x, proj.y - (p.y - 10));
         if (distToPlayer < 24 && p.invulnerableFrames === 0 && !isGameOver && bossState === 'normal') {
@@ -1053,19 +1072,13 @@ export default function Loc2VietaScales({
           p.shakeTime = 10;
           createBurstParticles(p.x, p.y - 10, '#f43f5e', 20);
 
-          setLives((prevLives) => {
-            const next = prevLives - 1;
-            if (next <= 0) {
-              setIsGameOver(true);
-            }
-            return Math.max(0, next);
-          });
+          setLives((value) => Math.max(0, value - 1));
 
           projectilesRef.current.splice(i, 1);
           continue;
         }
 
-        if (proj.x < 10 || proj.x > 790 || proj.y > 590) {
+        if (proj.x < 10 || proj.x > 790 || proj.y < -10 || proj.y > 590) {
           projectilesRef.current.splice(i, 1);
         }
       }
@@ -1119,8 +1132,8 @@ export default function Loc2VietaScales({
       // 5. Falling Snowflakes
       ctx.fillStyle = '#ffffff';
       snowFlakesRef.current.forEach((flake) => {
-        flake.y += flake.vy;
-        flake.x += flake.vx;
+        flake.y += flake.vy * scale;
+        flake.x += flake.vx * scale;
         if (flake.y > 600) {
           flake.y = -10;
           flake.x = Math.random() * 800;
@@ -1138,8 +1151,8 @@ export default function Loc2VietaScales({
       const bossX = 400;
       if (bossState === 'falling') {
         if (bossYRef.current < 285) {
-          bossYRef.current += 4.5;
-          bossRotationRef.current = Math.min(Math.PI / 4, bossRotationRef.current + 0.04);
+          bossYRef.current += 4.5 * scale;
+          bossRotationRef.current = Math.min(Math.PI / 4, bossRotationRef.current + 0.04 * scale);
         } else {
           bossYRef.current = 285;
           if (!hasTriggeredFallenRef.current) {
@@ -1157,7 +1170,7 @@ export default function Loc2VietaScales({
                 setTimeout(() => {
                   onCompleteRef.current({
                     success: true,
-                    message: 'Function imp defeated!',
+                    message: 'The barrier has fallen!',
                   });
                   if (isTestModeRef.current && onCloseTestRef.current) {
                     onCloseTestRef.current();
@@ -1186,7 +1199,6 @@ export default function Loc2VietaScales({
         Math.PI * 2
       );
       ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
-      ctx.filter = 'blur(4px)';
       ctx.fill();
       ctx.restore();
 
@@ -1584,9 +1596,9 @@ export default function Loc2VietaScales({
       // 13. Render Particles
       for (let i = particlesRef.current.length - 1; i >= 0; i--) {
         const pt = particlesRef.current[i];
-        pt.x += pt.vx;
-        pt.y += pt.vy;
-        pt.life++;
+        pt.x += pt.vx * scale;
+        pt.y += pt.vy * scale;
+        pt.life += scale;
         pt.alpha = Math.max(0, 1 - pt.life / pt.maxLife);
 
         ctx.save();
@@ -1636,8 +1648,8 @@ export default function Loc2VietaScales({
         ctx.drawImage(owlImgRef.current, -26, -38, 52, 52);
       } else {
         // 100% Opaque fallback emoji
-        const fallbackCanvas = createOpaqueEmojiCanvas(spriteConfig.owl.emoji || '🦉', 128);
-        ctx.drawImage(fallbackCanvas, -28, -38, 56, 56);
+        owlCanvasRef.current = createOpaqueEmojiCanvas(spriteConfig.owl.emoji || '🦉', 128);
+        ctx.drawImage(owlCanvasRef.current, -28, -38, 56, 56);
       }
       ctx.restore();
       ctx.restore();
@@ -1698,6 +1710,7 @@ export default function Loc2VietaScales({
     shieldLayers,
     isShattering,
     isGameOver,
+    showHowToPlay,
     foe,
     currentRound,
     bothPedestalsFilled,
@@ -1811,7 +1824,8 @@ export default function Loc2VietaScales({
 
   const handleRetryAfterGameOver = () => {
     setLives(3);
-    setIsGameOver(false);
+    playerRef.current.invulnerableFrames = 0;
+    playerRef.current.shakeTime = 0;
     playerRef.current.x = 400;
     playerRef.current.y = 480;
     projectilesRef.current = [];
@@ -1867,6 +1881,7 @@ export default function Loc2VietaScales({
           <button
             onClick={() => setShowHowToPlay((prev) => !prev)}
             className="p-1.5 rounded-lg bg-gray-800/80 hover:bg-gray-700 text-gray-300 transition-colors"
+            disabled={isShattering || isGameOver || bossState !== 'normal'}
             title="How to Play"
           >
             <HelpCircle className="w-4 h-4 text-cyan-400" />
@@ -1931,7 +1946,7 @@ export default function Loc2VietaScales({
         )}
 
         {/* Controls Legend overlay */}
-        <div className="absolute top-2 left-2 pointer-events-none hidden sm:flex items-center gap-2 bg-black/70 backdrop-blur-md px-3 py-1 rounded-full border border-white/10 text-[11px] text-gray-300">
+        <div className="absolute top-2 left-2 pointer-events-none hidden sm:flex pointer-coarse:hidden! items-center gap-2 bg-black/70 backdrop-blur-md px-3 py-1 rounded-full border border-white/10 text-[11px] text-gray-300">
           <span className="font-mono text-cyan-300 font-bold">WASD / Arrows:</span> Move
           <span className="text-gray-500">•</span>
           <span className="font-mono text-yellow-300 font-bold">SPACE / E:</span> Pick / Place
@@ -1939,15 +1954,19 @@ export default function Loc2VietaScales({
       </div>
 
       {/* 3. MOBILE CONTROLS & STATUS FOOTER */}
-      <div className="w-full max-w-6xl flex sm:hidden items-center justify-between gap-3 shrink-0 px-2 py-1 z-20">
+      <div className="w-full max-w-6xl flex sm:hidden pointer-coarse:flex! items-center justify-between gap-3 shrink-0 px-2 py-1 z-20">
         {/* Mobile D-Pad (Left) */}
-        <div className="sm:hidden grid grid-cols-3 gap-1 w-28 h-28 touch-none">
+        <div className="grid grid-cols-3 gap-1 w-32 h-32 touch-none">
           <div />
           <button
-            onTouchStart={() => handleTouchStart('up')}
-            onTouchEnd={handleTouchEnd}
-            onMouseDown={() => handleTouchStart('up')}
-            onMouseUp={handleTouchEnd}
+            aria-label="Move up"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleTouchStart('up');
+            }}
+            onLostPointerCapture={handleTouchEnd}
+            onPointerCancel={handleTouchEnd}
+            onPointerUp={handleTouchEnd}
             className="bg-gray-800/80 active:bg-cyan-600 text-white rounded-lg flex items-center justify-center border border-white/20 active:scale-90"
           >
             <ArrowUp className="w-5 h-5" />
@@ -1955,10 +1974,14 @@ export default function Loc2VietaScales({
           <div />
 
           <button
-            onTouchStart={() => handleTouchStart('left')}
-            onTouchEnd={handleTouchEnd}
-            onMouseDown={() => handleTouchStart('left')}
-            onMouseUp={handleTouchEnd}
+            aria-label="Move left"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleTouchStart('left');
+            }}
+            onLostPointerCapture={handleTouchEnd}
+            onPointerCancel={handleTouchEnd}
+            onPointerUp={handleTouchEnd}
             className="bg-gray-800/80 active:bg-cyan-600 text-white rounded-lg flex items-center justify-center border border-white/20 active:scale-90"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -1967,10 +1990,14 @@ export default function Loc2VietaScales({
             PAD
           </div>
           <button
-            onTouchStart={() => handleTouchStart('right')}
-            onTouchEnd={handleTouchEnd}
-            onMouseDown={() => handleTouchStart('right')}
-            onMouseUp={handleTouchEnd}
+            aria-label="Move right"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleTouchStart('right');
+            }}
+            onLostPointerCapture={handleTouchEnd}
+            onPointerCancel={handleTouchEnd}
+            onPointerUp={handleTouchEnd}
             className="bg-gray-800/80 active:bg-cyan-600 text-white rounded-lg flex items-center justify-center border border-white/20 active:scale-90"
           >
             <ArrowRight className="w-5 h-5" />
@@ -1978,10 +2005,14 @@ export default function Loc2VietaScales({
 
           <div />
           <button
-            onTouchStart={() => handleTouchStart('down')}
-            onTouchEnd={handleTouchEnd}
-            onMouseDown={() => handleTouchStart('down')}
-            onMouseUp={handleTouchEnd}
+            aria-label="Move down"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              handleTouchStart('down');
+            }}
+            onLostPointerCapture={handleTouchEnd}
+            onPointerCancel={handleTouchEnd}
+            onPointerUp={handleTouchEnd}
             className="bg-gray-800/80 active:bg-cyan-600 text-white rounded-lg flex items-center justify-center border border-white/20 active:scale-90"
           >
             <ArrowDown className="w-5 h-5" />
@@ -1992,7 +2023,7 @@ export default function Loc2VietaScales({
         <div className="flex-1" />
 
         {/* Mobile Action Button (Right) */}
-        <div className="sm:hidden">
+        <div className="touch-none">
           <button
             onClick={handleInteract}
             className="w-20 h-20 rounded-2xl bg-gradient-to-tr from-cyan-600 to-blue-500 active:from-blue-400 active:to-cyan-600 text-white font-black text-xs uppercase flex flex-col items-center justify-center gap-1 shadow-lg border border-cyan-300 active:scale-90 transition-transform"
@@ -2006,7 +2037,7 @@ export default function Loc2VietaScales({
       {/* 4. HOW TO PLAY MODAL */}
       {showHowToPlay && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-cyan-500/40 rounded-2xl p-6 max-w-md w-full shadow-2xl relative">
+          <div className="bg-slate-900 border border-cyan-500/40 rounded-2xl p-6 max-w-md max-h-full overflow-y-auto w-full shadow-2xl relative">
             <button
               onClick={() => setShowHowToPlay(false)}
               className="absolute top-4 right-4 text-gray-400 hover:text-white"
@@ -2015,30 +2046,25 @@ export default function Loc2VietaScales({
             </button>
             <h3 className="text-lg font-black text-white flex items-center gap-2 mb-3">
               <Sparkles className="w-5 h-5 text-cyan-400" />
-              Viète&apos;s Mountain Trial: 3 Rounds
+              The Twin Altars · 3 Rounds
             </h3>
             <div className="space-y-3 text-xs sm:text-sm text-gray-300 leading-relaxed">
               <p>
-                1. <strong className="text-rose-400">Dodge Projectiles:</strong> The mountain boss periodically launches <strong className="text-yellow-300">monomial fireballs</strong>. You have <strong className="text-rose-400">3 Lives</strong>.
+                Dodge the projectiles. You have three lives. Pick up a stone and place it on the matching altar.
               </p>
               <p>
-                2. <strong className="text-cyan-300">Viète Platforms:</strong>
-                <br />
-                • Left Platform <strong className="text-yellow-300">∑ αᵢ</strong> = Sum of roots (<InlineMath math="=-\frac{a_{n-1}}{a_n}" />).
-                <br />
-                • Right Platform <strong className="text-yellow-300">∏ αᵢ</strong> = Product of roots (<InlineMath math="=(-1)^n \frac{a_0}{a_n}" />).
+                For a polynomial of degree <InlineMath math="n" />, start with the coefficients of
+                {' '}<InlineMath math="a_n x^n + a_{n-1}x^{n-1} + \cdots + a_0" />.
+              </p>
+              <p className="text-cyan-200">
+                <strong>Left · Sum of roots</strong>{' '}<InlineMath math="=-\frac{a_{n-1}}{a_n}" />
+              </p>
+              <p className="text-yellow-200">
+                <strong>Right · Product of roots</strong>{' '}<InlineMath math="=(-1)^n\frac{a_0}{a_n}" />
               </p>
               <p>
-                3. <strong className="text-yellow-300">3 Rounds & Shields:</strong>
-                <br />
-                • Round 1: Shatter outer seal.
-                <br />
-                • Round 2: Shatter inner seal (foe becomes unprotected!).
-                <br />
-                • Round 3: Lasers hit unprotected foe directly, clearing the path to the summit!
-              </p>
-              <p>
-                4. <strong className="text-cyan-300">Activation Dais:</strong> Once both platforms are socketed, the center step dais glows. Step onto it to fire the celestial lasers!
+                Step on the centre pad to fire. If an altar flashes red, swap its stone.
+                Break both shields, then hit the foe in round three.
               </p>
             </div>
             <button
@@ -2063,7 +2089,12 @@ export default function Loc2VietaScales({
               Felled on the Summit!
             </h2>
             <p className="text-sm text-gray-300 mb-6 leading-relaxed">
-              The barrage of monomial projectiles overwhelmed your defenses before the Viète altars could be harmonized.
+              Retry for free. You keep your progress in this round.
+              {!isTestMode && (
+                <span className="block mt-2 text-amber-200">
+                  Retreat costs 30% of max HP (at least 10). If you survive, the foe starts Phase 2 at full HP.
+                </span>
+              )}
             </p>
 
             <div className="flex flex-col gap-2.5">
@@ -2072,7 +2103,7 @@ export default function Loc2VietaScales({
                 className="w-full py-3 rounded-2xl bg-gradient-to-r from-rose-600 to-amber-600 text-white font-black text-sm uppercase tracking-wider shadow-lg hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2"
               >
                 <RotateCcw className="w-4 h-4" />
-                Retry Trial (3 Lives)
+                Retry with 3 lives
               </button>
 
               <button

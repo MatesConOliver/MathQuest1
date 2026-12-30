@@ -1,5 +1,6 @@
 
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { NO_PHASE_TWO_TURNS, retreatCost } from '@/lib/twinAltars';
 import { shuffleAnswerOrder } from '@/lib/answerOrder';
 import { User } from 'firebase/auth';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -2028,6 +2029,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     const owned = activeBattleIdentity;
     if (!isBattleIdentityCurrent(activeBattleIdentityRef.current, owned, resolutionGuardRef.current)) return;
     if (resolutionGuardRef.current.isLocked()) return;
+    if (specialFightTimeoutRef.current !== null || specialFightActive) return;
     if (foeHp <= 0) {
       // Check if there is another wave remaining in this encounter
       if (currentWaveIndex < waves.length - 1) {
@@ -2069,7 +2071,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     }
     const skippedTurns = abandonCurrentGroup ? questionQueue.length : 0;
     if (currentQIndex + skippedTurns >= questions.length - 1) {
-      handleLoss('You ran out of turns!');
+      handleLoss(specialFightTriggered && !isPhase2 ? NO_PHASE_TWO_TURNS : 'You ran out of turns!');
       return;
     }
 
@@ -2099,7 +2101,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
     }
     beginQuestion(drawn);
     setIsPaused(false);
-  }, [activeBattleIdentity, foeHp, currentWaveIndex, waves, playerHp, currentQIndex, questions.length, questionQueue, drawRandomQuestion, handleWin, handleLoss, beginQuestion]);
+  }, [activeBattleIdentity, specialFightActive, specialFightTriggered, isPhase2, foeHp, currentWaveIndex, waves, playerHp, currentQIndex, questions.length, questionQueue, drawRandomQuestion, handleWin, handleLoss, beginQuestion]);
 
   const nextQuestion = useCallback(() => advanceQuestion(false), [advanceQuestion]);
 
@@ -2190,6 +2192,14 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
           const clampedHp = Math.max(1, calculatedFoeHp);
           setFoeHp(clampedHp);
           setSpecialFightTriggered(true);
+          if (currentQIndex >= questions.length - 1) {
+            // Keep the correct answer review, but there is no turn left to fight phase two.
+            setMsg(NO_PHASE_TWO_TURNS);
+            return;
+          }
+          // Do not offer Next Question while the transition is playing.
+          setIsQuestionResolved(false);
+          setSelectedChoice(null);
           setActiveSpecialFightId(currentEncounter!.specialFightId!);
           setMsg(`Correct! You dealt ${foeDamage} damage... BUT A SPECIAL TRIAL IS TRIGGERED!`);
           
@@ -2272,6 +2282,8 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       playSfx,
       currentEncounter,
       specialFightTriggered,
+      currentQIndex,
+      questions.length,
       currentWaveIndex,
       waves.length,
       clearPendingSpecialFightTimer,
@@ -2621,6 +2633,7 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       if (!isBattleIdentityCurrent(activeBattleIdentityRef.current, owned, resolutionGuardRef.current)) return;
       if (resolutionGuardRef.current.isLocked()) return;
 
+      if (!specialFightActive) return;
       setSpecialFightActive(false);
 
       const answeredQuestionId = currentQuestion?.id;
@@ -2632,82 +2645,53 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
         setUsedQuestionIds(nextUsed);
       }
 
-      const nextPhase2 = result.success ? true : isPhase2;
-      if (result.success) {
-        // Foe recovers full HP and enters Phase 2!
-        if (foe) {
-          setFoeHp(foe.maxHp);
-        }
-        setIsPhase2(true);
-        const speedBonus = resolvePhase2SpeedPercent(currentEncounter?.phase2TimeSpeedPercent);
-        setMsg(`⚡ PHASE 2 AWAKENED! ${foe?.name || 'The foe'} fully restored HP! Question timer is now ${speedBonus}% faster!`);
-        playSfx('attack');
-      } else {
-        // Penalty on fail: lose 30% of max HP
-        const penalty = Math.max(10, Math.floor((battleStats.maxHp || 100) * 0.3));
-        const newPlayerHp = Math.max(0, playerHp - penalty);
-        setPlayerHp(newPlayerHp);
-        setMsg(`The special trial overwhelmed you for -${penalty} HP!`);
-        if (newPlayerHp <= 0) {
-          handleLoss('You were defeated by the special trial!');
+      // Retry stays inside the trial. Only leaving after losing all lives costs HP.
+      const penalty = result.success ? 0 : retreatCost(battleStats.maxHp);
+      if (penalty > 0) {
+        const remaining = Math.max(0, playerHp - penalty);
+        setPlayerHp(remaining);
+        if (remaining === 0) {
+          await handleLoss('You ran out of HP retreating from the trial.');
           return;
         }
       }
 
-      // CRITICAL: Advance past the question answered right before the special battle so it is NEVER asked again!
+      const nextPhase2 = result.success || currentEncounter?.specialFightId === 'loc2_vieta_scales' || isPhase2;
+      if (nextPhase2) {
+        if (foe) setFoeHp(foe.maxHp);
+        setIsPhase2(true);
+        const speed = resolvePhase2SpeedPercent(currentEncounter?.phase2TimeSpeedPercent);
+        const cost = penalty ? `Retreat cost ${penalty} HP. ` : '';
+        const clock = speed ? ` Timer runs ${speed}% faster.` : '';
+        setMsg(`${cost}Phase 2! ${foe?.name || 'The foe'} recovered all HP.${clock}`);
+        playSfx('attack');
+      } else {
+        setMsg(`The trial cost you ${penalty} HP.`);
+      }
+
+      // Continue a multipart question in order, or draw from the wave's remaining pool.
+      let next = questionQueue[0];
+      if (next) {
+        setQuestionQueue(questionQueue.slice(1));
+      } else {
+        const drawn = await drawRandomQuestion();
+        if (!isBattleIdentityCurrent(activeBattleIdentityRef.current, owned, resolutionGuardRef.current)) return;
+        if (!drawn) {
+          await handleLoss('No more questions available for Phase 2.');
+          return;
+        }
+        next = drawn;
+      }
       setSelectedChoice(null);
       setCombatEffect(null);
       setShowSubquestionMenu(false);
       setCurrentQIndex((prev) => prev + 1);
-
-      if (questionQueue.length > 0) {
-        const [next, ...rest] = questionQueue;
-        setQuestionQueue(rest);
-        beginQuestion(next, { isPhase2: nextPhase2 });
-        setIsPaused(false);
-      } else {
-        // Draw a fresh question from pool, excluding the answered question
-        const drawn = await drawRandomQuestion();
-        if (!isBattleIdentityCurrent(activeBattleIdentityRef.current, owned, resolutionGuardRef.current)) {
-          return;
-        }
-        if (drawn && drawn.id !== answeredQuestionId) {
-          beginQuestion(drawn, { isPhase2: nextPhase2 });
-          setIsPaused(false);
-        } else {
-          // Fallback: Pick any starter question for this wave whose id is not answeredQuestionId
-          const activeTags = waves[currentWaveIndex]?.questionTags || [];
-          const waveFallback = questions.filter(
-            (q) =>
-              questionMatchesTags(q, activeTags) &&
-              (!q.groupId || (q.order ?? 1) <= 1) &&
-              q.id !== answeredQuestionId
-          );
-          const fallbackPool =
-            waveFallback.length > 0
-              ? waveFallback
-              : questions.filter(
-                  (q) => (!q.groupId || (q.order ?? 1) <= 1) && q.id !== answeredQuestionId
-                );
-          if (fallbackPool.length > 0) {
-            const picked = fallbackPool[Math.floor(Math.random() * fallbackPool.length)];
-            if (picked.id) {
-              const nextUsed = usedQuestionIdsRef.current.includes(picked.id)
-                ? usedQuestionIdsRef.current
-                : [...usedQuestionIdsRef.current, picked.id];
-              usedQuestionIdsRef.current = nextUsed;
-              setUsedQuestionIds(nextUsed);
-            }
-            beginQuestion(picked, { isPhase2: nextPhase2 });
-            setIsPaused(false);
-          } else {
-            setIsPaused(false);
-          }
-        }
-      }
+      beginQuestion(next, { isPhase2: nextPhase2 });
+      setIsPaused(false);
     },
     [
       activeBattleIdentity,
+      specialFightActive,
       foe,
       currentEncounter,
       battleStats.maxHp,
@@ -2716,10 +2700,6 @@ export function useBattle({ user, character, encounters, gameItems, foes, setCha
       currentQuestion,
       questionQueue,
       drawRandomQuestion,
-      questions,
-      waves,
-      currentWaveIndex,
-      questionMatchesTags,
       handleLoss,
       isPhase2,
       beginQuestion,

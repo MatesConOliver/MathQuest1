@@ -300,7 +300,7 @@ export function SpecialFightsPanel() {
                       <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400" /> 2D Snowy Peak Canvas
                     </span>
                     <span className="flex items-center gap-1 text-yellow-300">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-yellow-400" /> Viète Sum & Product Altars
+                      <CheckCircle2 className="w-3.5 h-3.5 text-yellow-400" /> Sum and Product of Roots
                     </span>
                     <span className="flex items-center gap-1 text-rose-300">
                       <CheckCircle2 className="w-3.5 h-3.5 text-rose-400" /> Monomial Projectiles & 3 Lives
